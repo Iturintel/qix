@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo/tnd-logo-dark.svg">
-    <img alt="qix: any model, any GPU, it configures itself" src="docs/assets/logo/tnd-logo-light.svg" width="100%">
-  </picture>
+  <img alt="qix: a quick inference engine. Tunes itself to your GPU, layer by layer. By IturAI." src="docs/assets/logo/qix-banner.png" width="100%">
 </p>
 
 <p align="center"><a href="https://github.com/Iturintel/qix/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/Iturintel/qix/actions/workflows/ci.yml/badge.svg"></a></p>
@@ -10,7 +7,7 @@
 **qix** is an LLM inference server with an OpenAI-compatible HTTP API. One command, `tnd-serve`, reads your GPUs and
 the checkpoint and derives every engine setting from them. A model starts with no hand-set flags.
 
-[Install](#install) · [Quickstart](#quickstart) · [Models and GPUs](#models-and-gpus) · [How it works](#how-it-works) · [Documentation](#documentation) · [Contributing](#contributing)
+[Benchmarks](#benchmarks) · [Install](#install) · [Quickstart](#quickstart) · [Models and GPUs](#models-and-gpus) · [How it works](#how-it-works) · [Documentation](#documentation) · [Contributing](#contributing)
 
 > **Status.** Early open-source release. There is no `LICENSE` file yet, so the terms are not stated. Each serving
 > rule names the measurement behind it, or says `UNMEASURED`.
@@ -26,10 +23,20 @@ the checkpoint and derives every engine setting from them. A model starts with n
 - **Kernels per GPU.** FlashInfer, FlashMLA, CUTLASS, DeepGEMM and qix's own CUDA and Triton kernels are chosen per
   model and per GPU generation, from Ampere to Blackwell Ultra.
 - **Existing clients work.** OpenAI chat and completions, streaming, tool calls, structured output and `/metrics`.
-----
 
-<p align="center"><img width="810" alt="image" src="https://github.com/user-attachments/assets/76939b1f-cfe1-4118-97ff-224aa88694d4" /></p>
+## Benchmarks
 
+DeepSeek-V4-Flash on 4x B300, 120 concurrent coding-agent sessions (growing multi-turn contexts, prefix cache on). qix,
+vLLM 0.30.0 and SGLang 0.5.23 ran on the same node, with the same prompts, in one run (20261127082418).
+
+<table>
+  <tr>
+    <td width="50%"><img alt="Throughput per GPU at 120 concurrent requests: qix 225,921 tok/s/GPU, vLLM 156,642, SGLang 152,137" src="docs/assets/benchmarks/v4-flash-4xb300-c120-throughput.png"></td>
+    <td width="50%"><img alt="TPM per GPU, TTFT and ITL at 120 concurrent requests: qix 13.6M, vLLM 9.4M, SGLang 9.1M tokens/min/GPU" src="docs/assets/benchmarks/v4-flash-4xb300-c120-latency.png"></td>
+  </tr>
+</table>
+
+More runs, and the two scripts to measure your own server: [benchmarks/](benchmarks/README.md).
 
 ## Install
 

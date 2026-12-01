@@ -1,0 +1,53 @@
+# The documentation site of the public repository, built by .github/workflows/pages.yml and served by GitHub Pages.
+# Written by oss/prepare_public.py from the private repository (oss/public-mkdocs.yml).
+site_name: qix
+site_description: A quick inference engine. Tunes itself to your GPU, layer by layer.
+site_url: https://iturintel.github.io/qix/
+repo_url: https://github.com/Iturintel/qix
+repo_name: Iturintel/qix
+edit_uri: edit/main/docs/user/
+docs_dir: docs/user
+strict: true
+
+theme:
+  name: material
+  palette:
+    - scheme: slate
+      primary: indigo
+      accent: teal
+      toggle: {icon: material/brightness-4, name: Light mode}
+    - scheme: default
+      primary: indigo
+      accent: teal
+      toggle: {icon: material/brightness-7, name: Dark mode}
+  features: [navigation.sections, navigation.top, content.code.copy, search.highlight]
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc: {permalink: true}
+  - pymdownx.highlight
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+nav:
+  - Home: index.md
+  - Get started:
+      - Installation: installation.md
+      - Quickstart: quickstart.md
+      - Build from source: build-from-source.md
+  - Serve:
+      - OpenAI server: openai-server.md
+      - Configuration: configuration.md
+      - Supported models: supported-models.md
+      - Model validation: model-validation.md
+  - Operate:
+      - Operations: operations.md
+      - Metrics: metrics.md
+      - Trusted network: trusted-network.md
+  - Extend:
+      - Plugins: plugins.md
+      - Not included: not-included.md
