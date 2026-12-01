@@ -136,18 +136,18 @@ From the kind headers:
 The plugin host reads one JSON configuration file, loads the libraries it names, checks each one
 against the ABI, and keeps one provider table per process (`csrc/plugin_host/plugin_host.h`).
 
-**Where the file comes from.** `--plugin-config FILE` on `tnd-serve`
+**Where the file comes from.** `--plugin-config FILE` on `qix-serve`
 (`csrc/serve_auto/tnd_serve_main.cpp:235`) or on `tnd.serve` (`python/tnd/serve.py:1867-1874`),
 else the environment variable `TND_PLUGIN_CONFIG` (`csrc/plugin_host/loader.cpp:607-611`). With
 neither, the host opens no file and loads no library, and every kind runs its builtin.
-`tnd-serve` hands the file's absolute path to each rank and to the node router in
+`qix-serve` hands the file's absolute path to each rank and to the node router in
 `TND_PLUGIN_CONFIG` (`csrc/serve_auto/tnd_serve_main.cpp:293-300`).
 
 **Which process loads which kinds** (`role_hosts`, `csrc/plugin_host/builtins.cpp:62-69`):
 
 | Process | Kinds it resolves |
 |---|---|
-| `tnd-serve` (the launcher) | `MODEL_SOURCE` only |
+| `qix-serve` (the launcher) | `MODEL_SOURCE` only |
 | each rank (`python -m tnd.serve`, through `python/tnd/_plugins.py`) | every kind except `ROUTING` |
 | `tnd-node-router` | `ROUTING`, and the identity stage of `ADMISSION` ([trusted-network.md](trusted-network.md#node-router-and-the-identity-plugin)) |
 
@@ -193,7 +193,7 @@ process starts. Two kinds are the exception, listed below: a refused `model_sour
 entry stops start-up.
 
 **What stops start-up.** The process prints the reason and exits with status 2
-(`tnd-serve`: `csrc/serve_auto/tnd_serve_main.cpp:289-292`; a rank:
+(`qix-serve`: `csrc/serve_auto/tnd_serve_main.cpp:289-292`; a rank:
 `python/tnd/_plugins.py:108-110`; the router: `csrc/distributed/node_router_main.cpp:226-229`):
 
 - the configuration file cannot be read, fails the owner and mode rule, is not valid JSON, has an
@@ -209,7 +209,7 @@ entry stops start-up.
 - two plugins offer the same kind, the kind takes one provider, and `prefer` names neither. The
   same holds for two `ADMISSION` providers of one stage.
 
-**The provider table.** `tnd-serve` prints a header line, one `provider <kind> = ...` row for each
+**The provider table.** `qix-serve` prints a header line, one `provider <kind> = ...` row for each
 of the 16 kinds, and one line per refusal (`csrc/plugin_host/loader.cpp:496-536`). Each rank logs
 its own table. The router logs the header, its `routing` row and any refusal. With no
 configuration the header reads `plugins: none configured`.
@@ -222,7 +222,7 @@ runs: the table row reads `loaded; not called in this build`.
 
 | Kind | What the engine calls | Where |
 |---|---|---|
-| `MODEL_SOURCE` | `open` before the first read of the model, in `tnd-serve` and again in each rank; the rank then reads every model file under the directory the provider returned | `csrc/plugin_host/loader.cpp:686-769`, `python/tnd/_plugins.py:113-153` |
+| `MODEL_SOURCE` | `open` before the first read of the model, in `qix-serve` and again in each rank; the rank then reads every model file under the directory the provider returned | `csrc/plugin_host/loader.cpp:686-769`, `python/tnd/_plugins.py:113-153` |
 | `ADMISSION` | the identity stage only: `admit` on every request of all 10 HTTP routes, before the handler, and `release` when an inference request ends. The quota and capacity stages are not called. | `csrc/server/http_server.cpp:372-457`, `:953-1030` |
 | `EVENTS` | `drain`, when the provider's own thread calls the host's `events_pump`. The engine writes request, usage, security and admin events for the classes the provider subscribed to. | `csrc/plugin_host/events.h`, `csrc/plugin_host/events.cpp:300-303` |
 | `CHANNEL_SECURITY` | `on_connect` and `on_accept` on the four rank sockets, before the first byte, and `close` when a connection with a session ends. A provider that asks for the per-frame seal is refused and the socket is closed: the sealed path is not built. | `csrc/distributed/channel_hook.h`, `csrc/distributed/channel_hook.cpp:70-100` |

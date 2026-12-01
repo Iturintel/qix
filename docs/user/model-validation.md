@@ -2,7 +2,7 @@
 
 Each model qix supports in v1 is checked twice:
 
-1. **The CPU check.** `tnd-serve` plans the launch for a given GPU node on a machine with no GPU. The test
+1. **The CPU check.** `qix-serve` plans the launch for a given GPU node on a machine with no GPU. The test
    is in the `serve_auto` row of `tests/CORE_SET.json`, the core set that
    `python3 scripts/core_set.py local` runs ([build-from-source.md](build-from-source.md)).
 2. **The GPU check.** The model loads, serves and answers correctly on a real node of that kind. This is
@@ -12,7 +12,7 @@ A model is validated on a node only when both checks pass.
 
 ## The v1 models
 
-| Model | `config.json` used by the CPU check | Profile `tnd-serve` picks |
+| Model | `config.json` used by the CPU check | Profile `qix-serve` picks |
 |---|---|---|
 | DeepSeek-V4-Flash | `tests/fixtures/deepseek_v4_flash/config.json` | `deepseek-v4-flash` |
 | DeepSeek-V4.1-Flash | `tests/fixtures/deepseek_v41/config.json` | `deepseek-v41-flash` |
@@ -37,7 +37,7 @@ file is checked in.
 
 ```bash
 # One model, one node: prints the plan and the commands it would start; starts nothing.
-HF_HUB_OFFLINE=1 tnd-serve --dry-run --assume-node b300x4 -- --model tests/fixtures/deepseek_v4_flash
+HF_HUB_OFFLINE=1 qix-serve --dry-run --assume-node b300x4 -- --model tests/fixtures/deepseek_v4_flash
 
 # Every v1 model on every node below (gtest; builds with the host-only build, no CUDA):
 ./build/tnd_serve_auto_tests --gtest_filter='ServeAutoV1Models.*'
@@ -47,7 +47,7 @@ HF_HUB_OFFLINE=1 tnd-serve --dry-run --assume-node b300x4 -- --model tests/fixtu
 No GPU is probed. `--model` is a directory holding `config.json`, so nothing is read from the network.
 
 The test is `ServeAutoV1Models.EveryV1ModelGetsAProfileAndALayoutOnEveryTargetNode` in
-`tests/test_serve_auto.cpp`. For each model and node it runs the built `tnd-serve` binary and checks:
+`tests/test_serve_auto.cpp`. For each model and node it runs the built `qix-serve` binary and checks:
 
 - the `auto-config: model ... -> profile <name>` line names the expected profile, and the config came from
   the fixture;
@@ -57,7 +57,7 @@ The test is `ServeAutoV1Models.EveryV1ModelGetsAProfileAndALayoutOnEveryTargetNo
 
 ## Result today (2026-11-28)
 
-Layouts as `tnd-serve` printed them on a CPU box. "refused" means `tnd-serve` stops with exit 2 and starts
+Layouts as `qix-serve` printed them on a CPU box. "refused" means `qix-serve` stops with exit 2 and starts
 nothing.
 
 | Model | 1x B300 | 2x B300 | 4x B300 | 8x B300 | 1x B200 | 4x B200 | 8x B200 | 1x H200 | 4x H200 | 8x H200 |
@@ -76,7 +76,7 @@ do that.
 
 These come from the profile files. The CPU check records them; it does not change them.
 
-| Model | Node | Reason `tnd-serve` prints |
+| Model | Node | Reason `qix-serve` prints |
 |---|---|---|
 | V4-Flash | any H200 | no working layout on Hopper yet |
 | V4.1-Flash | 1x B300, 1x B200 | one GPU cannot hold about 510 GB of weights; it needs 2 or more GPUs |
@@ -86,7 +86,7 @@ These come from the profile files. The CPU check records them; it does not chang
 
 - Qwen3-30B-A3B gets the profile named `moe-hopper` on B200 and B300 too. The profile's own description says
   so (its Blackwell rule was added 2026-11-25). The name reads as Hopper-only. Behaviour is not affected.
-- `tnd-serve` plans V4.1-Flash, but the Python model registry still lists `DeepseekV41ForCausalLM` in
+- `qix-serve` plans V4.1-Flash, but the Python model registry still lists `DeepseekV41ForCausalLM` in
   `REFUSING_ARCHITECTURES` (`python/tnd/models/__init__.py`). The profile sets `TND_V41_SERVE=1` on every
   rank, which is the gate the V4.1 model code reads. Enabling V4.1 by default is separate work and needs the
   GPU check.
@@ -95,7 +95,7 @@ These come from the profile files. The CPU check records them; it does not chang
 
 | Question | CPU check | GPU check |
 |---|---|---|
-| Does `tnd-serve` recognise the model from its `config.json`? | yes | yes |
+| Does `qix-serve` recognise the model from its `config.json`? | yes | yes |
 | Does it pick the intended profile and a layout, or refuse with a stated reason? | yes | yes |
 | Does it do so with no network access? | yes | not tested |
 | Do the GPU name, memory and compute capability match the real card? | no: they are the planner's built-in figures for the family (B300 268 GiB, B200 179 GiB, H200 141 GiB, H100 80 GiB) | yes |

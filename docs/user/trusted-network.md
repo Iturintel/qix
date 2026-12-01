@@ -10,7 +10,7 @@ Terms used on this page:
 - **Rank**: one `python -m tnd.serve` process. It holds one share of the model on its GPU(s).
 - **Copy**: one rank (or one lockstep group of ranks) that serves requests on its own. Several
   copies on one host sit behind the node router.
-- **Node router**: `tnd-node-router`, the C++ front end that `tnd-serve` starts when it runs more
+- **Node router**: `tnd-node-router`, the C++ front end that `qix-serve` starts when it runs more
   than one rank on a host. It forwards requests to the copies.
 - **Rank 0**: the first rank of a tensor-parallel or expert-parallel group. The other ranks of the
   group connect to it.
@@ -25,7 +25,7 @@ Terms used on this page:
 - The rank-to-rank sockets that qix opens bind `MASTER_ADDR`, which defaults to `127.0.0.1`.
 - One rank-to-rank socket is opened by torch, not by qix. Torch decides where it listens, on one
   host too (see "Sockets that ignore `MASTER_ADDR`").
-- `tnd-serve` starts every group of ranks on one host. A group that spans hosts is not part of the
+- `qix-serve` starts every group of ranks on one host. A group that spans hosts is not part of the
   open engine ([not-included.md](not-included.md)).
 - Put an authenticating proxy (for example nginx or Envoy with your own auth) in front of any
   HTTP listener that is not on loopback. qix does not check who sent a request.
@@ -37,21 +37,21 @@ Terms used on this page:
 | Launch path | Default bind | Where the default is set |
 |---|---|---|
 | `python -m tnd.serve` | `127.0.0.1` | `python/tnd/serve.py:1673` (`--host`, default `127.0.0.1`) |
-| `tnd-serve` with one rank | `127.0.0.1` | `python/tnd/serve.py:1673`: `tnd-serve` runs the rank with the operator's arguments and adds no `--host` (`csrc/serve_auto/tnd_serve_main.cpp:405-412`) |
-| `tnd-serve` with several ranks | node router on `--host`, default `127.0.0.1` | `csrc/serve_auto/tnd_serve_main.cpp:418` |
+| `qix-serve` with one rank | `127.0.0.1` | `python/tnd/serve.py:1673`: `qix-serve` runs the rank with the operator's arguments and adds no `--host` (`csrc/serve_auto/tnd_serve_main.cpp:405-412`) |
+| `qix-serve` with several ranks | node router on `--host`, default `127.0.0.1` | `csrc/serve_auto/tnd_serve_main.cpp:418` |
 | `tnd-node-router` run by hand | `127.0.0.1` | `csrc/distributed/node_router.h:326` |
 | `python -m tnd.router` | `127.0.0.1` | `python/tnd/router.py:358` (`--host`, default `127.0.0.1`) |
 | `python -m tnd.dp_router` | `127.0.0.1` | `python/tnd/dp_router.py:600` (`--host`, default `127.0.0.1`) |
 
-When `tnd-serve` runs several ranks, each rank's own HTTP port binds `127.0.0.1`
+When `qix-serve` runs several ranks, each rank's own HTTP port binds `127.0.0.1`
 (`csrc/serve_auto/launch.cpp:241`). The rank ports start at `--port` + 10000
 (`csrc/serve_auto/tnd_serve_main.cpp:425`). Only the node router listens on the address you chose
 (`csrc/serve_auto/launch.cpp:282`).
 
-`tnd-serve` and `tnd-node-router` print one line at start-up when they listen on loopback only
+`qix-serve` and `tnd-node-router` print one line at start-up when they listen on loopback only
 (`csrc/serve_auto/tnd_serve_main.cpp:400-403`, `csrc/distributed/node_router_main.cpp:237-238`).
 That line says how to listen on every interface. A rank started as `python -m tnd.serve` with no
-`tnd-serve` on the machine prints no such line.
+`qix-serve` on the machine prints no such line.
 
 **Packaged build only.** The systemd unit `tnd-server` reads `TND_HOST` from
 `/etc/tnd-server/tnd-server.conf`; the shipped value is `127.0.0.1`. The launch scripts
@@ -64,7 +64,7 @@ wins.
 Pass `--host 0.0.0.0`:
 
 ```bash
-tnd-serve --model <MODEL> --host 0.0.0.0 --port 8000
+qix-serve --model <MODEL> --host 0.0.0.0 --port 8000
 ```
 
 **Packaged build only.** For the systemd unit, set `TND_HOST=0.0.0.0` in
@@ -124,7 +124,7 @@ first and the loopback rule runs after it. With no such plugin, nothing checks t
 
 ### Node router and the identity plugin
 
-`tnd-serve` hands the same plugin file to the ranks and to the node router. The router loads the
+`qix-serve` hands the same plugin file to the ranks and to the node router. The router loads the
 identity stage of `ADMISSION` from it, and only that stage: quota and capacity stay in the ranks.
 With an identity provider loaded:
 
@@ -147,7 +147,7 @@ With an identity provider loaded:
 sends `GET /health` to each copy, with no client behind it. The plugin ABI
 (`include/tnd/plugin/admission.h`) gives the router no credential of its own for such internal
 calls. An identity provider in the ranks must therefore admit `TND_ROUTE_HEALTH` from the router's
-peer address, which is loopback when `tnd-serve` started the copies. A provider that refuses it
+peer address, which is loopback when `qix-serve` started the copies. A provider that refuses it
 makes every copy read DOWN, and the router answers 503 until the probe passes.
 
 ## Rank-to-rank sockets
@@ -167,7 +167,7 @@ These sockets carry no authentication and no encryption.
 
 ### Port families
 
-`tnd-serve` gives each expert-parallel group, or each copy, its own `MASTER_PORT`. The families
+`qix-serve` gives each expert-parallel group, or each copy, its own `MASTER_PORT`. The families
 are 10 ports apart (`csrc/serve_auto/launch.cpp:236-246`): the first is the base port, the second
 is base + 10, and so on. The base is `TND_SERVE_MASTER_PORT`, else `MASTER_PORT`, else 29500
 (`csrc/serve_auto/tnd_serve_main.cpp:427-428`). With the default base, the first family's ports
@@ -202,7 +202,7 @@ One case falls back to every interface, and prints a line that says so:
   happens with a cloud public address that NAT maps onto a private interface. Rank 0 then listens
   on `0.0.0.0` (`csrc/distributed/rank_bind.h:247-258`).
 
-When `tnd-serve` starts an expert-parallel group on one host, it sets `MASTER_ADDR=127.0.0.1` for
+When `qix-serve` starts an expert-parallel group on one host, it sets `MASTER_ADDR=127.0.0.1` for
 each rank (`csrc/serve_auto/launch.cpp:257`). The four listeners above then stay on loopback. The
 torch-owned socket below does not follow that setting.
 
@@ -232,7 +232,7 @@ cannot bind them to loopback from its own code.
 - the expert-parallel exchange group's TCPStore (`python/tnd/_ep_runner.py:651-652`,
   `python/tnd/_ep_runner.py:698`, override `TND_EP_A2A_PORT`).
 
-`tnd-serve` separates expert-parallel groups by port family, so two groups do not meet. A process
+`qix-serve` separates expert-parallel groups by port family, so two groups do not meet. A process
 that runs tensor parallelism and expert parallelism in one family (`TND_MOE_EP_HYBRID=1`) has both
 on `MASTER_PORT` + 3. Set one of the two overrides there. Whether the two listeners are ever open
 at the same moment is not measured.
@@ -263,11 +263,11 @@ matters when an untrusted party can reach the socket or send requests.
    prefix-cache key (`extra_key_lo`, `extra_key_hi`) in clear
    (`csrc/distributed/tp_batch_channel.cpp:257`, `csrc/distributed/tp_batch_channel.cpp:261-262`).
    Anyone who can read the traffic between ranks reads the prompts and the cache keys.
-2. **`tnd-serve` fetches `config.json` over the network.** When the model's `config.json` is not
-   in the local Hugging Face cache, `tnd-serve` runs `curl` against `HF_ENDPOINT` (default
+2. **`qix-serve` fetches `config.json` over the network.** When the model's `config.json` is not
+   in the local Hugging Face cache, `qix-serve` runs `curl` against `HF_ENDPOINT` (default
    `https://huggingface.co`) to fetch it (`csrc/serve_auto/model_config.cpp:110-119`). An `HF_TOKEN`,
    when set, goes in the `Authorization` header. Set `HF_HUB_OFFLINE=1` to stop the fetch
-   (`csrc/serve_auto/model_config.cpp:106`); `tnd-serve` then reads only the local cache.
+   (`csrc/serve_auto/model_config.cpp:106`); `qix-serve` then reads only the local cache.
 3. **A client can turn off the end-of-sequence stop.** The request body may set `ignore_eos` and
    `min_tokens` (`csrc/server/openai_schema.h:24`, `csrc/server/openai_schema.h:27`; parsed at
    `csrc/server/openai_schema.cpp:84-86` and `csrc/server/openai_schema.cpp:92`). With `ignore_eos`
@@ -283,7 +283,7 @@ matters when an untrusted party can reach the socket or send requests.
 
 ## What to do
 
-- Keep the ranks of one group on one host. `tnd-serve` does this.
+- Keep the ranks of one group on one host. `qix-serve` does this.
 - Leave `MASTER_ADDR` at its default.
 - Firewall the rank ports from everything but the host itself: ports +1 to +4 of every port family
   in use (29501 to 29504 for the first group at the default base, 29511 to 29514 for the second),

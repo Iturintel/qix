@@ -5,7 +5,7 @@ and shows how to read the lines the launcher prints at start.
 
 ## 0. Install
 
-There are two ways. Both give you the `tnd-serve` command this page uses.
+There are two ways. Both give you the `qix-serve` command this page uses.
 
 **Install the wheel** with `uv` (recommended) or `pip`. No C++ compiler is needed, but the serving
 machine must have a CUDA toolkit with `nvcc`: FlashInfer may compile an attention kernel at warm-up:
@@ -21,8 +21,8 @@ Python, so you type no version. The wheel is not on PyPI yet: once it is, the li
 the machine needs and how to fill that folder.
 
 **Or build from source**, for development: [build-from-source.md](build-from-source.md). A build
-does not put `tnd-serve` on your `PATH`. Either install it (`cmake --install build`), or run it
-from the build tree: every `tnd-serve` below is then `PYTHONPATH=$PWD/build ./build/tnd-serve`.
+does not put `qix-serve` on your `PATH`. Either install it (`cmake --install build`), or run it
+from the build tree: every `qix-serve` below is then `PYTHONPATH=$PWD/build ./build/tnd-serve`.
 
 The example model is `Qwen/Qwen2.5-7B-Instruct`. Any model on
 [supported-models.md](supported-models.md) works the same way.
@@ -30,7 +30,7 @@ The example model is `Qwen/Qwen2.5-7B-Instruct`. Any model on
 ## 1. See the plan without starting anything
 
 ```bash
-tnd-serve --dry-run --model Qwen/Qwen2.5-7B-Instruct
+qix-serve --dry-run --model Qwen/Qwen2.5-7B-Instruct
 ```
 
 `--dry-run` probes the GPUs, reads the checkpoint's `config.json`, picks a serving profile and
@@ -40,14 +40,14 @@ plan resolved; `2` means it was refused (the reason is in the log).
 ## 2. Start the server
 
 ```bash
-tnd-serve --model Qwen/Qwen2.5-7B-Instruct
+qix-serve --model Qwen/Qwen2.5-7B-Instruct
 ```
 
 - `--model` takes a Hugging Face repository id or a local directory.
 - The server listens on `127.0.0.1:8000` by default. Pass `--host 0.0.0.0` to listen on every
   interface, and `--port` to change the port. Read [trusted-network.md](trusted-network.md) before
   you open the port to a network: qix has no authentication of its own.
-- You pass no other flag. `tnd-serve` and the rank derive the layout, batch size, KV-cache size
+- You pass no other flag. `qix-serve` and the rank derive the layout, batch size, KV-cache size
   and kernel choices themselves ([configuration.md](configuration.md)).
 
 The server is ready when the rank logs:
@@ -91,7 +91,7 @@ Every route and every request field is on [openai-server.md](openai-server.md).
 
 ## 5. Read the start-up log
 
-`tnd-serve` prints its decisions on stderr, one line each, prefixed `[tnd-serve] auto-config:`.
+`qix-serve` prints its decisions on stderr, one line each, prefixed `[tnd-serve] auto-config:`.
 The lines come from `csrc/serve_auto/tnd_serve_main.cpp:390-398`. Their shape is:
 
 ```text
@@ -105,16 +105,16 @@ The lines come from `csrc/serve_auto/tnd_serve_main.cpp:390-398`. Their shape is
 | `profile` | Which serving profile matched the checkpoint. `default` means none matched: the model runs as one process. |
 | `node` | What the probe found: the GPU count, the first GPU's name, compute capability and memory, and the host memory, driver and CUDA version when known. |
 | `layout` | How the GPUs are used, and the rule's reason. `single GPU` is one process; `<n> replicas, one per GPU, behind tnd-node-router` is one copy per GPU; `<g> EP group(s) of <n> ranks` is expert parallelism. |
-| `refused --` | The profile has no working layout for this node. `tnd-serve` exits with code `2` and starts nothing. |
+| `refused --` | The profile has no working layout for this node. `qix-serve` exits with code `2` and starts nothing. |
 | `override` | A flag you passed replaced a value the profile would have set. The line names both values. |
 
 Every reason is copied from the profile's rule. A rule with no measurement behind it says
 `unmeasured` in its reason.
 
-After `tnd-serve` hands over to the rank, the rank logs its own `auto-config:` lines (for example
+After `qix-serve` hands over to the rank, the rank logs its own `auto-config:` lines (for example
 the batch cap `max_num_seqs` and the prompt-token budget per step), each with its reason.
 
 ## 6. Stop the server
 
-Send `SIGTERM` to the `tnd-serve` process. On one GPU that process is the rank itself: `tnd-serve` replaces itself with the rank (`exec`). What the server does with requests still in flight is on
+Send `SIGTERM` to the `qix-serve` process. On one GPU that process is the rank itself: `qix-serve` replaces itself with the rank (`exec`). What the server does with requests still in flight is on
 [operations.md](operations.md).

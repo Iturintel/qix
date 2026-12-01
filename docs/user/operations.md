@@ -8,9 +8,9 @@ Terms used on this page:
 
 - **Rank**: one `python -m tnd.serve` process with its own HTTP port.
 - **Copy**: one rank (or one lockstep group of ranks) that serves requests on its own.
-- **Node router**: `tnd-node-router`, the front end `tnd-serve` starts when it runs more than one
+- **Node router**: `tnd-node-router`, the front end `qix-serve` starts when it runs more than one
   rank on a host. Clients talk to the router; the router talks to the copies.
-- **Supervisor**: `tnd-serve` itself, when it starts several ranks and the router and waits on them
+- **Supervisor**: `qix-serve` itself, when it starts several ranks and the router and waits on them
   (`csrc/serve_auto/launch.cpp`).
 - **EP convoy**: the expert-parallel mode, where several ranks run each step together.
 - **Packaged build**: an install made from a qix `.deb` package, with its systemd units. That
@@ -101,7 +101,7 @@ at start-up (`csrc/server/py_module.cpp:326-334`).
 - **EP convoy.** Under the expert-parallel convoy the ranks leave together, so a rank does not
   drain. SIGTERM aborts the requests in flight (`csrc/server/serve_loop.cpp:3386-3390`). The rank logs
   `shutdown drain: off under the EP convoy` at start-up (`csrc/server/py_module.cpp:336`).
-- **Behind the node router.** When `tnd-serve` runs several copies, it sends SIGTERM to every
+- **Behind the node router.** When `qix-serve` runs several copies, it sends SIGTERM to every
   process at the same moment, the router included (`csrc/serve_auto/launch.cpp:331`). On SIGTERM
   the router closes its listener and cuts every request it is forwarding
   (`csrc/distributed/node_router_main.cpp:255`, `csrc/distributed/node_router.cpp:2063`). The
@@ -109,7 +109,7 @@ at start-up (`csrc/server/py_module.cpp:326-334`).
   release, a client of a multi-copy launch is not protected by the drain.
 - **SIGINT.** Ctrl-C stops at once.
 
-To take one copy out of service, send SIGTERM to that copy's process, not to `tnd-serve`. This
+To take one copy out of service, send SIGTERM to that copy's process, not to `qix-serve`. This
 works only in the `replicas` layout. There the supervisor logs `exited; the router reroutes its
 traffic` and keeps the other copies serving (`csrc/serve_auto/launch.cpp:401`). In the `ep` layout a
 rank that exits makes the supervisor log `exited while serving -- tearing the launch down` and stop
@@ -119,7 +119,7 @@ drain at all (`csrc/server/serve_loop.cpp:3386-3390`).
 In the `replicas` layout, the copy's `/health` turns `503` and the copy finishes what it has for up
 to 10 s. Three things still hold:
 
-- The supervisor never restarts the copy. The node serves with one copy fewer until `tnd-serve` is
+- The supervisor never restarts the copy. The node serves with one copy fewer until `qix-serve` is
   restarted.
 - From the SIGTERM until the router's next probe (up to 2 s), the router still sends new requests to
   that copy. The copy refuses them with `503` `engine unavailable`, and the router passes that answer

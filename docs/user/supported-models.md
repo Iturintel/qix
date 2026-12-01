@@ -9,7 +9,7 @@ Two lists decide what runs:
 - **The model registry** (`python/tnd/models/__init__.py:11`, `_MODEL_REGISTRY`) maps a
   checkpoint's `architectures` entry to the qix model class that loads it. An architecture not in
   it is refused at load.
-- **The serving profiles** (`csrc/serve_auto/profiles/*.json`) tell `tnd-serve` which layout to use
+- **The serving profiles** (`csrc/serve_auto/profiles/*.json`) tell `qix-serve` which layout to use
   on which GPUs. An architecture with no profile runs as one process on one GPU (the `default`
   profile). [configuration.md](configuration.md) explains profiles.
 
@@ -35,7 +35,7 @@ Notes:
 
 - `DeepseekV41ForCausalLM` is in `REFUSING_ARCHITECTURES` (`python/tnd/models/__init__.py:107`):
   the model class refuses to load unless `TND_V41_SERVE=1` is set. Every rule of the
-  `deepseek-v41-flash` profile sets it, so a launch through `tnd-serve` gets it without a flag.
+  `deepseek-v41-flash` profile sets it, so a launch through `qix-serve` gets it without a flag.
 - gpt-oss's MXFP4 expert GEMM is built for sm_90 only, so gpt-oss runs on H100 and H200.
 - `KimiK25ForConditionalGeneration` is a multimodal wrapper. qix loads its text tower and drops
   the vision tower; the server reads only text parts of a message.
@@ -43,7 +43,7 @@ Notes:
 ### Weight formats
 
 The loader reads unquantized bf16 and fp16 weights, fp8, compressed-tensors pack-quantized 4-bit
-(symmetric, group), and mxfp4 for gpt-oss only. `tnd-serve` refuses any other
+(symmetric, group), and mxfp4 for gpt-oss only. `qix-serve` refuses any other
 `quantization_config.quant_method` before it starts a rank
 (`csrc/serve_auto/serving_profile.cpp:240-250`).
 
@@ -63,7 +63,7 @@ The pooling method is looked up per model id in `python/tnd/embedding/registry.p
 
 ## GPU families
 
-`tnd-serve` sorts the node into a family: `b300`, `b200`, `h200`, `h100`, `other` or `none`
+`qix-serve` sorts the node into a family: `b300`, `b200`, `h200`, `h100`, `other` or `none`
 (`csrc/serve_auto/serve_plan.cpp:14-36`). A profile rule names families; a rule with no family
 applies to any GPU, including `other` (for example an A100, an L4 or a GH200).
 

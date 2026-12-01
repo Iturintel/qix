@@ -13,7 +13,7 @@ Two scripts and the results of our latest runs.
 Start the server, then run the load from a second shell:
 
 ```bash
-tnd-serve --model Qwen/Qwen2.5-7B-Instruct          # or vLLM / SGLang on the same port
+qix-serve --model Qwen/Qwen2.5-7B-Instruct          # or vLLM / SGLang on the same port
 python3 benchmarks/bench_generation_server.py --mode server \
     --model Qwen/Qwen2.5-7B-Instruct --port 8000 \
     --concurrency 64 --input-len 1024 --output-len 256 --output run-c64.json

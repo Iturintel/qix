@@ -1,0 +1,8 @@
+#!/bin/sh
+# qix-serve: the public name of tnd-serve. It runs the same binary with the same flags, so every option, log line
+# and exit code is tnd-serve's. Written by the export (oss/public-qix-serve); installed beside tnd-serve.
+here=$(dirname "$0")
+if [ -x "$here/tnd-serve" ]; then
+    exec "$here/tnd-serve" "$@"
+fi
+exec tnd-serve "$@"
