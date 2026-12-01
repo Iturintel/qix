@@ -40,8 +40,8 @@ its file instead: `uv pip install ./wheels/<that file>`.
 
 **The wheel is not on PyPI yet.** Once it is published, drop `--find-links ./wheels/` and the
 line is `uv pip install iturai-qix`. Until then, fill the folder by building the wheel once, on a
-machine with a CUDA toolkit. The [README's Quickstart](../../README.md#quickstart), step 1a, has
-the full commands; in short:
+machine with a CUDA toolkit. [Build from source](build-from-source.md) has the full commands; in
+short:
 
 ```bash
 python3 -m venv .build-venv && source .build-venv/bin/activate

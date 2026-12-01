@@ -1,6 +1,6 @@
 # qix user documentation
 
-qix (qix) is an LLM inference server with a paged KV cache. The work that other
+qix is an LLM inference server with a paged KV cache. The work that other
 engines do in Python on every step runs in C++ here: the scheduler, the KV block manager, the
 batch assembler, the HTTP server, the tokenizer and the chat template. Python loads the model,
 runs the forward pass on the GPU, and holds policy and configuration. The server speaks the
