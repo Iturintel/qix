@@ -102,7 +102,7 @@ jobs:
           set -euo pipefail
           for W in dist/iturai_qix-*manylinux_2_28*.whl; do
             L="$(unzip -Z1 "$W")"
-            for want in .data/scripts/tnd-serve .data/scripts/tnd-serve-launch .data/data/share/tnd/serving-profiles/ \
+            for want in .data/scripts/tnd-serve .data/scripts/qix-serve .data/scripts/tnd-serve-launch .data/data/share/tnd/serving-profiles/ \
                         tnd/libtnd_paged_cuda.so tnd/abi.json tnd/_paged_core.cpython-; do
               grep -qF -- "$want" <<<"$L" || { echo "::error::$W is missing $want"; exit 1; }
             done

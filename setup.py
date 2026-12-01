@@ -82,7 +82,7 @@ LAUNCHER_TARGETS = ("tnd-serve", "tnd-node-router")
 # Shell launchers copied from the source tree into the same place. tnd-serve
 # starts each rank through tnd-serve-launch when it is on PATH
 # (csrc/serve_auto/tnd_serve_main.cpp `rank_command`).
-LAUNCHER_SCRIPTS = ("scripts/deb/tnd-serve-launch",)
+LAUNCHER_SCRIPTS = ("scripts/deb/tnd-serve-launch", "scripts/qix-serve")
 # The serving profiles, and where the wheel puts them relative to the install
 # prefix. tnd-serve reads <its own directory>/../share/tnd/serving-profiles
 # first, which is this directory for <venv>/bin/tnd-serve.

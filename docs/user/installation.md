@@ -11,22 +11,22 @@ A source build installs in one of two ways:
 
 | Way | What you get | What you do not get |
 |---|---|---|
-| The CMake build, then `cmake --install` ([build-from-source.md](build-from-source.md)) | the `tnd` Python package and its compiled modules, the `tnd-serve` launcher, `tnd-node-router`, the serving profiles, the shared libraries | the parts that are not in the open tree (the last table on this page) |
-| `pip install .` from the repository root | the `tnd` Python package and its compiled modules, `tnd-serve`, `tnd-node-router`, `tnd-serve-launch` and the serving profiles, built by CMake under `setup.py` | the shared libraries under `<prefix>/lib`, the C++ headers and the `tnd-enable` tools |
+| The CMake build, then `cmake --install` ([build-from-source.md](build-from-source.md)) | the `tnd` Python package and its compiled modules, the `qix-serve` launcher, `tnd-node-router`, the serving profiles, the shared libraries | the parts that are not in the open tree (the last table on this page) |
+| `pip install .` from the repository root | the `tnd` Python package and its compiled modules, `qix-serve`, `tnd-node-router`, `tnd-serve-launch` and the serving profiles, built by CMake under `setup.py` | the shared libraries under `<prefix>/lib`, the C++ headers and the `tnd-enable` tools |
 
 This page lists what the machine needs first, and what each way puts where.
 
 ## Install the wheel
 
 The wheel is named `iturai-qix`; the Python import name is `tnd`. It holds what a served model
-needs: the `tnd` package and its compiled modules, the CUDA library, `tnd-serve`,
+needs: the `tnd` package and its compiled modules, the CUDA library, `qix-serve`,
 `tnd-node-router`, `tnd-serve-launch` and the serving profiles.
 
 ```bash
 uv venv --python 3.12 && source .venv/bin/activate
 uv pip install iturai-qix --find-links ./wheels/
-tnd-serve --dry-run --model Qwen/Qwen2.5-7B-Instruct     # prints the plan, starts nothing
-tnd-serve --model Qwen/Qwen2.5-7B-Instruct
+qix-serve --dry-run --model Qwen/Qwen2.5-7B-Instruct     # prints the plan, starts nothing
+qix-serve --model Qwen/Qwen2.5-7B-Instruct
 ```
 
 `pip install iturai-qix --find-links ./wheels/` works the same way. You do not have to activate
@@ -79,7 +79,7 @@ and the fix (`pip install torch==2.8.0`). It does not fall back to a slower path
 What was run, and what was not:
 
 - One B200, Ubuntu 24.04, Python 3.12, 2026-12-01: the install took 16 s with its dependencies,
-  and `tnd-serve --model Qwen/Qwen2.5-7B-Instruct` answered its first request 142 s after start.
+  and `qix-serve --model Qwen/Qwen2.5-7B-Instruct` answered its first request 142 s after start.
 - That machine had a CUDA toolkit installed. FlashInfer compiled its kernels with it at the first
   start. A machine with the driver only is not supported.
 - No other GPU, no multi-GPU layout and no DeepSeek-V4 model has been served from the wheel. The
@@ -152,10 +152,10 @@ results into the wheel's `tnd/` package (`setup.py:158-229`):
 | `tnd/_paged_cuda` | when `nvcc` is found through `CUDACXX`, `CUDA_HOME` or `PATH` (`setup.py:113-122`); otherwise the build is host-only |
 | `tnd/libtnd_paged_cuda.so` (the CUDA library the sampler and the DeepSeek-V4 kernels load) and `tnd/abi.json` (the `torch` and CUDA it was built with) | when `nvcc` is found |
 | `tnd/sampling_profiles.yaml`, the Triton config files under `tnd/kernels/configs/` | always (`setup.py:56-59`) |
-| `tnd-serve`, `tnd-node-router`, `tnd-serve-launch`, in the environment's `bin` | always |
+| `qix-serve`, `tnd-node-router`, `tnd-serve-launch`, in the environment's `bin` | always |
 | the serving profiles, in `<environment>/share/tnd/serving-profiles` | always |
 
-`tnd-serve` finds the profiles beside itself: it reads `<its directory>/../share/tnd/serving-profiles`
+`qix-serve` finds the profiles beside itself: it reads `<its directory>/../share/tnd/serving-profiles`
 first. The wheel's version comes from the nearest `v0.*` git tag: `0.1.0` on the tag, `0.1.1.dev7` seven commits
 past it, and `0.1.0.dev<commit count>` when there is none. It never carries a `+<sha>` label.
 
@@ -172,7 +172,7 @@ After the build on [build-from-source.md](build-from-source.md), `cmake --instal
 
 | What | Destination | Rule |
 |---|---|---|
-| `tnd-serve` (the launcher) | `<prefix>/bin` | `CMakeLists.txt:2389` |
+| `qix-serve` (the launcher) | `<prefix>/bin` | `CMakeLists.txt:2389` |
 | `tnd-node-router` | `<prefix>/bin` | `CMakeLists.txt:2387` |
 | Serving profiles | `<prefix>/share/tnd/serving-profiles` | `CMakeLists.txt:2390-2392` |
 | `libtnd_paged_core.so`, and `libtnd_paged_cuda.so` with CUDA | `<prefix>/lib` | `CMakeLists.txt:2385`, `:2394` |
@@ -206,8 +206,8 @@ You can also run without installing: see "Run from the build tree" on
 ## Check the install
 
 ```bash
-tnd-serve --help                       # prints the usage line
-tnd-serve --dry-run --model Qwen/Qwen2.5-7B-Instruct
+qix-serve --help                       # prints the usage line
+qix-serve --dry-run --model Qwen/Qwen2.5-7B-Instruct
 python3 -c "import tnd, tnd._paged_core; print('ok')"
 ```
 
@@ -220,5 +220,5 @@ commands it would run, and starts nothing. [quickstart.md](quickstart.md) explai
 |---|---|---|
 | `import tnd` fails with `_paged_core` not loading, and the message names an ABI mismatch | the compiled modules were built for a different Python than the one running | rebuild with the Python you run, and with the `torch` installed in it |
 | A second server on the same host stops at start on a port bind | both servers count their internal ports from the same `MASTER_PORT` ([trusted-network.md](trusted-network.md)) | give each server its own `--port` and its own `MASTER_PORT` |
-| The server stops with an out-of-memory error while it loads | the weights and the KV pool do not fit this GPU | use a GPU with more memory, or more GPUs; `tnd-serve --dry-run` prints the plan first |
+| The server stops with an out-of-memory error while it loads | the weights and the KV pool do not fit this GPU | use a GPU with more memory, or more GPUs; `qix-serve --dry-run` prints the plan first |
 | The first start takes minutes | the server loads the weights and records CUDA graphs before it listens | wait for the `TND server listening` line ([quickstart.md](quickstart.md)) |

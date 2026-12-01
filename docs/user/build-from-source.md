@@ -6,7 +6,7 @@ first.
 
 ## Host-only build (no GPU, no CUDA)
 
-A host-only build holds the C++ scheduler, block manager and batch assembler, the `tnd-serve`
+A host-only build holds the C++ scheduler, block manager and batch assembler, the `qix-serve`
 launcher, the node router and the unit tests. It cannot serve a model.
 
 ```bash
@@ -92,7 +92,7 @@ export PYTHONPATH="$PWD/build"
 ./build/tnd-serve --model Qwen/Qwen2.5-7B-Instruct
 ```
 
-From the build tree, `tnd-serve`:
+From the build tree, `qix-serve`:
 
 - finds the serving profiles in `csrc/serve_auto/profiles/` (the last place it looks,
   `csrc/serve_auto/tnd_serve_main.cpp:98-111`);

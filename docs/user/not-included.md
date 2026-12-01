@@ -9,7 +9,7 @@ runs its built-in behaviour.
 
 - **Multi-node serving.** Expert-parallel and lockstep groups that span hosts (the cross-host
   convoy) and the discovery of other nodes. The open engine runs its groups inside one host:
-  `tnd-serve` starts every rank of a group on the machine it runs on, with `MASTER_ADDR=127.0.0.1`.
+  `qix-serve` starts every rank of a group on the machine it runs on, with `MASTER_ADDR=127.0.0.1`.
   The rank sockets still read `MASTER_ADDR` ([trusted-network.md](trusted-network.md)), but nothing
   in the open engine starts, discovers or supervises a group on several hosts.
 - **The fleet router.** Routing requests across several nodes. The open node router places

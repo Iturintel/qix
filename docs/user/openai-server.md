@@ -8,7 +8,7 @@ GPU is run by the rank's Python model runner, which the serve loop calls once pe
 and the ones it ignores, the response shapes and the status codes. It describes the code as it is
 at this commit.
 
-Where `tnd-serve` starts several copies, `tnd-node-router` listens on the public port and forwards
+Where `qix-serve` starts several copies, `tnd-node-router` listens on the public port and forwards
 each request to one copy. The router serves five of the routes below: `/health`, `/metrics`,
 `/v1/models`, `/v1/chat/completions` and `/v1/completions` (`csrc/distributed/node_router.cpp:1843-1906`).
 The other five exist only on each copy's own port. The router's own behaviour is on

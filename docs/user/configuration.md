@@ -10,13 +10,13 @@ auto-configuration. Report it.
 
 Two programs make decisions, in this order:
 
-1. **`tnd-serve`** (C++, `csrc/serve_auto/`) decides the **layout**: how many processes, on which
+1. **`qix-serve`** (C++, `csrc/serve_auto/`) decides the **layout**: how many processes, on which
    GPUs, behind which router.
 2. **The rank**, `python3 -m tnd.serve` (`python/tnd/serve.py`, `python/tnd/config.py`), decides
    everything inside one process: KV-cache size, batch size, prompt-token budget per step, KV
    storage type, kernels.
 
-## What `tnd-serve` reads
+## What `qix-serve` reads
 
 | Input | How | Code |
 |---|---|---|
@@ -34,14 +34,14 @@ The name decides first; compute capability 10.3 alone also means `b300`, and 10.
 A compute-capability-9 card whose name says neither H100 nor H200 is split by memory at 100 GiB.
 A GH200 is `other`.
 
-`tnd-serve` refuses to start, with exit code `2`, when the checkpoint declares a weight
+`qix-serve` refuses to start, with exit code `2`, when the checkpoint declares a weight
 quantization the loader cannot read (`csrc/serve_auto/serving_profile.cpp:240-250`). The loader
 reads unquantized bf16 and fp16, fp8, compressed-tensors pack-quantized 4-bit (symmetric, group),
 and mxfp4 for gpt-oss only.
 
 ## Serving profiles
 
-A serving profile is one JSON file in the profile directory. `tnd-serve` loads every `*.json` file
+A serving profile is one JSON file in the profile directory. `qix-serve` loads every `*.json` file
 there in name order (`csrc/serve_auto/serving_profile.cpp:479`), and the first profile whose
 `match` block fits the checkpoint is used (`:504`). With none, the profile is `default`: one
 process, layout unchanged.
@@ -82,7 +82,7 @@ Rules are tried in order, and the first whose `when` holds decides
 | `when.weights_max_gpu_share` | the estimated weights are at most this share of one GPU's memory |
 | `layout` | `single` (one process), `replicas` (one whole copy per GPU, behind `tnd-node-router`), or `ep` (expert-parallel groups) |
 | `max_group` | with `ep`: the widest group; the group is the widest width up to this that divides the expert count |
-| `refuse` | no layout: `tnd-serve` logs the text and exits with code `2` |
+| `refuse` | no layout: `qix-serve` logs the text and exits with code `2` |
 | `reason` | the evidence for the rule, printed in the `layout` line |
 | `args` | `tnd.serve` flags the rule adds. A flag you pass yourself wins, and the log prints an `override` line. |
 | `env` | environment variables the rule sets for the rank |
@@ -109,17 +109,17 @@ sets:
 - the sampling defaults, from the checkpoint's `generation_config.json` (`--generation-config auto`).
 
 Each choice is logged as an `auto-config:` line with its reason. A flag you pass always wins over
-the derived value. `--no-auto-config` turns auto-config off in both places. `tnd-serve` skips the
+the derived value. `--no-auto-config` turns auto-config off in both places. `qix-serve` skips the
 profile, logs `auto-config: off (--no-auto-config); layout unchanged` and starts one process
 (`csrc/serve_auto/tnd_serve_main.cpp:303-306`). The rank then skips its own derivation and uses the
 raw defaults and your flags.
 
-## `tnd-serve` flags
+## `qix-serve` flags
 
 From the usage text (`csrc/serve_auto/tnd_serve_main.cpp:69-74`):
 
 ```text
-usage: tnd-serve [--dry-run [--assume-node <family>x<count>]] [--layout single|ep|replicas --group-size N [--groups N]] [--profile-dir DIR] [--rank-python PATH] [--plugin-config FILE] [--] <tnd.serve flags>
+usage: qix-serve [--dry-run [--assume-node <family>x<count>]] [--layout single|ep|replicas --group-size N [--groups N]] [--profile-dir DIR] [--rank-python PATH] [--plugin-config FILE] [--] <tnd.serve flags>
 ```
 
 | Flag | Meaning |
@@ -131,19 +131,19 @@ usage: tnd-serve [--dry-run [--assume-node <family>x<count>]] [--layout single|e
 | `--groups N` | With `--layout ep`: number of groups (default 1) |
 | `--profile-dir DIR` | Where the serving profiles are |
 | `--rank-python PATH` | Start ranks as `PATH -m tnd.serve` |
-| `--plugin-config FILE` | The plugin configuration file ([plugins.md](plugins.md)). `tnd-serve` prints the provider table and hands the file to every rank and to the router in `TND_PLUGIN_CONFIG`. A file it refuses stops the launch with exit code `2`. Without the flag and the variable, no file is read. |
+| `--plugin-config FILE` | The plugin configuration file ([plugins.md](plugins.md)). `qix-serve` prints the provider table and hands the file to every rank and to the router in `TND_PLUGIN_CONFIG`. A file it refuses stops the launch with exit code `2`. Without the flag and the variable, no file is read. |
 | `-h`, `--help` | Print the usage line |
 
 Every other argument goes to each rank unchanged. `--` separates the two sets when needed.
 
 Passing a layout flag of `tnd.serve` (`--tensor-parallel-size`, `--expert-parallel-size`,
-`--tp-rank`, `--ep-rank`) with any value other than a size of 1 or a rank of 0 also skips the profile: `tnd-serve` logs
+`--tp-rank`, `--ep-rank`) with any value other than a size of 1 or a rank of 0 also skips the profile: `qix-serve` logs
 `layout left as set` and starts one process (`csrc/serve_auto/launch.cpp:25-26`, `:126-133`). The
 layout environment variables do the same (`csrc/serve_auto/launch.cpp:27-29`): `TND_EP_WORLD_SIZE`
 or `TND_TP_WORLD_SIZE` other than 1, `TND_EP_RANK` or `TND_TP_RANK` other than 0, and any value of
 `TND_AUTOCONFIG_CHILD` or `TND_DISTRIBUTED_MANIFEST`.
 
-### Environment read by `tnd-serve`
+### Environment read by `qix-serve`
 
 | Variable | Meaning |
 |---|---|
@@ -151,11 +151,11 @@ or `TND_TP_WORLD_SIZE` other than 1, `TND_EP_RANK` or `TND_TP_RANK` other than 0
 | `TND_SERVE_LOG_DIR` | Where rank logs go in a multi-rank layout (default `/var/log/tnd`, else `/tmp`) |
 | `TND_SERVE_RANK_PORT` | The first rank's port behind the router (default `--port` + 10000) |
 | `TND_SERVE_MASTER_PORT` | The rendezvous port of an EP group (default `$MASTER_PORT`, else 29500) |
-| `TND_ROUTE_KEY` | The router's placement key: `session` (default), `load` or `pending`. `tnd-serve` refuses any other value (`csrc/serve_auto/launch.cpp:277-279`). `tnd-node-router` run by hand also takes `prefix`, through `--route-key` or this variable (`csrc/distributed/node_router_main.cpp:97-104`). |
-| `TND_NODE_ROUTER` | Path of `tnd-node-router`, when it is not on `PATH` or next to `tnd-serve` |
+| `TND_ROUTE_KEY` | The router's placement key: `session` (default), `load` or `pending`. `qix-serve` refuses any other value (`csrc/serve_auto/launch.cpp:277-279`). `tnd-node-router` run by hand also takes `prefix`, through `--route-key` or this variable (`csrc/distributed/node_router_main.cpp:97-104`). |
+| `TND_NODE_ROUTER` | Path of `tnd-node-router`, when it is not on `PATH` or next to `qix-serve` |
 | `TND_SERVE_RANK_CMD` | The command that starts a rank. Default: `tnd-serve-launch --` when that wrapper is on `PATH` (it ships with the `.deb` package only), else `python3 -m tnd.serve` (`csrc/serve_auto/tnd_serve_main.cpp:121-128`) |
 | `TND_PLUGIN_CONFIG` | The plugin configuration file, when `--plugin-config` is not given |
-| `CUDA_VISIBLE_DEVICES` | The GPUs `tnd-serve` may use |
+| `CUDA_VISIBLE_DEVICES` | The GPUs `qix-serve` may use |
 | `HF_HUB_OFFLINE`, `HF_ENDPOINT` | How `config.json` is fetched (above) |
 
 `TND_ROUTE_KEY` changes which copy a request lands on, and so how often a prompt hits the prefix
@@ -175,7 +175,7 @@ users meet:
 | `--dtype` | `auto`, `float16`, `bfloat16` or `float32` |
 | `--trust-remote-code` | Pass `trust_remote_code=True` to the Hugging Face loaders |
 | `--generation-config auto\|off` | Use the checkpoint's sampling defaults, or the OpenAI constants |
-| `--no-auto-config` | Turn off auto-config: `tnd-serve` skips the profile and starts one process, and the rank skips its own derivation |
+| `--no-auto-config` | Turn off auto-config: `qix-serve` skips the profile and starts one process, and the rank skips its own derivation |
 | `--no-prefix-caching` | Turn off prefix caching (on by default) |
 | `--kv-cache-dtype auto\|fp8_e4m3fn` | KV storage type. Unset: auto-config decides. `fp8_e4m3fn` is lossy. |
 | `--quantization` | Weight quantization of the linear layers: `fp8_e4m3fn`, `w4a16` or `int8_w8a8`. Lossy. |

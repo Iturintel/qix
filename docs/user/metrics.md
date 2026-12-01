@@ -24,7 +24,7 @@ Terms used on this page:
 - **Rank**: one `python -m tnd.serve` process.
 - **Copy**: one rank (or lockstep group of ranks) behind the node router; its index is its place in
   the router's list of upstreams, starting at 0.
-- **Node router**: `tnd-node-router`, the front end `tnd-serve` starts when it runs more than one
+- **Node router**: `tnd-node-router`, the front end `qix-serve` starts when it runs more than one
   copy on a host.
 
 ## Per rank
@@ -103,7 +103,7 @@ A rank that does not record request metrics writes one comment line in place of 
   units create `/run/tnd`. Nothing in the open source tree creates either one.
 
   So on a host that has neither, a build from source, a `pip` install, `python -m tnd.serve` and
-  `tnd-serve` run by hand all record no request metrics: their `/metrics` holds the token counters, the out-of-memory counters
+  `qix-serve` run by hand all record no request metrics: their `/metrics` holds the token counters, the out-of-memory counters
   and the comment line, and no `vllm:` series, no `tnd_kv_blocks_*` gauge and no
   `tnd_prefix_cache_block_*` counter. The rank logs one of three lines
   (`csrc/server/engine_metrics_page.cpp:278-307`):
