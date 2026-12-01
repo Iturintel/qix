@@ -1,0 +1,1105 @@
+[
+ {
+  "name": "single_user",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think>"
+ },
+ {
+  "name": "system_user",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>You are a helpful assistant.<｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think>"
+ },
+ {
+  "name": "multi_turn",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "assistant",
+    "content": "391"
+   },
+   {
+    "role": "user",
+    "content": "And 18*23?"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>You are a helpful assistant.<｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think>391<｜end▁of▁sentence｜><｜User｜>And 18*23?<｜Assistant｜></think>"
+ },
+ {
+  "name": "ends_with_assistant",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "assistant",
+    "content": "391"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think>391<｜end▁of▁sentence｜>"
+ },
+ {
+  "name": "thinking_single_user",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜><think>"
+ },
+ {
+  "name": "thinking_reasoning_dropped_before_last_user",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "assistant",
+    "content": "391",
+    "reasoning_content": "17*23 = 340 + 51."
+   },
+   {
+    "role": "user",
+    "content": "And 18*23?"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>You are a helpful assistant.<｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think>391<｜end▁of▁sentence｜><｜User｜>And 18*23?<｜Assistant｜><think>"
+ },
+ {
+  "name": "thinking_reasoning_kept_after_last_user",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "assistant",
+    "content": "391",
+    "reasoning_content": "17*23 = 340 + 51."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜><think>17*23 = 340 + 51.</think>391<｜end▁of▁sentence｜>"
+ },
+ {
+  "name": "thinking_keep_all_reasoning",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "assistant",
+    "content": "391",
+    "reasoning_content": "17*23 = 340 + 51."
+   },
+   {
+    "role": "user",
+    "content": "And 18*23?"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "drop_thinking": false,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜><think>17*23 = 340 + 51.</think>391<｜end▁of▁sentence｜><｜User｜>And 18*23?<｜Assistant｜><think>"
+ },
+ {
+  "name": "thinking_off_ignores_reasoning",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "assistant",
+    "content": "391",
+    "reasoning_content": "17*23 = 340 + 51."
+   },
+   {
+    "role": "user",
+    "content": "And 18*23?"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think>391<｜end▁of▁sentence｜><｜User｜>And 18*23?<｜Assistant｜></think>"
+ },
+ {
+  "name": "thinking_effort_max",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "drop_thinking": true,
+  "reasoning_effort": "max",
+  "expected": "<｜begin▁of▁sentence｜>Reasoning Effort: Absolute maximum with no shortcuts permitted.\nYou MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\nExplicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\nYou are a helpful assistant.<｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜><think>"
+ },
+ {
+  "name": "thinking_effort_high",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "drop_thinking": true,
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜>You are a helpful assistant.<｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜><think>"
+ },
+ {
+  "name": "chat_effort_max_has_no_prefix",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": "max",
+  "expected": "<｜begin▁of▁sentence｜>You are a helpful assistant.<｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think>"
+ },
+ {
+  "name": "unicode",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Réponds en français. 答えは日本語で。"
+   },
+   {
+    "role": "user",
+    "content": "Ünïcødé ✓ — 𝔘 {braces} <｜not a token｜>\n\ttab"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>Réponds en français. 答えは日本語で。<｜User｜>Ünïcødé ✓ — 𝔘 {braces} <｜not a token｜>\n\ttab<｜Assistant｜></think>"
+ },
+ {
+  "name": "empty_system",
+  "messages": [
+   {
+    "role": "system",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think>"
+ },
+ {
+  "name": "null_assistant_content",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "role": "user",
+    "content": "again"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think><｜end▁of▁sentence｜><｜User｜>again<｜Assistant｜></think>"
+ },
+ {
+  "name": "adjacent_users_merge",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "user",
+    "content": "Second line."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.\n\nSecond line.<｜Assistant｜></think>"
+ },
+ {
+  "name": "developer_dropped_in_thinking",
+  "messages": [
+   {
+    "role": "developer",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "assistant",
+    "content": "391"
+   },
+   {
+    "role": "user",
+    "content": "And 18*23?"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think>391<｜end▁of▁sentence｜><｜User｜>And 18*23?<｜Assistant｜><think>"
+ },
+ {
+  "name": "developer_kept_in_chat",
+  "messages": [
+   {
+    "role": "developer",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>Be brief.<｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think>"
+ },
+ {
+  "name": "system_only",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>You are a helpful assistant."
+ },
+ {
+  "name": "latest_reminder",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "latest_reminder",
+    "content": "Today is 2026-11-25."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜></think><｜latest_reminder｜>Today is 2026-11-25."
+ },
+ {
+  "name": "tools_system_user",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Paris for 3 days, then search 'café'."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      }
+     },
+     "name": "search",
+     "description": "Web search — ünïcode 東京"
+    }
+   }
+  ],
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>You are a helpful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}, \"name\": \"search\", \"description\": \"Web search — ünïcode 東京\"}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Paris for 3 days, then search 'café'.<｜Assistant｜></think>"
+ },
+ {
+  "name": "tools_no_system_gets_one",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris for 3 days, then search 'café'."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      }
+     },
+     "name": "search",
+     "description": "Web search — ünïcode 東京"
+    }
+   }
+  ],
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}, \"name\": \"search\", \"description\": \"Web search — ünïcode 東京\"}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Paris for 3 days, then search 'café'.<｜Assistant｜></think>"
+ },
+ {
+  "name": "tools_system_not_first",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Paris for 3 days, then search 'café'."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      }
+     },
+     "name": "search",
+     "description": "Web search — ünïcode 東京"
+    }
+   }
+  ],
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 17*23? Answer with just the number.You are a helpful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}, \"name\": \"search\", \"description\": \"Web search — ünïcode 東京\"}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Paris for 3 days, then search 'café'.<｜Assistant｜></think>"
+ },
+ {
+  "name": "tools_thinking_keeps_reasoning",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "assistant",
+    "content": "391",
+    "reasoning_content": "340 + 51."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Paris for 3 days, then search 'café'."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      }
+     },
+     "name": "search",
+     "description": "Web search — ünïcode 東京"
+    }
+   }
+  ],
+  "thinking_mode": "thinking",
+  "drop_thinking": true,
+  "reasoning_effort": "max",
+  "expected": "<｜begin▁of▁sentence｜>Reasoning Effort: Absolute maximum with no shortcuts permitted.\nYou MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\nExplicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\nYou are a helpful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}, \"name\": \"search\", \"description\": \"Web search — ünïcode 東京\"}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What is 17*23? Answer with just the number.<｜Assistant｜><think>340 + 51.</think>391<｜end▁of▁sentence｜><｜User｜>Weather in Paris for 3 days, then search 'café'.<｜Assistant｜><think>"
+ },
+ {
+  "name": "tool_call_then_result",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Paris for 3 days, then search 'café'."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\", \"days\": 3, \"opts\": {\"unit\": \"c\", \"x\": [1, 2.5, null, true]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "Sunny, 21 C"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      }
+     },
+     "name": "search",
+     "description": "Web search — ünïcode 東京"
+    }
+   }
+  ],
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>You are a helpful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}, \"name\": \"search\", \"description\": \"Web search — ünïcode 東京\"}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Paris for 3 days, then search 'café'.<｜Assistant｜></think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n<｜DSML｜parameter name=\"opts\" string=\"false\">{\"unit\": \"c\", \"x\": [1, 2.5, null, true]}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>Sunny, 21 C</tool_result><｜Assistant｜></think>"
+ },
+ {
+  "name": "results_sorted_by_call_order_then_user_text",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris for 3 days, then search 'café'."
+   },
+   {
+    "role": "assistant",
+    "content": "Two lookups.",
+    "reasoning_content": "Need weather and a search.",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\":\"Paris\"}"
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "search",
+       "arguments": "{\"q\": \"café 東京\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "b",
+    "content": "café results"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": "Sunny"
+   },
+   {
+    "role": "user",
+    "content": "Thanks, summarise."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      }
+     },
+     "name": "search",
+     "description": "Web search — ünïcode 東京"
+    }
+   }
+  ],
+  "thinking_mode": "thinking",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}, \"name\": \"search\", \"description\": \"Web search — ünïcode 東京\"}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Paris for 3 days, then search 'café'.<｜Assistant｜><think>Need weather and a search.</think>Two lookups.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"search\">\n<｜DSML｜parameter name=\"q\" string=\"true\">café 東京</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>Sunny</tool_result>\n\n<tool_result>café results</tool_result>\n\nThanks, summarise.<｜Assistant｜><think>"
+ },
+ {
+  "name": "tool_turns_without_request_tools_drop_thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris for 3 days, then search 'café'."
+   },
+   {
+    "role": "assistant",
+    "content": "Two lookups.",
+    "reasoning_content": "Need weather and a search.",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\":\"Paris\"}"
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "search",
+       "arguments": "{\"q\": \"café 東京\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": "Sunny"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "b",
+    "content": "r"
+   },
+   {
+    "role": "assistant",
+    "content": "It is sunny.",
+    "reasoning_content": "done"
+   },
+   {
+    "role": "user",
+    "content": "And tomorrow?"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>Weather in Paris for 3 days, then search 'café'.<｜Assistant｜></think>Two lookups.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"search\">\n<｜DSML｜parameter name=\"q\" string=\"true\">café 東京</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>Sunny</tool_result>\n\n<tool_result>r</tool_result><｜Assistant｜></think>It is sunny.<｜end▁of▁sentence｜><｜User｜>And tomorrow?<｜Assistant｜><think>"
+ },
+ {
+  "name": "arguments_not_json_and_empty",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris for 3 days, then search 'café'."
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "x",
+      "type": "function",
+      "function": {
+       "name": "search",
+       "arguments": "not json"
+      }
+     },
+     {
+      "id": "y",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "x",
+    "content": null
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "y"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      }
+     },
+     "name": "search",
+     "description": "Web search — ünïcode 東京"
+    }
+   }
+  ],
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}, \"name\": \"search\", \"description\": \"Web search — ünïcode 東京\"}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Paris for 3 days, then search 'café'.<｜Assistant｜></think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"search\">\n<｜DSML｜parameter name=\"arguments\" string=\"true\">not json</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"get_weather\">\n\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>None</tool_result>\n\n<tool_result></tool_result><｜Assistant｜></think>"
+ },
+ {
+  "name": "tool_result_parts",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris for 3 days, then search 'café'."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\", \"days\": 3, \"opts\": {\"unit\": \"c\", \"x\": [1, 2.5, null, true]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": [
+     {
+      "type": "text",
+      "text": "line 1"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "u"
+      }
+     },
+     {
+      "type": "text",
+      "text": "line 2"
+     },
+     {
+      "type": "text"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      }
+     },
+     "name": "search",
+     "description": "Web search — ünïcode 東京"
+    }
+   }
+  ],
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}, \"name\": \"search\", \"description\": \"Web search — ünïcode 東京\"}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Paris for 3 days, then search 'café'.<｜Assistant｜></think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n<｜DSML｜parameter name=\"opts\" string=\"false\">{\"unit\": \"c\", \"x\": [1, 2.5, null, true]}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>line 1\n\n[Unsupported image_url]\n\nline 2\n\n</tool_result><｜Assistant｜></think>"
+ },
+ {
+  "name": "tool_result_first_and_after_user",
+  "messages": [
+   {
+    "role": "tool",
+    "tool_call_id": "z",
+    "content": "orphan"
+   },
+   {
+    "role": "user",
+    "content": "What is 17*23? Answer with just the number."
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "z",
+    "content": "after user"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜><｜User｜><tool_result>orphan</tool_result>\n\nWhat is 17*23? Answer with just the number.\n\n<tool_result>after user</tool_result><｜Assistant｜></think>"
+ },
+ {
+  "name": "tool_call_result_generation_thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Paris for 3 days, then search 'café'."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\", \"days\": 3, \"opts\": {\"unit\": \"c\", \"x\": [1, 2.5, null, true]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "Sunny"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      }
+     },
+     "name": "search",
+     "description": "Web search — ünïcode 東京"
+    }
+   }
+  ],
+  "thinking_mode": "thinking",
+  "drop_thinking": true,
+  "reasoning_effort": null,
+  "expected": "<｜begin▁of▁sentence｜>You are a helpful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}, \"name\": \"search\", \"description\": \"Web search — ünïcode 東京\"}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Paris for 3 days, then search 'café'.<｜Assistant｜><think></think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n<｜DSML｜parameter name=\"opts\" string=\"false\">{\"unit\": \"c\", \"x\": [1, 2.5, null, true]}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>Sunny</tool_result><｜Assistant｜><think>"
+ }
+]

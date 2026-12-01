@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="2 14 504 132" width="504" height="132" role="img" aria-label="IturAI" fill="none">
+<title>IturAI</title>
+<g stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+<path d="M 10 34 H 40 L 62 56 H 112" stroke="#01A99F"/>
+<path d="M 10 80 H 112" stroke="#DB6E23"/>
+<path d="M 10 126 H 40 L 62 104 H 112" stroke="#0351E1"/>
+<path d="M 112 22 L 176 80 L 112 138 Z" stroke="#F6F6F4"/>
+<path d="M 152 46 H 134 V 74 H 146 V 86 H 134 V 114 H 152" stroke="#F6F6F4" stroke-linecap="square" stroke-linejoin="miter"/>
+<path d="M 146 44 L 206 62" stroke="#01A99F"/>
+<path d="M 148 80 H 230" stroke="#DB6E23"/>
+<path d="M 146 116 L 206 98" stroke="#0351E1"/>
+</g>
+<text x="277" y="113" font-family="Inter, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="92" font-weight="600" letter-spacing="-2.76" fill="#F6F6F4">Itur<tspan fill="#0351E1">A</tspan><tspan fill="#DB6E23">I</tspan></text>
+</svg>

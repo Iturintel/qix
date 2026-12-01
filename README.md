@@ -1,0 +1,125 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo/tnd-logo-dark.svg">
+    <img alt="qix: any model, any GPU, it configures itself" src="docs/assets/logo/tnd-logo-light.svg" width="100%">
+  </picture>
+</p>
+
+<p align="center"><a href="https://github.com/Iturintel/qix/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/Iturintel/qix/actions/workflows/ci.yml/badge.svg"></a></p>
+
+**qix** is an LLM inference server with an OpenAI-compatible HTTP API. One command, `tnd-serve`, reads your GPUs and
+the checkpoint and derives every engine setting from them. A model starts with no hand-set flags.
+
+[Install](#install) · [Quickstart](#quickstart) · [Models and GPUs](#models-and-gpus) · [How it works](#how-it-works) · [Documentation](#documentation) · [Contributing](#contributing)
+
+> **Status.** Early open-source release. There is no `LICENSE` file yet, so the terms are not stated. Each serving
+> rule names the measurement behind it, or says `UNMEASURED`.
+
+
+### Why qix
+
+- **The step loop is C++.** The scheduler, the paged KV block manager, the batch assembler, the HTTP server, the
+  tokenizer and the chat template run in C++. Python runs the model's forward pass and holds configuration.
+- **No flags to tune.** `tnd-serve` probes the GPUs and the checkpoint, then picks the layout (one process, replicas,
+  expert-parallel or tensor-parallel), the KV pool, the batch limits and the CUDA graph sizes. `--dry-run` prints
+  the plan without loading anything.
+- **Kernels per GPU.** FlashInfer, FlashMLA, CUTLASS, DeepGEMM and qix's own CUDA and Triton kernels are chosen per
+  model and per GPU generation, from Ampere to Blackwell Ultra.
+- **Existing clients work.** OpenAI chat and completions, streaming, tool calls, structured output and `/metrics`.
+----
+
+<p align="center"><img width="810" alt="image" src="https://github.com/user-attachments/assets/76939b1f-cfe1-4118-97ff-224aa88694d4" /></p>
+
+
+## Install
+
+You need:
+- Linux on x86_64;
+- an NVIDIA GPU and its driver;
+- a CUDA toolkit with `nvcc`, because FlashInfer compiles some attention kernels at first start;
+- Python 3.10 or 3.12.
+
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install iturai-qix          # or: pip install iturai-qix
+```
+
+The wheel installs `tnd-serve` and pulls the exact `torch` release it was built against. To build from source
+instead, see [docs/user/build-from-source.md](docs/user/build-from-source.md). The full install guide, with a
+table of common problems, is [docs/user/installation.md](docs/user/installation.md).
+
+## Quickstart
+
+```bash
+tnd-serve --dry-run --model Qwen/Qwen2.5-7B-Instruct   # print the plan for your GPUs, start nothing
+tnd-serve --model Qwen/Qwen2.5-7B-Instruct             # serve on 127.0.0.1:8000
+```
+
+From a second shell:
+
+```bash
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen2.5-7B-Instruct","messages":[{"role":"user","content":"Hello"}],"max_tokens":16}'
+```
+
+To plan for a node you do not have, add `--assume-node <family>x<count>`, for example `b300x8`. The families are
+`h100`, `h200`, `b200` and `b300`. The server has no authentication and no TLS. Keep it on a trusted network
+([docs/user/trusted-network.md](docs/user/trusted-network.md)). The quickstart with the start-up log explained is
+[docs/user/quickstart.md](docs/user/quickstart.md).
+
+## Models and GPUs
+
+| Family | Example checkpoints | Formats |
+| :--- | :--- | :--- |
+| Llama, Mistral, GLM | Llama 3.x, Mistral 7B | bf16, fp16, block FP8 |
+| Qwen2, Qwen3 dense | Qwen2.5-7B/14B-Instruct | bf16, fp16, block FP8 |
+| Qwen3 MoE | Qwen3-30B-A3B, Qwen3-235B-A22B-FP8 | bf16, block FP8 |
+| gpt-oss (Hopper) | gpt-oss-20b, gpt-oss-120b | MXFP4 |
+| DeepSeek MLA | DeepSeek-V2/V3, GLM-5.1-FP8 | bf16, block FP8 |
+| DeepSeek-V4, V4.1 (Blackwell) | DeepSeek-V4-Flash, V4.1-Flash | FP8/MXFP8 dense, FP4/MXFP4 experts |
+| Kimi (text tower) | Kimi K2.5 | compressed-tensors int4 |
+| Embeddings (Python API) | BGE, E5, gte, GTE-Qwen2 | bf16, fp16 |
+
+GPUs: Ampere (A100, A10), Ada (L4, L40S), Hopper (H100, H200), Blackwell (B200) and Blackwell Ultra (B300). An
+architecture outside the table, AWQ and NVFP4 are refused at start, with the reason. The list per architecture,
+and the layout `tnd-serve` picks on each node, is in [docs/user/supported-models.md](docs/user/supported-models.md).
+
+## How it works
+
+```mermaid
+flowchart LR
+    C["client: OpenAI HTTP"] --> S["C++ server, tokenizer,<br/>scheduler, KV blocks, batch"]
+    S --> R["model runner, CUDA graphs<br/>(Python + GPU kernels)"]
+    R --> S
+    A["auto-config: GPUs + checkpoint<br/>-> serving profile"] -.-> S
+```
+
+- Start-up: `tnd-serve` reads the GPUs (NVML) and the checkpoint. It picks the first matching rule of a JSON
+  serving profile (`csrc/serve_auto/profiles/`), sizes the KV pool from free memory, captures CUDA graphs and times
+  kernel variants. It prints every value it chose on `auto-config:` lines.
+- Configuration: any engine flag overrides a derived value, and the log says so. See
+  [docs/user/configuration.md](docs/user/configuration.md).
+- Plugins: a shared library can supply admission, events, the model source and channel security through the
+  plugin ABI in `include/tnd/plugin/`. See [docs/user/plugins.md](docs/user/plugins.md).
+
+## Documentation
+
+| Page | Covers |
+| :--- | :--- |
+| [installation](docs/user/installation.md) · [build-from-source](docs/user/build-from-source.md) | What a machine needs; the CMake build |
+| [quickstart](docs/user/quickstart.md) | One GPU, one request, the start-up log |
+| [openai-server](docs/user/openai-server.md) | Routes, request fields, streaming |
+| [configuration](docs/user/configuration.md) · [supported-models](docs/user/supported-models.md) | Derived values and flags; architectures and GPUs |
+| [operations](docs/user/operations.md) · [metrics](docs/user/metrics.md) · [trusted-network](docs/user/trusted-network.md) | Readiness, shutdown, `/metrics`, what qix listens on |
+| [plugins](docs/user/plugins.md) · [not-included](docs/user/not-included.md) | The plugin ABI; what this repository leaves out |
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md): the build, the core tests (`python3 scripts/core_set.py local --changed`),
+the pull request, and the sign-off ([DCO](DCO)). The `ci` workflow runs the same core tests and a wheel build on
+every pull request. Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+- **A bug.** Open an issue with the output of `tnd-serve --dry-run --model <model>`, `nvidia-smi -L`, and the
+  `auto-config:` lines and the error from the start-up log.
+- **A vulnerability.** Do not open an issue. Report it privately as [SECURITY.md](SECURITY.md) describes.
+- **Third-party code.** [NOTICE](NOTICE) lists the code built into qix and each component's licence.

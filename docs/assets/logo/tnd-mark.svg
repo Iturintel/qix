@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 160" width="300" height="160" role="img" aria-label="TensorNativeDriver mark">
+<title>TensorNativeDriver</title>
+<g fill="none" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+<path d="M 6 30 H 18 L 34 52 H 44" stroke="#01A99F"/>
+<path d="M 6 80 H 44" stroke="#DB6E23"/>
+<path d="M 6 130 H 18 L 34 108 H 44" stroke="#0351E1"/>
+</g>
+<rect x="104" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="115" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="126" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="137" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="148" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="159" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="170" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="181" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="192" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="44" y="12" width="12" height="136" rx="4" fill="#6e7781"/>
+<rect x="56" y="22" width="236" height="112" rx="18" fill="none" stroke="#6e7781" stroke-width="8"/>
+<rect x="74" y="36" width="88" height="84" rx="12" fill="none" stroke="#6e7781" stroke-width="5"/>
+<rect x="85" y="45" width="20" height="20" rx="4" fill="#01A99F"/>
+<rect x="111" y="45" width="20" height="20" rx="4" fill="#01A99F"/>
+<rect x="137" y="45" width="20" height="20" rx="4" fill="#6e7781" fill-opacity="0.28"/>
+<rect x="85" y="71" width="20" height="20" rx="4" fill="#DB6E23"/>
+<rect x="111" y="71" width="20" height="20" rx="4" fill="#DB6E23"/>
+<rect x="137" y="71" width="20" height="20" rx="4" fill="#DB6E23"/>
+<rect x="85" y="97" width="20" height="20" rx="4" fill="#0351E1"/>
+<rect x="111" y="97" width="20" height="20" rx="4" fill="#6e7781" fill-opacity="0.28"/>
+<rect x="137" y="97" width="20" height="20" rx="4" fill="#6e7781" fill-opacity="0.28"/>
+<circle cx="230" cy="78" r="42" fill="none" stroke="#6e7781" stroke-width="6"/>
+<g transform="translate(230 78)">
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#01A99F" transform="rotate(0)"/>
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#DB6E23" transform="rotate(60)"/>
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#0351E1" transform="rotate(120)"/>
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#01A99F" transform="rotate(180)"/>
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#DB6E23" transform="rotate(240)"/>
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#0351E1" transform="rotate(300)"/>
+<circle r="9" fill="#6e7781"/></g>
+</svg>

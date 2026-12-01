@@ -1,0 +1,2 @@
+# Run-log rows are append-only JSON lines: a merge or rebase keeps both sides' rows instead of a conflict.
+.github/events/*.jsonl merge=union

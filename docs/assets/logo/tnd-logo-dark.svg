@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 300" width="1160" height="300" role="img" aria-label="TensorNativeDriver, by IturAI: Any model. Any GPU. It configures itself.">
+<title>TensorNativeDriver by IturAI</title>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f1a30"/><stop offset="1" stop-color="#0a0e17"/></linearGradient>
+<pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1.4" fill="#c9d1d9" fill-opacity="0.07"/></pattern>
+<radialGradient id="glowA"><stop offset="0" stop-color="#01A99F" stop-opacity="0.3"/><stop offset="1" stop-color="#01A99F" stop-opacity="0"/></radialGradient>
+<radialGradient id="glowB"><stop offset="0" stop-color="#0351E1" stop-opacity="0.24"/><stop offset="1" stop-color="#0351E1" stop-opacity="0"/></radialGradient>
+<radialGradient id="glowC"><stop offset="0" stop-color="#DB6E23" stop-opacity="0.15"/><stop offset="1" stop-color="#DB6E23" stop-opacity="0"/></radialGradient>
+<linearGradient id="edge" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#01A99F" stop-opacity="0.75"/><stop offset="0.55" stop-color="#0351E1" stop-opacity="0.55"/><stop offset="1" stop-color="#DB6E23" stop-opacity="0.65"/></linearGradient>
+<clipPath id="card"><rect width="1160" height="300" rx="28"/></clipPath>
+</defs>
+<rect width="1160" height="300" rx="28" fill="url(#bg)"/>
+<g clip-path="url(#card)">
+<rect width="1160" height="300" fill="url(#dots)"/>
+<ellipse cx="194.0" cy="150.0" rx="300" ry="220" fill="url(#glowA)"/>
+<ellipse cx="334.0" cy="340" rx="360" ry="200" fill="url(#glowB)"/>
+<ellipse cx="1040" cy="-30" rx="380" ry="200" fill="url(#glowC)"/>
+</g>
+<rect x="1" y="1" width="1158" height="298" rx="27" fill="none" stroke="url(#edge)" stroke-width="2"/>
+<g transform="translate(56 58.0) scale(1.15)">
+<g fill="none" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+<path d="M 6 30 H 18 L 34 52 H 44" stroke="#01A99F"/>
+<path d="M 6 80 H 44" stroke="#DB6E23"/>
+<path d="M 6 130 H 18 L 34 108 H 44" stroke="#0351E1"/>
+</g>
+<rect x="104" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="115" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="126" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="137" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="148" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="159" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="170" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="181" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="192" y="134" width="7" height="12" rx="1.5" fill="#DB6E23"/>
+<rect x="44" y="12" width="12" height="136" rx="4" fill="#e6edf3"/>
+<rect x="56" y="22" width="236" height="112" rx="18" fill="#111a2b" stroke="#e6edf3" stroke-width="8"/>
+<rect x="74" y="36" width="88" height="84" rx="12" fill="none" stroke="#e6edf3" stroke-width="5"/>
+<rect x="85" y="45" width="20" height="20" rx="4" fill="#01A99F"/>
+<rect x="111" y="45" width="20" height="20" rx="4" fill="#01A99F"/>
+<rect x="137" y="45" width="20" height="20" rx="4" fill="#e6edf3" fill-opacity="0.2"/>
+<rect x="85" y="71" width="20" height="20" rx="4" fill="#DB6E23"/>
+<rect x="111" y="71" width="20" height="20" rx="4" fill="#DB6E23"/>
+<rect x="137" y="71" width="20" height="20" rx="4" fill="#DB6E23"/>
+<rect x="85" y="97" width="20" height="20" rx="4" fill="#0351E1"/>
+<rect x="111" y="97" width="20" height="20" rx="4" fill="#e6edf3" fill-opacity="0.2"/>
+<rect x="137" y="97" width="20" height="20" rx="4" fill="#e6edf3" fill-opacity="0.2"/>
+<circle cx="230" cy="78" r="42" fill="none" stroke="#e6edf3" stroke-width="6"/>
+<g transform="translate(230 78)">
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#01A99F" transform="rotate(0)"/>
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#DB6E23" transform="rotate(60)"/>
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#0351E1" transform="rotate(120)"/>
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#01A99F" transform="rotate(180)"/>
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#DB6E23" transform="rotate(240)"/>
+<path d="M 0 -9 C 13 -14 24 -26 20 -38 C 9 -37 2 -25 0 -9 Z" fill="#0351E1" transform="rotate(300)"/>
+<circle r="9" fill="#e6edf3"/></g>
+</g>
+<text x="441.0" y="142.0" font-family="Inter, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="66" font-weight="700" letter-spacing="-1.6" fill="#f0f4f8">TensorNativeDriver</text>
+<text x="443.0" y="188.0" font-family="Inter, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="28" fill="#9aa7b8">Any model. Any GPU. It configures itself.</text>
+<text x="443.0" y="234.0" font-family="Inter, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="3" fill="#01A99F">EVERY LAYER MAPPED TO ITS FASTEST KERNEL, ON EVERY GPU</text>
+<text x="993.4545454545455" y="51.599999999999994" text-anchor="end" font-family="Inter, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="17" fill="#8b98a9">by</text>
+<g transform="translate(1005.4545454545455 30) scale(0.2273) translate(-2 -14)">
+<g fill="none" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+<path d="M 10 34 H 40 L 62 56 H 112" stroke="#01A99F"/>
+<path d="M 10 80 H 112" stroke="#DB6E23"/>
+<path d="M 10 126 H 40 L 62 104 H 112" stroke="#0351E1"/>
+<path d="M 112 22 L 176 80 L 112 138 Z" stroke="#F6F6F4"/>
+<path d="M 152 46 H 134 V 74 H 146 V 86 H 134 V 114 H 152" stroke="#F6F6F4" stroke-linecap="square" stroke-linejoin="miter"/>
+<path d="M 146 44 L 206 62" stroke="#01A99F"/>
+<path d="M 148 80 H 230" stroke="#DB6E23"/>
+<path d="M 146 116 L 206 98" stroke="#0351E1"/>
+</g>
+<text x="277" y="113" font-family="Inter, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="92" font-weight="600" letter-spacing="-2.76" fill="#F6F6F4">Itur<tspan fill="#0351E1">A</tspan><tspan fill="#DB6E23">I</tspan></text>
+</g>
+</svg>

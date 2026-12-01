@@ -1,0 +1,113 @@
+#ifndef TND_SERVER_CHAT_TEMPLATE_H
+#define TND_SERVER_CHAT_TEMPLATE_H
+
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "csrc/server/openai_schema.h"  // for ChatMessage
+
+// Forward-declare minja's chat_template so the header stays free of the minja
+// (and nlohmann::ordered_json) include. The concrete type is pulled in only by
+// chat_template.cpp (pimpl).
+namespace minja {
+class chat_template;
+}
+
+namespace tnd {
+namespace server {
+
+// A chat request the renderer refuses: a message kind it does not render, or a
+// control of the wrong type. The chat route answers HTTP 400 with the message.
+// Any other exception from rendering keeps its HTTP 500 (a minja error).
+class ChatRequestError : public std::invalid_argument {
+public:
+    using std::invalid_argument::invalid_argument;
+};
+
+// The prompt for one chat request, and whether its reply carries a reasoning
+// block the route must split off (DeepSeek-V4 in thinking mode: dsv4_reply_view).
+struct RenderedChat {
+    std::string prompt;
+    bool reply_thinking = false;
+};
+
+// Renders OpenAI chat messages into a single prompt string. Three formats,
+// fixed at start-up by select_chat_format:
+//  - kJinja: the checkpoint's Jinja chat template (minja).
+//  - kNewlineJoin: no template; each message's content + "\n".
+//  - kDeepseekV4: DeepSeek-V4's own format (dsv4_chat.h), for a checkpoint with
+//    no template whose tokenizer holds V4's sentinel tokens.
+class ChatTemplate {
+public:
+    enum class Format { kJinja, kNewlineJoin, kDeepseekV4 };
+
+    // The DeepSeek-V4 renderer.
+    static ChatTemplate deepseek_v4();
+
+    // Empty `source` => newline-join fallback (no minja). bos/eos optional.
+    explicit ChatTemplate(std::string source, std::string bos_token = "",
+                          std::string eos_token = "");
+    ~ChatTemplate();
+
+    // Non-copyable (holds a unique_ptr); movable.
+    ChatTemplate(const ChatTemplate&) = delete;
+    ChatTemplate& operator=(const ChatTemplate&) = delete;
+    ChatTemplate(ChatTemplate&&) noexcept;
+    ChatTemplate& operator=(ChatTemplate&&) noexcept;
+
+    // Jinja or newline join, exactly as before this renderer had a V4 format.
+    // On a kDeepseekV4 template it renders role/content pairs with thinking off.
+    std::string apply(const std::vector<ChatMessage>& messages,
+                      bool add_generation_prompt) const;
+
+    // The same, with the request's `tools` array (null for none), the way
+    // Hugging Face's apply_chat_template passes it: the template sees `tools`
+    // and full message objects (`tool_calls` with object arguments,
+    // `tool_call_id`, `name`), and writes the tool prompt itself. No prompt
+    // text for any model lives in this server.
+    // With null `tools` and no message carrying a tool field this is the
+    // two-argument form exactly: same inputs to minja, same options.
+    // On the tool path minja's own generic tool prompt (its "polyfills" for a
+    // template without tool support) is off. kDeepseekV4 does not take this
+    // path: render() reads the whole request.
+    std::string apply(const std::vector<ChatMessage>& messages,
+                      const nlohmann::ordered_json& tools,
+                      bool add_generation_prompt) const;
+
+    // The Jinja source, "" for the fallback and for kDeepseekV4.
+    // detect_tool_format reads it.
+    const std::string& source() const { return source_; }
+
+    // The chat route's entry: the whole request, so a format can read the full
+    // message objects and the request's thinking controls. kJinja and
+    // kNewlineJoin return apply(req.messages, tools, true), where `tools` is
+    // req.tools when req.tools_active() and null otherwise. Throws
+    // ChatRequestError for a request the format refuses.
+    RenderedChat render(const ChatCompletionRequest& req) const;
+
+    Format format() const { return format_; }
+    static const char* format_name(Format f);
+
+private:
+    ChatTemplate() = default;
+    std::string source_;
+    Format format_ = Format::kNewlineJoin;
+    bool empty_ = true;
+    std::unique_ptr<minja::chat_template> tmpl_;
+};
+
+// Pick the format for a checkpoint: a non-empty Jinja source wins; else V4 when
+// `has_added_token` holds every token of dsv4_format_tokens(); else the
+// newline join. `why` receives one sentence for the start-up log line.
+ChatTemplate::Format select_chat_format(
+    const std::string& jinja_source,
+    const std::function<bool(const std::string&)>& has_added_token,
+    std::string* why);
+
+}  // namespace server
+}  // namespace tnd
+
+#endif  // TND_SERVER_CHAT_TEMPLATE_H

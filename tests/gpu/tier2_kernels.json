@@ -1,0 +1,8 @@
+{
+  "_doc": "Which GPU tests belong to which kernel, for autobench's tier-2 validation (node/kernel_validate.py:test_files_for). The kernel's owner names its tests here, because that is the only mapping that cannot be wrong. Without an entry, autobench falls back to matching the kernel's name (architecture tag removed) against a whole _-separated part of the test's file name, and for csrc/quant/moe/moe_gemm_sm90.cu that fallback is wrong in both directions: it pulls in tests/test_fp8_moe_gemm.py, tests/test_nvfp4_moe_gemm.py and tests/test_w4a16_moe_gemm.py, which belong to other kernels, and it misses tests/test_gpt_oss_moe_gpu.py, which exercises this kernel through gpt-oss's MoE block. A kernel with no entry here keeps the fallback, so this file may stay partial. Paths must be tests/*.py that exist in the commit, at most 8 per kernel.",
+  "_only_gpu_tests": "List only files whose tests need the card. autobench counts an environment skip as 'did not run', but a CPU-only test file still contributes passes that do not prove the kernel launched. The CPU half of this kernel's contract is tests/test_moe_gemm_sm90.py, which runs on every pull request through tests/CORE_TESTS.txt.",
+  "csrc/quant/moe/moe_gemm_sm90.cu": [
+    "tests/test_moe_gemm_sm90_gpu.py",
+    "tests/test_gpt_oss_moe_gpu.py"
+  ]
+}

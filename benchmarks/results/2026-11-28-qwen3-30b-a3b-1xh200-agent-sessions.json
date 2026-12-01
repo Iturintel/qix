@@ -1,0 +1,149 @@
+{
+ "run_id": "20261128140321",
+ "date": "2026-11-28",
+ "model": "Qwen/Qwen3-30B-A3B",
+ "gpus": "1x NVIDIA H200",
+ "workload": "agent sessions: growing multi-turn coding-agent conversations, prompt p50 ~15k tokens",
+ "engines": {
+  "tnd": [
+   {
+    "concurrency": 32,
+    "completed": 2351,
+    "errors": 0,
+    "gen_tok_s": 717.0,
+    "req_s": 2.612,
+    "ttft_p50_ms": 310.4,
+    "ttft_p99_ms": 1597.6,
+    "itl_p50_ms": 30.83,
+    "itl_p99_ms": 98.96
+   },
+   {
+    "concurrency": 64,
+    "completed": 2061,
+    "errors": 0,
+    "gen_tok_s": 627.1,
+    "req_s": 2.29,
+    "ttft_p50_ms": 921.4,
+    "ttft_p99_ms": 90180.8,
+    "itl_p50_ms": 53.24,
+    "itl_p99_ms": 105.0
+   },
+   {
+    "concurrency": 128,
+    "completed": 1614,
+    "errors": 0,
+    "gen_tok_s": 493.4,
+    "req_s": 1.793,
+    "ttft_p50_ms": 12562.8,
+    "ttft_p99_ms": 167571.6,
+    "itl_p50_ms": 56.44,
+    "itl_p99_ms": 102.36
+   },
+   {
+    "concurrency": 256,
+    "completed": 1454,
+    "errors": 0,
+    "gen_tok_s": 442.4,
+    "req_s": 1.616,
+    "ttft_p50_ms": 36467.0,
+    "ttft_p99_ms": 318109.6,
+    "itl_p50_ms": 54.27,
+    "itl_p99_ms": 97.77
+   }
+  ],
+  "sglang": [
+   {
+    "concurrency": 32,
+    "completed": 2079,
+    "errors": 0,
+    "gen_tok_s": 632.6,
+    "req_s": 2.31,
+    "ttft_p50_ms": 211.7,
+    "ttft_p99_ms": 5440.6,
+    "itl_p50_ms": 29.31,
+    "itl_p99_ms": 457.9
+   },
+   {
+    "concurrency": 64,
+    "completed": 1022,
+    "errors": 0,
+    "gen_tok_s": 307.8,
+    "req_s": 1.136,
+    "ttft_p50_ms": 25210.2,
+    "ttft_p99_ms": 44060.9,
+    "itl_p50_ms": 31.48,
+    "itl_p99_ms": 1309.81
+   },
+   {
+    "concurrency": 128,
+    "completed": 1006,
+    "errors": 0,
+    "gen_tok_s": 309.1,
+    "req_s": 1.118,
+    "ttft_p50_ms": 80443.3,
+    "ttft_p99_ms": 121316.2,
+    "itl_p50_ms": 31.66,
+    "itl_p99_ms": 1223.74
+   },
+   {
+    "concurrency": 256,
+    "completed": 1218,
+    "errors": 0,
+    "gen_tok_s": 368.7,
+    "req_s": 1.353,
+    "ttft_p50_ms": 148571.7,
+    "ttft_p99_ms": 200442.6,
+    "itl_p50_ms": 32.68,
+    "itl_p99_ms": 1085.33
+   }
+  ],
+  "vllm": [
+   {
+    "concurrency": 32,
+    "completed": 1747,
+    "errors": 0,
+    "gen_tok_s": 533.6,
+    "req_s": 1.941,
+    "ttft_p50_ms": 263.6,
+    "ttft_p99_ms": 6406.0,
+    "itl_p50_ms": 31.6,
+    "itl_p99_ms": 354.41
+   },
+   {
+    "concurrency": 64,
+    "completed": 1045,
+    "errors": 0,
+    "gen_tok_s": 316.2,
+    "req_s": 1.161,
+    "ttft_p50_ms": 25774.8,
+    "ttft_p99_ms": 43600.4,
+    "itl_p50_ms": 34.37,
+    "itl_p99_ms": 361.58
+   },
+   {
+    "concurrency": 128,
+    "completed": 1029,
+    "errors": 0,
+    "gen_tok_s": 317.6,
+    "req_s": 1.143,
+    "ttft_p50_ms": 77857.2,
+    "ttft_p99_ms": 121933.0,
+    "itl_p50_ms": 34.15,
+    "itl_p99_ms": 358.95
+   },
+   {
+    "concurrency": 256,
+    "completed": 1246,
+    "errors": 0,
+    "gen_tok_s": 377.3,
+    "req_s": 1.384,
+    "ttft_p50_ms": 146701.4,
+    "ttft_p99_ms": 200230.2,
+    "itl_p50_ms": 34.91,
+    "itl_p99_ms": 323.36
+   }
+  ]
+ },
+ "note": "TND completes the most requests at every concurrency (c32 +13% gen tok/s over SGLang, c64 +104%, c128 +60%, c256 +20%), with the lowest ITL p99.",
+ "source": "TND's benchmark harness; every engine on the same node in the same run; numbers as published, not edited"
+}

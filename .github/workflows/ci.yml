@@ -1,0 +1,56 @@
+# CI for the public repository: every pull request and every push to main.
+#
+# One job on a CPU runner. It needs no GPU and no secret, so a pull request from a fork runs it in full:
+#   1. Builds the host-only engine (scheduler, KV block manager, batch assembler, HTTP server) with CMake.
+#   2. Runs the core set (tests/CORE_SET.json): about two tests per engine component, C++ and Python.
+#   3. Builds the host-only wheel and installs it into a fresh venv, so a broken setup.py or MANIFEST.in
+#      fails here and not at release time.
+# GPU kernels are checked by the release workflow's CUDA build and by maintainers on GPUs.
+#
+# Written by oss/prepare_public.py from the private repository (oss/public-ci.yml).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: host build, core tests, wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build
+          python -m pip install -q "cmake>=3.24,<4" "pybind11>=2.12" "setuptools>=69" wheel numpy pytest pytest-timeout pyyaml
+          python -m pip install -q "torch==2.8.0" --index-url https://download.pytorch.org/whl/cpu
+          cargo --version   # the tokenizer is built with Rust; the runner image carries it
+
+      - name: Core set (host build + C++ and Python core tests)
+        run: python scripts/core_set.py local
+
+      - name: Host-only wheel installs and imports
+        run: |
+          python -m pip wheel . --no-deps --no-build-isolation -w dist/
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install -q --no-deps dist/iturai_qix-*.whl
+          /tmp/wheel-venv/bin/pip install -q numpy
+          cd /tmp && /tmp/wheel-venv/bin/python -c "import tnd._paged_core; print('tnd._paged_core ok')"
+          /tmp/wheel-venv/bin/tnd-serve --help > /dev/null

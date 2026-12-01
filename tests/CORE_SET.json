@@ -1,0 +1,297 @@
+{
+  "_doc": [
+    "The core set: about two tests per engine component. Nothing else runs in .github/workflows/core-tests.yml.",
+    "Each entry names tests that ALREADY exist; this file does not edit them. Fields:",
+    "  owns    path globs (fnmatch, repo-relative). A change under one of them means: read the component's tests, and",
+    "          update a test only if the change moved the contract it pins (CLAUDE.md, 'Core tests').",
+    "  binary  the CMake test target holding the gtests: tnd_paged_core_tests | tnd_serve_auto_tests | tnd_convoy_tests.",
+    "  gtest   '<Suite>.<Case>' names, run with --gtest_filter.",
+    "  pytest  test files, CPU torch only, no skip (a skip fails the job). Each is also listed in tests/CORE_TESTS.txt.",
+    "  pytest_targets  CMake targets those files import (e.g. _tnd_server, which needs pybind11 at configure time).",
+    "          core_set.py builds them beside the gtest binaries and hands the build dir to pytest as TND_BUILD_DIR.",
+    "Speed rule: the whole set runs on an engineer's machine, so each Python file must finish in a few seconds.",
+    "  tests/test_v4_request_ring.py took 37 s for 14 tests (2026-11-18) and was left out; every other file takes about 2 s.",
+    "Add a row when a component is new; do not add a row per function. Keep two tests per component."
+  ],
+  "schema": 1,
+  "components": [
+    {
+      "name": "scheduler",
+      "owns": [
+        "csrc/core/scheduler_core.*",
+        "csrc/core/indexed_priority_queue.h"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "SchedulerCoreTest.TokenBudgetLimit",
+        "SchedulerCoreTest.Preemption"
+      ],
+      "pytest": []
+    },
+    {
+      "name": "block_manager",
+      "owns": [
+        "csrc/core/block_manager.*",
+        "csrc/core/block_arena.h",
+        "csrc/core/host_tier*.h"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "BlockManagerTest.FreeAndReuse",
+        "CowForkTest.FreeBothReleasesBlocks"
+      ],
+      "pytest": []
+    },
+    {
+      "name": "prefix_cache",
+      "owns": [
+        "csrc/core/prefix_hash_map.*"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "PrefixHashMapTest.Collision",
+        "BlockHasherTest.ChainHashing"
+      ],
+      "pytest": []
+    },
+    {
+      "name": "kv_admission_eviction",
+      "owns": [
+        "csrc/core/scored_heap.h",
+        "csrc/core/kv_demand.h"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "FitCap.AdmitsAtTheBoundaryAndRefusesOneBlockOver",
+        "KvEvictionReplay.PrefixRuleHoldsAfterRandomTraffic"
+      ],
+      "pytest": []
+    },
+    {
+      "name": "batch_assembler",
+      "owns": [
+        "csrc/core/batch_assembler.*"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "BatchAssemblerTest.SlotMappingCorrectness",
+        "BatchAssemblerTest.MixedBatchReordering"
+      ],
+      "pytest": []
+    },
+    {
+      "name": "engine_core",
+      "owns": [
+        "csrc/core/engine_core.*",
+        "csrc/core/tnd_c_api.*"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "EngineCoreTest.MultiStepLifecycle",
+        "EngineCoreTest.BlockTableConsistency"
+      ],
+      "pytest": []
+    },
+    {
+      "name": "graph_planner",
+      "owns": [
+        "csrc/core/graph_planner.*",
+        "csrc/core/cuda_graph_buffers.*"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "GraphPlannerPlanLaw.EveryEntryEqualsBruteForce",
+        "GraphPlannerLoad.AnOutOfMemoryLoadCaptureIsARoomRefusalNotAFailedSize"
+      ],
+      "pytest": []
+    },
+    {
+      "name": "plugin_abi",
+      "owns": [
+        "include/tnd/plugin/*",
+        "csrc/plugin_host/*",
+        "python/tnd/providers.py",
+        "python/tnd/request_ctx.py"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "PluginAbi.AC99PluginDescribesEveryKind",
+        "PluginAbi.JsonPayloadsCarryARequiredSchemaKey",
+        "PluginHost.NoConfigIsSixteenBuiltinsAndNoFileOrDlopen",
+        "PluginHost.AConfiguredModelSourceThatFailsStopsStartup",
+        "PluginHost.AGroupWritableConfigEndsTheReplayWithExitStatus2",
+        "PluginHost.TheStepGateFailsAHostBuildWithNoCount"
+      ],
+      "pytest": [
+        "tests/test_python_providers.py",
+        "tests/test_python_request_ctx.py"
+      ]
+    },
+    {
+      "name": "cpp_server",
+      "owns": [
+        "csrc/server/*"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "Schema.ChatRequestParsesAndMapsSamplingParams",
+        "PromRender.EveryFamilyHasOneHelpAndOneTypeBeforeItsSamples",
+        "ServeLoop.RefusedRequestsHoldNoKvBlocks",
+        "ServeLoop.ExplicitCapAboveTheKvPoolIsRefusedAtStart"
+      ],
+      "pytest": [
+        "tests/test_serve_drain.py",
+        "tests/test_server_drain_sigterm.py"
+      ],
+      "pytest_targets": [
+        "_tnd_server"
+      ]
+    },
+    {
+      "name": "serve_auto",
+      "owns": [
+        "csrc/serve_auto/*"
+      ],
+      "binary": "tnd_serve_auto_tests",
+      "gtest": [
+        "ServeAutoV4Flash.TwoAndFourB200RunOneEpGroup",
+        "ServeAutoV4Flash.NoGpuIsRefused",
+        "ServeAutoV1Models.EveryV1ModelGetsAProfileAndALayoutOnEveryTargetNode"
+      ],
+      "pytest": [
+        "tests/test_serve_generic_row_cap.py",
+        "tests/test_serve_moe_expert_count.py"
+      ]
+    },
+    {
+      "name": "node_router_mesh",
+      "owns": [
+        "csrc/distributed/node_router*",
+        "csrc/distributed/rank_mesh.*"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "NodeRouterPolicy.ASessionStaysPinnedThenRepinsOnce",
+        "RankMeshParse.ValidMeshFreezesRanksByPrefixSum"
+      ],
+      "pytest": []
+    },
+    {
+      "name": "rank_bind",
+      "owns": [
+        "csrc/distributed/rank_bind.h"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "RankBind.EmptyMasterAddrBindsLoopback",
+        "RankBind.UnresolvableMasterAddrFailsTheBind"
+      ],
+      "pytest": []
+    },
+    {
+      "name": "convoy",
+      "owns": [
+        "csrc/distributed/convoy_coordinator.*",
+        "csrc/distributed/lockstep_route.*",
+        "csrc/server/ep_row_shape.h"
+      ],
+      "binary": "tnd_convoy_tests",
+      "gtest": [
+        "ConvoyCoordinator.EightDriversAgreeAcrossFiftyEdges",
+        "ConvoyCoordinator.AlignReleaseAgreesOnEveryRank",
+        "ConvoyLiveness.VerdictOrder",
+        "ConvoyLiveness.ABusyRankThatBeatsIsNotAborted",
+        "ConvoyLiveness.AStopOfThisProcessIsNotASilentCoordinator"
+      ],
+      "pytest": [
+        "tests/test_v4_lockstep_ragged.py"
+      ]
+    },
+    {
+      "name": "sampling_tokenize",
+      "owns": [
+        "csrc/sampling/grammar_state.*",
+        "csrc/tokenize/*"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "GrammarStateTest.Fork",
+        "TokenizerTest.StatelessIncrementalDecode"
+      ],
+      "pytest": []
+    },
+    {
+      "name": "quant_norm_host_args",
+      "owns": [
+        "csrc/quant/*",
+        "csrc/norm/*",
+        "csrc/cutlass_kernels/*"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "MoeGroupArgs.EachExpertPointsAtItsOwnRowsWeightsAndScales",
+        "RmsnormPlan.EveryRowSizeGetsAWarpMultipleInsideTheBlockLimits"
+      ],
+      "pytest": [
+        "tests/test_rmsnorm_dispatch.py",
+        "tests/test_moe_gemm_sm90.py"
+      ]
+    },
+    {
+      "name": "model_runner",
+      "owns": [
+        "python/tnd/model_runner*.py",
+        "python/tnd/step_profile.py",
+        "python/tnd/cuda_graph.py",
+        "python/tnd/_ep_runner.py",
+        "python/tnd/_ep_warm.py",
+        "python/tnd/compile_log.py"
+      ],
+      "binary": null,
+      "gtest": [],
+      "pytest": [
+        "tests/test_step_profile.py",
+        "tests/test_model_runner_launch_step_kind.py",
+        "tests/test_ep_serve_warm.py",
+        "tests/test_compile_log.py"
+      ]
+    },
+    {
+      "name": "kv_cache_python",
+      "owns": [
+        "python/tnd/kv_cache.py",
+        "python/tnd/kv_growth.py"
+      ],
+      "binary": null,
+      "gtest": [],
+      "pytest": [
+        "tests/test_v4_kv_packed_lane_rows.py",
+        "tests/test_serve_kv_cap_check_inputs.py"
+      ]
+    },
+    {
+      "name": "models",
+      "owns": [
+        "python/tnd/models/*"
+      ],
+      "binary": null,
+      "gtest": [],
+      "pytest": [
+        "tests/test_llama_qwen3_dense.py",
+        "tests/test_deepseek_v41_hardware_gate.py"
+      ]
+    },
+    {
+      "name": "v4_kernel_args",
+      "owns": [
+        "python/tnd/kernels/v4_*.py"
+      ],
+      "binary": null,
+      "gtest": [],
+      "pytest": [
+        "tests/test_v4_arena_offset_types.py",
+        "tests/test_v4_served_key_cover.py"
+      ]
+    }
+  ]
+}

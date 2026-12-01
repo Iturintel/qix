@@ -1,0 +1,71 @@
+{
+  "name": "deepseek-v4-flash",
+  "description": "DeepSeek-V4-Flash: 43 layers, 256 routed experts, compressed attention. Its latent KV has one head, so tensor parallelism cannot split the KV and measured below EP or replicas on every node tried: on 4x B200 EP4 is 1.53x TP4 at c64 (TP4 9,232.5 vs EP4 14,158.0 total tok/s/GPU, 4x B200 run, 2026-11-03, noise floor 0.3%), and on 4x B300 EP4 beats replicas on 6 of 7 kit cells since the EP fixes of 2026-11-24 (see the b300 rule's reason). No rule chooses TP. NOTE 2026-11-14: the 4x B300 figures this line used to quote (TP4 8,905 vs replicas 16,806) could not be verified against the bucket and were removed; the B200 figures now come from the 2026-11-03 layout decision rather than from an unnamed run. Port of python/tnd/autoconfig/profiles.py DeepSeekV4FlashProfile (removed 2026-11-03).",
+  "match": {
+    "model_type_prefix": ["deepseek_v4"],
+    "architecture_contains": ["V4"],
+    "exclude_model_type": ["deepseek_v41", "deepseek_v41_text"],
+    "exclude_architecture": ["DeepseekV41ForCausalLM"],
+    "requires_compress_ratios": true,
+    "n_routed_experts": 256
+  },
+  "refuse_without_gpu": "no GPU is visible to this process",
+  "rules": [
+    {
+      "when": {"gpu_family": ["h100", "h200"]},
+      "refuse": "DeepSeek-V4-Flash has no working layout on Hopper ({gpu_name}) yet: one GPU cannot hold it, and the EP route faults on Hopper (EP=8 indexer refusal, 2026-09-25; scaled_grouped_mm fault in the DeepEP exchange, 2026-10-26). Pass the layout flags yourself to try anyway."
+    },
+    {
+      "when": {"gpu_family": ["b300"], "gpus": 1},
+      "layout": "single",
+      "reason": "one B300 holds V4-Flash with KV room (1x B300 replica measured)"
+    },
+    {
+      "when": {"gpu_family": ["b300"], "gpus_min": 2},
+      "layout": "ep",
+      "max_group": 4,
+      "reason": "measured best on 4x B300: EP4 above 4 replicas on 6 of 7 kit cells, same node, same tree (2026-11-24, one run per arm). Out tok/s EP4 vs replicas: q_nc4 c128 4,702 vs 4,083, q_nc4 c512 6,329 vs 4,138, q_mt4 2,057 vs 2,031, j120 2,499 vs 2,394, lg4 c128 11,473 vs 8,402, lg4 c512 36,436 vs 21,993; j30 1,576 vs 1,601 (-1.6 %). Each EP rank keeps its own sessions, so at 512 sessions a rank decodes 128 rows, inside the largest captured bucket. The earlier replicas lead (2026-11-05, c64/c128/c256 out tok/s replicas 1,975.2/2,272.4/2,490.7 vs EP4 1,888.7/2,023.6/2,183.4) came before the EP fixes of 2026-11-24: host tier pinned before ready, pad-row capacity, route price, served-step compiles. Only 4x B300 is measured: 2x (one EP2 group) and 8x (two EP4 groups) follow the B200 group rule. Replicas contract baseline before this flip: 9,734 total tok/s/GPU at c64 (4x B300 contract run)"
+    },
+    {
+      "when": {"gpu_family": ["b200"], "gpus": 1},
+      "layout": "single",
+      "reason": "fits one B200 only with gpu-memory-utilization 0.95 (1x B200 run, 2026-11-02)",
+      "args": {"gpu-memory-utilization": "0.95"},
+      "decisions": [
+        {"key": "gpu-memory-utilization", "value": "0.95",
+         "reason": "0.90 leaves the KV pool at its 512-block floor on one B200 (1x B200 SWE-bench run failed kv_pool_not_at_floor)"}
+      ]
+    },
+    {
+      "when": {"gpu_family": ["b200"], "gpus_min": 2},
+      "layout": "ep",
+      "max_group": 4,
+      "reason": "EP=4 is 1.53x TP=4 at c64 on 4x B200 (4x B200 run, 2026-11-03); EP8 per GPU is below EP4 (9,286 vs 14,883 at c64)"
+    },
+    {
+      "when": {"gpus": 1},
+      "layout": "single",
+      "reason": "unmeasured on {gpu_name}"
+    },
+    {
+      "when": {"gpus_min": 2},
+      "layout": "ep",
+      "max_group": 4,
+      "reason": "unmeasured on {gpu_name}; B200's measured rule applied"
+    }
+  ],
+  "notes": [
+    {"key": "V4 kernel flags", "value": "code defaults",
+     "reason": "TND_V4_{FP8_GEMM,FLASHMLA_PREFILL,INDEX_KERNEL,MHC_TILED,SELECT_GRAPHS,CHUNK_GRAPHS,FEED_FUSED,PREFIX_CACHE} already default on"},
+    {"key": "MoE FFN", "value": "DeepGEMM MegaMoE where DeepGEMM 5081f851+ imports (TND_V4_FFN=auto)",
+     "reason": "the rank converts one GPU and EP inside one NVLink domain (auto_skip_reason, python/tnd/models/deepseek_v4_mega.py); TP and multi-host EP keep TND's FFN. Measured 1.08-1.09x on 1x B300, 1.09-1.22x at EP2 and 1.13-1.19x at EP4 on 4x B200 (DeepGEMM mega-kernel runs, 2026-10-29); EP8 with MegaMoE is unmeasured. TND_V4_FFN=tnd turns it off"},
+    {"key": "kv prefix cache", "value": "on, block 128",
+     "reason": "code default (TND_V4_PREFIX_CACHE); hits land on 128-token block boundaries"},
+    {"key": "kv window", "value": "window planes (10,360 B/token)",
+     "reason": "tnd.serve turns TND_V4_WINDOW_PLANES on at block size 128 without RDMA: 1x B300 pool 1.47 M -> 7.23 M tokens, greedy text equal, c128 +3.5 % (4x B300 run, 2026-11-04); TND_V4_WINDOW_PLANES=0 keeps per-token window rows (54,392 B/token)"},
+    {"when": {"layout": ["single", "replicas"]}, "key": "mtp-speculative", "value": "off (auto)",
+     "reason": "no row turns MTP on: the plain-against-MTP matrix has not run (UNMEASURED). --mtp-speculative on runs it; one run per arm on 2x B300 replicas (2026-11-21): 1.171x-1.184x plain gen tok/s at 52 sessions, 0.561x at 60 sessions"},
+    {"when": {"layout": ["ep"]}, "key": "mtp-speculative", "value": "off (auto)",
+     "reason": "EP lockstep does not cover MTP drafting; --mtp-speculative on stops the rank at start"}
+  ]
+}

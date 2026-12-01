@@ -1,0 +1,452 @@
+"""The route of a mixed step, chosen per step from a price measured at load.
+
+A mixed step carries decode rows and prompt rows. The model runner can run it two ways:
+
+* **whole**: one call of the model with every row (`ModelRunner._forward_impl`). DeepSeek-V4
+  runs it as one ragged forward from 4,096 prompt tokens (`V4ForCausalLM.merges_mixed_step`),
+  per kind below that; any other model per its own forward.
+* **split**: the L1-C two-stream split (`ModelRunner._forward_overlap`): the decode rows and
+  the prompt rows as two forwards at once on two CUDA streams.
+
+Neither wins everywhere. On 1x B200, DeepSeek-V4-Flash, splitting every mixed step against
+the static rule measured +0.6 % on `j4` and -4.4 % on `q_nc` c32
+.
+
+WHY A PRICE AT LOAD. The chooser before this one learnt both routes online and explored: one
+decision in 32 took the other route. Its picks then differed between starts and between
+replicas: on 4x B300 (TND as 4 replicas, `q_nc4` c512) three runs of near-identical trees split
+73 %, 53 % and 54 % of their mixed steps and served 4,377, 5,095 and 5,227 gen tok/s
+.
+
+THE TABLE (`RoutePrice`). For each context bucket C (`ctx_grid`), the ms from launch to last
+kernel of a dummy mixed step of P prompt tokens (`prompt_grid`) and D decode rows
+(`decode_grid`) by each route, on an idle GPU with the host's launch and the step's own device
+waits included (`tnd.gpu_timing.eager_ms`: a V4 step waits on the device inside its launch, so
+no timing of it is GPU-bound), timed at load on live KV
+(`GenerationModelRunner.price_mixed_routes`, the dummy step `price_batch`) and kept in the
+startup cache. A step takes the nearest bucket (log scale) and
+each route's price bilinear in (P, D) over that bucket's grid, clamped at its edges.
+
+THE CHOICE (`MixedRouteChooser.choose`). The cheaper price, with a 3 % margin toward the static
+rule (the model's `merges_mixed_step`, else split), so a near-tie keeps one answer. No table
+(pricing off or failed, tensor parallelism, a model that keeps its own rule): the static rule.
+There is no exploration: a served step never takes the route its prices call dearer.
+
+THE ONLINE CORRECTION. Every step the table decided is timed (CUDA events on the step's main
+stream, read without a host wait at a later launch, `poll`). Its log residual against the table
+price goes to its cell (context bucket, nearest prompt point) and route. When both routes in a
+cell have `MIN_SAMPLES` residuals and their means differ by more than `Z` standard errors and
+`MIN_EFFECT`, the whole route's price in that cell is scaled by the difference, clipped to
+x[1/`MAX_FACTOR`, `MAX_FACTOR`]; every change is logged. One route alone is no evidence: the
+common excess of a served step over its load-time price (the sampler, a previous step still on
+the GPU) cancels between the routes.
+
+Pure Python and numpy: tests/test_mixed_route.py runs it on a CPU with injected times.
+"""
+from __future__ import annotations
+
+import bisect
+import logging
+import math
+import os
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+ROUTES = ("whole", "split")
+
+#: the context buckets (tokens): ×4 apart, from a no-cache prompt to a 200k-token session
+CTX_GRID = (4096, 16384, 65536, 262144)
+#: prompt points below the budget ladder's powers of two: a follow-up turn, one rung
+PROMPT_SMALL = (256, 2048)
+
+
+def mixed_route_mode(env=None) -> str:
+    """``TND_MIXED_ROUTE``: ``auto`` (default: the load-time price), ``static`` (the model's
+    rule: V4 merges from 4,096 prompt tokens), ``whole`` or ``split`` (every mixed step)."""
+    v = str((os.environ if env is None else env).get("TND_MIXED_ROUTE", "auto")).strip().lower()
+    return v if v in ("auto", "static", "whole", "split") else "auto"
+
+
+# ---------------------------------------------------------------------------------------------
+# the grid
+
+
+def prompt_grid(budget: int, block_size: int, rung: int = 2048) -> list:
+    """Prompt-token points of the table: `PROMPT_SMALL`, every power-of-two rung of the budget
+    ladder (`kv_growth.budget_ladder`, rungs of ``rung``) up to ``budget``, and ``budget``.
+    Each a multiple of ``block_size`` (a later chunk of the dummy step starts on a block).
+    1x B200, V4-Flash (budget 16,384): 256, 2,048, 4,096, 8,192, 16,384."""
+    bs, top = max(1, int(block_size)), int(budget)
+    pts = {p for p in PROMPT_SMALL if p <= top}
+    r = 2 * int(rung)
+    while r < top:
+        pts.add(r)
+        r *= 2
+    pts.add(top)
+    return sorted({max(bs, p // bs * bs) for p in pts})
+
+
+def decode_grid(max_rows: int) -> list:
+    """Decode-row points: 2, 8, 32, ... (×4) below ``max_rows``, and ``max_rows``."""
+    top = max(1, int(max_rows))
+    pts, d = {top}, 2
+    while d < top:
+        pts.add(d)
+        d *= 4
+    return sorted(pts)
+
+
+def ctx_grid(max_ctx: int, block_size: int) -> list:
+    """Context buckets: `CTX_GRID` up to ``max_ctx`` (each a multiple of ``block_size``); a
+    server whose longest sequence is shorter than the first bucket gets one at its length."""
+    bs = max(1, int(block_size))
+    got = [c for c in CTX_GRID if c <= int(max_ctx)]
+    return got or [max(bs, int(max_ctx) // bs * bs)]
+
+
+def blocks_needed(c_max: int, p_max: int, d_max: int, block_size: int) -> int:
+    """Pool blocks the dummy steps of a grid use (`price_batch`): the walked prefix, one block
+    per decode row, the prompt part's own blocks."""
+    bs = int(block_size)
+    return -(-int(c_max) // bs) + int(d_max) + -(-int(p_max) // bs)
+
+
+def shape_rows(C: int, P: int, D: int, max_rows: int, token_cap: int) -> tuple:
+    """``(decode rows, prompt rows)`` of the dummy step of (C, P, D): the prompt part is one
+    later chunk when P <= C, else ceil(P / C) fresh prompts; the decode rows are cut so every
+    row fits ``max_rows`` and every token ``token_cap``, as the scheduler cuts a step."""
+    n_pr = 1 if P <= C else -(-int(P) // int(C))
+    d = min(int(D), int(max_rows) - n_pr, int(token_cap) - int(P))
+    return max(0, d), n_pr
+
+
+def price_batch(C: int, P: int, D: int, block_size: int, max_blocks_per_seq: int,
+                vocab_size: int, dec_base: int, pp_base: int) -> dict:
+    """One dummy mixed step on live KV, as the C++ BatchAssembler publishes it (decode rows
+    first). Blocks ``0 .. C/bs - 1`` hold a walked prefix of C tokens (live KV).
+
+    * ``D`` decode rows: each reads the prefix and writes its token at position C, the first
+      slot of its own block ``dec_base + r`` (a block boundary: V4's HCA accumulator of the
+      row's request slot starts empty, as at an admission). Request slots ``0 .. D - 1``.
+    * The prompt part, ``P`` tokens: when ``P <= C`` one later chunk from position ``C - P``
+      that reads prefix blocks ``0 .. (C - P)/bs - 1`` and writes blocks ``pp_base ..``; else
+      ceil(P / C) fresh prompts of at most C tokens from position 0 in blocks ``pp_base ..``.
+      The prefix the decode rows read is never written. Request slots ``D ..``.
+
+    C and P must be multiples of the block size."""
+    bs = int(block_size)
+    C, P, D = int(C), int(P), int(D)
+    if C % bs or P % bs:
+        raise ValueError(f"price_batch: C={C} and P={P} must be multiples of the block size {bs}")
+    k_pre = C // bs
+    if k_pre + 1 > int(max_blocks_per_seq):
+        raise ValueError(f"price_batch: a decode row at {C} tokens needs {k_pre + 1} blocks, the "
+                         f"table holds {max_blocks_per_seq}")
+    rows = []           # (block ids, first position, tokens)
+    for r in range(D):
+        rows.append((list(range(k_pre)) + [dec_base + r], C, 1))
+    if P <= C:
+        start = C - P
+        k0 = start // bs
+        rows.append((list(range(k0)) + list(range(pp_base, pp_base + P // bs)), start, P))
+    else:
+        nxt, left = pp_base, P
+        while left > 0:
+            n = min(C, left)
+            k = n // bs
+            rows.append((list(range(nxt, nxt + k)), 0, n))
+            nxt += k
+            left -= n
+    nr = len(rows)
+    T = sum(n for _, _, n in rows)
+    bt = np.zeros((nr, int(max_blocks_per_seq)), dtype=np.int32)
+    pos, slots, lens = [], [], []
+    for i, (blocks, p0, n) in enumerate(rows):
+        bt[i, :len(blocks)] = blocks
+        p = np.arange(p0, p0 + n, dtype=np.int64)
+        pos.append(p)
+        slots.append(bt[i, p // bs].astype(np.int64) * bs + p % bs)
+        lens.append(p0 + n)
+    qsl = np.zeros(nr + 1, dtype=np.int32)
+    qsl[1:] = np.cumsum([n for _, _, n in rows])
+    return {
+        # spread over the vocabulary, so the MoE routes like text (`memory_probe.prompt_batch`)
+        "token_ids": ((np.arange(T, dtype=np.int64) * 7919 + 13) % max(1, int(vocab_size))
+                      ).astype(np.int32),
+        "positions": np.concatenate(pos).astype(np.int32),
+        "slot_mapping": np.concatenate(slots).astype(np.int32),
+        "block_table": bt,
+        "seq_lens": np.asarray(lens, dtype=np.int32),
+        "query_start_loc": qsl,
+        "sample_indices": (qsl[1:] - 1).astype(np.int32),
+        "req_ids": np.arange(nr, dtype=np.uint64),
+        "req_indices": np.arange(nr, dtype=np.int32),
+        "num_reqs": nr, "num_tokens": T,
+        "num_decodes": D, "num_prefills": nr - D,
+        "max_seq_len": int(max(lens)),
+    }
+
+
+def window_plane_table(batch: dict, block_size: int, plane_of: dict, n_planes: int) -> np.ndarray:
+    """The window-plane table a step carries for a model that keeps its sliding window in
+    planes (DeepSeek-V4-Flash, `bind_window_planes`), built the way the C++ engine builds it
+    (`BlockManager::sync_window_planes` and its hold rule): per row, a plane for each block the
+    row's window reads (the ``block_size`` tokens before its first position) and for the block
+    of its last token. The blocks between (a long prompt's middle blocks) stay -1: the model
+    gives them stage planes for the step.
+
+    ``plane_of`` maps a block to its plane across steps (a new block takes the next id below
+    ``n_planes``; past that -1, the store's trash row), so a block keeps the window its earlier
+    step wrote. Without a table every window read and write of the step goes to the trash row:
+    1x B200, 2026-11-23, a dummy split step then faulted ("illegal memory access") in 4 of 4
+    starts, and in none of 59 shapes with the planes off."""
+    bs = int(block_size)
+    bt = np.asarray(batch["block_table"])
+    qsl = np.asarray(batch["query_start_loc"])
+    pos = np.asarray(batch["positions"])
+    out = np.full(bt.shape, -1, dtype=np.int32)
+    for r in range(int(batch["num_reqs"])):
+        first, last = int(pos[qsl[r]]), int(pos[qsl[r + 1] - 1])
+        cols = set(range(max(0, first - bs) // bs, (first - 1) // bs + 1)) if first > 0 else set()
+        cols.add(last // bs)
+        for j in sorted(cols):
+            b = int(bt[r, j])
+            pid = plane_of.get(b)
+            if pid is None and len(plane_of) < int(n_planes):
+                pid = plane_of[b] = len(plane_of)
+            if pid is not None:
+                out[r, j] = pid
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# the table
+
+
+def _bracket(grid, v: float) -> tuple:
+    """``(i, j, t)``: ``v`` between ``grid[i]`` and ``grid[j]`` at fraction ``t``, clamped."""
+    if v <= grid[0]:
+        return 0, 0, 0.0
+    if v >= grid[-1]:
+        n = len(grid) - 1
+        return n, n, 0.0
+    j = bisect.bisect_right(grid, v)
+    i = j - 1
+    return i, j, (v - grid[i]) / float(grid[j] - grid[i])
+
+
+class RoutePrice:
+    """The load-time price of both routes. ``buckets``: ``{C: {"P": [...], "D": [...],
+    "ms": {"whole": [[ms per D] per P], "split": ...}, "enq_ms": {...}, "d_used": [[...]]}}``;
+    an entry is None where no step of that shape can exist. One bucket is one startup-cache
+    entry (`GenerationModelRunner.price_mixed_routes`)."""
+
+    def __init__(self, buckets: dict):
+        self.buckets = {int(c): b for c, b in buckets.items()}
+        self.ctx = sorted(self.buckets)
+
+    def bucket(self, ctx: int) -> int:
+        """The context bucket of a step whose longest row holds ``ctx`` tokens: the nearest
+        on a log scale."""
+        lc = math.log2(max(1, int(ctx)))
+        return min(self.ctx, key=lambda c: (abs(math.log2(c) - lc), c))
+
+    def cell(self, p: int, ctx: int) -> tuple:
+        """``(C, P point)``: the online correction's cell of a step (the nearest prompt point
+        on a log scale)."""
+        c = self.bucket(ctx)
+        lp = math.log2(max(1, int(p)))
+        pp = min(self.buckets[c]["P"], key=lambda x: (abs(math.log2(x) - lp), x))
+        return c, int(pp)
+
+    def price(self, route: str, p: int, d: int, ctx: int) -> float:
+        """The route's ms for (p, d) in the bucket of ``ctx``: bilinear over the bucket's
+        (P, D) grid, clamped at its edges; a missing grid entry takes its nearest present
+        neighbour on the same P row."""
+        b = self.buckets[self.bucket(ctx)]
+        P, D, ms = b["P"], b["D"], b["ms"][route]
+        i0, i1, tp = _bracket(P, p)
+        j0, j1, td = _bracket(D, d)
+
+        def at(i, j):
+            row = ms[i]
+            if row[j] is not None:
+                return float(row[j])
+            for k in sorted(range(len(row)), key=lambda k: abs(k - j)):
+                if row[k] is not None:
+                    return float(row[k])
+            return float("nan")
+        lo = at(i0, j0) * (1 - td) + at(i0, j1) * td
+        hi = at(i1, j0) * (1 - td) + at(i1, j1) * td
+        return lo * (1 - tp) + hi * tp
+
+    def encode(self) -> dict:
+        return {str(c): b for c, b in self.buckets.items()}
+
+    @classmethod
+    def decode(cls, js: dict) -> "RoutePrice":
+        return cls({int(c): b for c, b in js.items()})
+
+    def lines(self) -> list:
+        """One log line per bucket: per (P, D) the two prices and the cheaper route."""
+        out = []
+        for c in self.ctx:
+            b = self.buckets[c]
+            parts = []
+            for i, p in enumerate(b["P"]):
+                cells = []
+                for j, d in enumerate(b["D"]):
+                    w, s = b["ms"]["whole"][i][j], b["ms"]["split"][i][j]
+                    if w is None or s is None:
+                        continue
+                    cells.append(f"D{d} {w:.1f}/{s:.1f} {'W' if w <= s else 'S'}")
+                parts.append(f"P{p} [{', '.join(cells)}]")
+            out.append(f"ctx {c} (ms whole/split, W or S the cheaper): " + " ".join(parts))
+        return out
+
+
+# ---------------------------------------------------------------------------------------------
+# the chooser
+
+
+class _Stat:
+    """Welford mean and variance of log residuals."""
+
+    __slots__ = ("n", "mean", "m2")
+
+    def __init__(self):
+        self.n, self.mean, self.m2 = 0, 0.0, 0.0
+
+    def add(self, x: float) -> None:
+        self.n += 1
+        dx = x - self.mean
+        self.mean += dx / self.n
+        self.m2 += dx * (x - self.mean)
+
+    @property
+    def var(self) -> float:
+        return self.m2 / (self.n - 1) if self.n > 1 else float("inf")
+
+
+class MixedRouteChooser:
+    MARGIN = 0.03
+    #: residuals per route in a cell before a correction may form
+    MIN_SAMPLES = 8
+    #: standard errors the two routes' mean residuals must differ by (99 %, two-sided)
+    Z = 2.58
+    #: the smallest difference acted on
+    MIN_EFFECT = 0.02
+    #: the bound of a correction: the whole route's price moves at most this factor
+    MAX_FACTOR = 1.15
+    #: decisions between two summary lines (the per-cell counts of a benchmark come from them)
+    LOG_EVERY = 10
+
+    def __init__(self, table: RoutePrice | None = None):
+        self.table = table
+        self.cells: dict = {}       # (C, P point) -> {"whole": _Stat, "split": _Stat, "k": float}
+        self.pending: list = []
+        self.decided = {r: 0 for r in ROUTES}
+        self.n = 0
+        self.priced = 0             # decisions the table made
+        self.flipped = 0            # of those, decisions a correction changed
+        self.corrections = 0        # factor changes logged
+
+    def set_table(self, table: RoutePrice | None) -> None:
+        self.table = table
+        self.cells = {}
+
+    @property
+    def timed(self) -> bool:
+        """Whether the runner times a decided step for the correction (only with a table)."""
+        return self.table is not None
+
+    def _pick(self, tw: float, ts: float, static_whole: bool) -> bool:
+        if static_whole:
+            return tw <= ts * (1 + self.MARGIN)
+        return tw * (1 + self.MARGIN) < ts
+
+    def choose(self, p: int, d: int, ctx: int, static_whole: bool) -> str:
+        """``"whole"`` or ``"split"`` for a mixed step of ``p`` prompt tokens and ``d`` decode
+        rows whose longest row holds ``ctx`` tokens. ``static_whole``: the static rule."""
+        self.n += 1
+        t = self.table
+        if t is None:
+            whole = bool(static_whole)
+        else:
+            tw, ts = t.price("whole", p, d, ctx), t.price("split", p, d, ctx)
+        if t is not None and not (math.isfinite(tw) and math.isfinite(ts)):
+            whole = bool(static_whole)          # a bucket with no price at this shape
+        elif t is not None:
+            cell = self.cells.get(t.cell(p, ctx))
+            k = cell["k"] if cell is not None else 1.0
+            base = self._pick(tw, ts, static_whole)
+            whole = self._pick(tw * k, ts, static_whole) if k != 1.0 else base
+            self.priced += 1
+            self.flipped += int(whole != base)
+        route = "whole" if whole else "split"
+        self.decided[route] += 1
+        if self.n % self.LOG_EVERY == 0:
+            self.log()
+        return route
+
+    def record(self, start, end, route: str, p: int, d: int, ctx: int) -> None:
+        """A launched step's events, read later by `poll`."""
+        self.pending.append((start, end, route, int(p), int(d), int(ctx)))
+
+    def poll(self) -> None:
+        """Fold every finished step's time into its cell, without a host wait."""
+        keep = []
+        for item in self.pending:
+            start, end, route, p, d, ctx = item
+            if end.query():
+                self.observe(route, p, d, ctx, start.elapsed_time(end))
+            else:
+                keep.append(item)
+        self.pending = keep
+
+    def observe(self, route: str, p: int, d: int, ctx: int, ms: float) -> None:
+        """One served step's time: its log residual against the table, then the cell's
+        correction (`_correct`)."""
+        t = self.table
+        if t is None or not ms > 0:
+            return
+        price = t.price(route, p, d, ctx)
+        if not price > 0:
+            return
+        key = t.cell(p, ctx)
+        cell = self.cells.get(key)
+        if cell is None:
+            cell = self.cells[key] = {"whole": _Stat(), "split": _Stat(), "k": 1.0}
+        cell[route].add(math.log(float(ms) / price))
+        self._correct(key, cell)
+
+    def _correct(self, key, cell) -> None:
+        w, s = cell["whole"], cell["split"]
+        k = 1.0
+        if w.n >= self.MIN_SAMPLES and s.n >= self.MIN_SAMPLES:
+            diff = w.mean - s.mean
+            se = math.sqrt(w.var / w.n + s.var / s.n)
+            if abs(diff) > self.Z * se and abs(diff) > math.log1p(self.MIN_EFFECT):
+                lim = math.log(self.MAX_FACTOR)
+                k = math.exp(max(-lim, min(lim, diff)))
+        old = cell["k"]
+        if abs(k / old - 1.0) > 0.01:
+            cell["k"] = k
+            self.corrections += 1
+            logger.info("mixed route chooser: cell ctx %d / P %d: the whole route's price x%.3f "
+                        "(served over priced, whole %.3f from %d steps, split %.3f from %d)",
+                        key[0], key[1], k, math.exp(w.mean), w.n, math.exp(s.mean), s.n)
+        elif k == 1.0 and old != 1.0:
+            cell["k"] = 1.0
+
+    def summary(self) -> str:
+        src = (f"table {self.priced}, a correction flipped {self.flipped}, "
+               f"{len([c for c in self.cells.values() if c['k'] != 1.0])} cells corrected"
+               if self.table is not None else "no table: the static rule")
+        return (f"{self.n} mixed steps: whole {self.decided['whole']}, split "
+                f"{self.decided['split']} ({src})")
+
+    def log(self) -> None:
+        logger.info("mixed route chooser: %s", self.summary())

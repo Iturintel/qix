@@ -1,0 +1,78 @@
+[
+ {
+  "name": "one_call_chat",
+  "thinking_mode": "chat",
+  "completion": "\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n<｜DSML｜parameter name=\"opts\" string=\"false\">{\"unit\": \"c\", \"x\": [1, 2.5, null, true]}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜>",
+  "content": "",
+  "reasoning_content": "",
+  "tool_calls": [
+   {
+    "name": "get_weather",
+    "arguments": "{\"city\": \"Paris\", \"days\": 3, \"opts\": {\"unit\": \"c\", \"x\": [1, 2.5, null, true]}}"
+   }
+  ]
+ },
+ {
+  "name": "two_calls_with_text_thinking",
+  "thinking_mode": "thinking",
+  "completion": "Need weather and a search.</think>Two lookups.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"search\">\n<｜DSML｜parameter name=\"q\" string=\"true\">café 東京</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜>",
+  "content": "Two lookups.",
+  "reasoning_content": "Need weather and a search.",
+  "tool_calls": [
+   {
+    "name": "get_weather",
+    "arguments": "{\"city\": \"Paris\"}"
+   },
+   {
+    "name": "search",
+    "arguments": "{\"q\": \"café 東京\"}"
+   }
+  ]
+ },
+ {
+  "name": "text_only_chat",
+  "thinking_mode": "chat",
+  "completion": "It is sunny in Paris.<｜end▁of▁sentence｜>",
+  "content": "It is sunny in Paris.",
+  "reasoning_content": "",
+  "tool_calls": []
+ },
+ {
+  "name": "text_only_thinking",
+  "thinking_mode": "thinking",
+  "completion": "17*23</think>391<｜end▁of▁sentence｜>",
+  "content": "391",
+  "reasoning_content": "17*23",
+  "tool_calls": []
+ },
+ {
+  "name": "typed_values",
+  "thinking_mode": "chat",
+  "completion": "\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n<｜DSML｜parameter name=\"s\" string=\"true\">a \"quoted\" \n line <b></｜DSML｜parameter>\n<｜DSML｜parameter name=\"n\" string=\"false\">-1500.0</｜DSML｜parameter>\n<｜DSML｜parameter name=\"b\" string=\"false\">false</｜DSML｜parameter>\n<｜DSML｜parameter name=\"z\" string=\"false\">null</｜DSML｜parameter>\n<｜DSML｜parameter name=\"l\" string=\"false\">[1, \"two\", {\"k\": \"v\"}]</｜DSML｜parameter>\n<｜DSML｜parameter name=\"o\" string=\"false\">{\"y\": 1, \"x\": \"é\"}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜>",
+  "content": "",
+  "reasoning_content": "",
+  "tool_calls": [
+   {
+    "name": "f",
+    "arguments": "{\"s\": \"a \\\"quoted\\\" \\n line <b>\", \"n\": -1500.0, \"b\": false, \"z\": null, \"l\": [1, \"two\", {\"k\": \"v\"}], \"o\": {\"y\": 1, \"x\": \"é\"}}"
+   }
+  ]
+ },
+ {
+  "name": "no_arguments_and_unicode_name",
+  "thinking_mode": "thinking",
+  "completion": "</think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"天气\">\n\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">東京</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜>",
+  "content": "",
+  "reasoning_content": "",
+  "tool_calls": [
+   {
+    "name": "天气",
+    "arguments": "{}"
+   },
+   {
+    "name": "get_weather",
+    "arguments": "{\"city\": \"東京\"}"
+   }
+  ]
+ }
+]

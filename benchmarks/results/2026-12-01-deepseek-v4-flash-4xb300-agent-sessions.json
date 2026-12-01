@@ -1,0 +1,94 @@
+{
+ "run_id": "20261201123151",
+ "date": "2026-12-01",
+ "model": "deepseek-ai/DeepSeek-V4-Flash",
+ "gpus": "4x NVIDIA B300",
+ "workload": "agent sessions: growing multi-turn coding-agent conversations, prompt p50 ~210k tokens, 900 s window per cell",
+ "tnd_layout": "one expert-parallel group of 4 ranks (auto-config)",
+ "engines": {
+  "tnd": [
+   {
+    "concurrency": 256,
+    "completed": 4692,
+    "errors": 0,
+    "gen_tok_s": 3367.5,
+    "req_s": 5.213,
+    "ttft_p50_ms": 917.9,
+    "ttft_p99_ms": 5946.7,
+    "itl_p50_ms": 17.9,
+    "itl_p99_ms": 479.6,
+    "tpm_node": 64937612,
+    "cache_hit": 0.963
+   },
+   {
+    "concurrency": 512,
+    "completed": 3287,
+    "errors": 0,
+    "gen_tok_s": 2324.2,
+    "req_s": 3.652,
+    "ttft_p50_ms": 43238.1,
+    "ttft_p99_ms": 139182.5,
+    "itl_p50_ms": 168.4,
+    "itl_p99_ms": 492.0,
+    "tpm_node": 45575931,
+    "cache_hit": 0.967
+   }
+  ],
+  "sglang": [
+   {
+    "concurrency": 256,
+    "completed": 4188,
+    "errors": 0,
+    "gen_tok_s": 3007.7,
+    "req_s": 4.653,
+    "ttft_p50_ms": 942.4,
+    "ttft_p99_ms": 6475.3,
+    "itl_p50_ms": 9.26,
+    "itl_p99_ms": 749.8,
+    "tpm_node": 58238979,
+    "cache_hit": 0.964
+   },
+   {
+    "concurrency": 512,
+    "completed": 5821,
+    "errors": 0,
+    "gen_tok_s": 4129.9,
+    "req_s": 6.468,
+    "ttft_p50_ms": 1546.9,
+    "ttft_p99_ms": 13088.7,
+    "itl_p50_ms": 3.92,
+    "itl_p99_ms": 1616.6,
+    "tpm_node": 80086180,
+    "cache_hit": 0.965
+   }
+  ],
+  "vllm": [
+   {
+    "concurrency": 256,
+    "completed": 3733,
+    "errors": 0,
+    "gen_tok_s": 2679.4,
+    "req_s": 4.146,
+    "ttft_p50_ms": 1329.3,
+    "ttft_p99_ms": 6422.4,
+    "itl_p50_ms": 20.05,
+    "itl_p99_ms": 558.1
+   },
+   {
+    "concurrency": 512,
+    "completed": 4962,
+    "errors": 0,
+    "gen_tok_s": 3515.1,
+    "req_s": 5.506,
+    "ttft_p50_ms": 1850.3,
+    "ttft_p99_ms": 10231.1,
+    "itl_p50_ms": 62.45,
+    "itl_p99_ms": 589.8,
+    "tpm_node": 68322665,
+    "cache_hit": 0.961
+   }
+  ]
+ },
+ "note": "TND leads at c256 (+12% gen tok/s over SGLang) and trails at c512 (-44%): each rank's KV pool holds about 88 of its 128 sessions, and prompt steps hold every rank of the lockstep. A fix is being measured.",
+ "source": "TND's benchmark harness; every engine on the same node in the same run; numbers as published, not edited"
+}

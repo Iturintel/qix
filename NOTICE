@@ -1,0 +1,122 @@
+qix
+
+DRAFT. This tree has no LICENSE file yet, so this notice states no terms
+for qix's own code. It credits the third-party code that qix carries in
+its source tree or compiles into its binaries, each with its licence.
+The rows are taken from docs/delivery/third-party-inventory.json
+(2026-11-29). Counsel has not read that inventory.
+
+===============================================================================
+1. Third-party code in this source tree
+===============================================================================
+
+FlashMLA (vLLM's fork of deepseek-ai/FlashMLA)
+  https://github.com/vllm-project/FlashMLA
+  commit 0eee43b12f034b657133cf2afca6a72ebb6efccf
+  Files: csrc/attention/flashmla_sm100/flashmla/
+  License: MIT. Copyright (c) 2025 DeepSeek.
+  License text: csrc/attention/flashmla_sm100/flashmla/LICENSE
+  Some files are modified by qix.
+
+NVIDIA TensorRT-LLM cutlass_extensions, taken from FlashInfer's copy
+  https://github.com/flashinfer-ai/flashinfer
+  commit 0132cbc015787b0fcb04f2357ee31d405dc2b9c5
+  Files: csrc/quant/moe/trtllm/
+  License: Apache-2.0. Copyright (c) 2020-2023, NVIDIA CORPORATION
+  (per-file headers).
+
+vLLM
+  https://github.com/vllm-project/vllm
+  Files: python/tnd/kernels/fused_moe_triton.py (from v0.10.1.1,
+  modified), python/tnd/rotary_embedding.py (adapted; upstream version
+  not named), tests/v1/kv_connector/unit/
+  test_mooncake_store_coordinator_dsv4.py (carries vLLM's SPDX header);
+  csrc/quant/fp8_gemm_cutlass.cu (rewritten after
+  csrc/quantization/cutlass_w8a8/scaled_mm_c2x.cuh, v0.6.3)
+  License: Apache-2.0. Copyright contributors to the vLLM project.
+
+FlashInfer
+  https://github.com/flashinfer-ai/flashinfer
+  Files: csrc/attention/flashinfer_decode.cu (rewritten after
+  csrc/batch_decode.cu; upstream version not named, compared with
+  v0.6.13)
+  License: Apache-2.0. Copyright (c) 2023 FlashInfer team.
+
+SGLang
+  https://github.com/sgl-project/sglang
+  Files: python/tnd/kernels/fused_moe_triton.py (block-alignment kernels,
+  from v0.4.6); csrc/models/v4_prompt_topk.cu,
+  csrc/models/v4_topk_rows.cuh, csrc/models/v4_decode_topk.cu,
+  csrc/models/v4_heads_rope.cu, csrc/models/v4_index_query.cu (adapted
+  from v0.5.23)
+  License: Apache-2.0.
+
+DeepSeek-V4-Flash and DeepSeek-V4.1-Flash reference code
+  https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash
+  https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash
+  Files: tests/reference/deepseek_v41/ (copied, some files modified);
+  adapted in python/tnd/dsa_index.py, python/tnd/kernels/mhc.py,
+  python/tnd/kernels/v4_compress.py,
+  python/tnd/kernels/v4_compress_triton.py,
+  python/tnd/kernels/v4_mhc_fused.py, python/tnd/kernels/v4_sparse_attn.py,
+  python/tnd/kernels/v4_sparse_attn_triton.py,
+  python/tnd/models/deepseek_v4.py,
+  python/tnd/models/deepseek_v4_attention.py,
+  python/tnd/models/deepseek_v41_layers.py, csrc/server/dsv4_chat.h,
+  tests/test_v4_block.py, tests/test_v4_dsa_indexer.py,
+  tests/test_v4_sparse_attn.py
+  License: MIT. Copyright (c) 2023 DeepSeek.
+  License text: tests/reference/deepseek_v41/LICENSE
+
+===============================================================================
+2. Third-party code fetched by CMake and compiled into qix's binaries
+===============================================================================
+
+The source is not in this tree. CMake downloads it at configure time.
+
+Abseil C++          https://github.com/abseil/abseil-cpp       20240722.0   Apache-2.0
+xxHash (library)    https://github.com/Cyan4973/xxHash         v0.8.3       BSD-2-Clause
+tokenizers-cpp      https://github.com/mlc-ai/tokenizers-cpp   v0.1.0       Apache-2.0
+CUTLASS             https://github.com/NVIDIA/cutlass          v3.5.1 or v4.5.0, and commit 147f5673d0c1
+                                                                            BSD-3-Clause
+FlashInfer headers  https://github.com/flashinfer-ai/flashinfer v0.6.13     Apache-2.0
+CCCL headers        https://github.com/NVIDIA/cccl             commit 876867684f7f
+                    Apache-2.0 (Thrust), Apache-2.0 WITH LLVM-exception
+                    (libcu++), BSD-3-Clause (CUB)
+XGrammar            https://github.com/mlc-ai/xgrammar         v0.2.9       Apache-2.0
+cpp-httplib         https://github.com/yhirose/cpp-httplib     v0.18.3      MIT
+nlohmann/json       https://github.com/nlohmann/json           v3.11.3      MIT
+minja               https://github.com/google/minja            commit 021c2293c187
+                                                                            MIT
+GoogleTest          https://github.com/google/googletest       v1.14.0      BSD-3-Clause
+                    (test binaries only)
+Asio                https://github.com/chriskohlhoff/asio      asio-1-31-0  BSL-1.0
+                    (only with TND_ENABLE_DISCOVERY)
+NuRaft              https://github.com/eBay/NuRaft             v2.1.0       Apache-2.0
+                    (only with TND_ENABLE_DISCOVERY)
+
+===============================================================================
+3. NOTICE files of Apache-2.0 components, reproduced
+===============================================================================
+
+FlashInfer (https://github.com/flashinfer-ai/flashinfer), tag v0.6.13:
+
+FlashInfer
+Copyright 2025-2026 NVIDIA
+Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)
+
+-------------------------------------------------------------------------------
+
+XGrammar (https://github.com/mlc-ai/xgrammar):
+
+XGrammar
+
+Copyright (c) 2024 by XGrammar Contributors
+
+===============================================================================
+4. Not covered here
+===============================================================================
+
+Python packages that qix imports at run time (torch, flashinfer,
+transformers and others) are installed beside qix and are not bundled
+with it. Each keeps its own licence.

@@ -1,0 +1,301 @@
+# Sampling values approved for a given checkpoint and workload.
+#
+# An empty registry behaves exactly as a box without the feature: no profile
+# resolves, `tnd-configure` refuses, and every request falls through to the
+# checkpoint's generation_config.json and then the protocol defaults. Adding
+# entries turns the feature on with no code change, which is why the entry below
+# is data rather than a code path.
+#
+# The key is (model_id, revision) — a family label cannot carry a
+# checkpoint-specific value, and the revision is what an approval was measured
+# against. Entries are validated fail-closed at load: anything the schema below
+# does not describe is an error naming the offending entry, never a silent skip.
+#
+# entries:
+#   - family: GLM                       # navigation label only, free text
+#     model: GLM-Edge 1.5B Chat         # display name shown in the menus
+#     model_id: THUDM/glm-edge-1.5b-chat  # the exact vendor repository
+#     revision: <40 lowercase hex>      # the exact commit, never a branch
+#     architecture: GlmForCausalLM      # must be in tnd.models.SUPPORTED_ARCHITECTURES
+#     limitations:                      # required; [] means "none known"
+#       - MTP is unbuilt on this checkpoint
+#     profiles:                         # required; {} means "no values yet"
+#       code:                           # general | streaming | code
+#         values:                       # non-empty; keys from the five below
+#           temperature: 0.2            # temperature, top_p, top_k, min_p,
+#           top_p: 0.95                 # repetition_penalty
+#         source: vendor_guidance       # checkpoint_generation_config |
+#                                       # vendor_guidance | seeded_evaluation |
+#                                       # owner_prepared_config
+#         source_ref: "https://…"       # where the value came from, non-empty
+#         approval: approved_to_ship    # candidate | approved_to_ship
+#         approval_basis: owner_approval  # required only when approved_to_ship:
+#                                         # evaluation_evidence | owner_approval
+#
+# A `candidate` profile is legal and is never served: it loads, it is excluded
+# from the menus, and asking for it by name fails loudly.
+
+registry_version: "0"
+entries:
+  # The `code` values are the owner's, not a measurement's. `repetition_penalty`
+  # is deliberately absent from both profiles: this checkpoint's
+  # generation_config.json carries 1.05, and tier 3 supplies every key tier 2
+  # leaves out, so naming it here would force it while omitting it lets the
+  # checkpoint keep its own.
+  #
+  # `general` is this revision's own generation_config.json and nothing else. It
+  # differs from `code` in one scalar, the temperature, which is the whole reason
+  # the two are worth offering separately on this checkpoint.
+  - family: Qwen
+    model: Qwen2.5 7B Instruct
+    model_id: Qwen/Qwen2.5-7B-Instruct
+    revision: a09a35458c702b33eeacc393d103063234e8bc28
+    architecture: Qwen2ForCausalLM
+    limitations:
+      - >-
+        Owner-approved starting values, not a measurement. Nothing here is
+        claimed to decode better than the checkpoint's own values.
+      - >-
+        `general` carries checkpoint defaults only, and was not derived for the
+        workload it is filed under. It differs from `code` in the temperature
+        alone.
+    profiles:
+      code:
+        values:
+          temperature: 0.2
+          top_k: 20
+          top_p: 0.8
+        source: owner_prepared_config
+        source_ref: docs/serving/general/2026-08-24-owner-approved-code-profile.md
+        approval: approved_to_ship
+        approval_basis: owner_approval
+      general:
+        values:
+          temperature: 0.7
+          top_k: 20
+          top_p: 0.8
+        source: checkpoint_generation_config
+        source_ref: https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/resolve/a09a35458c702b33eeacc393d103063234e8bc28/generation_config.json
+        approval: approved_to_ship
+        approval_basis: owner_approval
+
+  # The two Coder checkpoints. Both profiles are this revision's own
+  # generation_config.json, so on these checkpoints `code` and `general` cannot
+  # yet differ — the file authors one set of values, not one per workload. The
+  # registry says that rather than inventing a difference. `repetition_penalty`
+  # is omitted for the same reason as on the 7B, and it is not the same number
+  # on both: 1.05 on the 32B, 1.1 on the 7B, each supplied by tier 3.
+  - family: Qwen
+    model: Qwen2.5 Coder 7B Instruct
+    model_id: Qwen/Qwen2.5-Coder-7B-Instruct
+    revision: c03e6d358207e414f1eca0bb1891e29f1db0e242
+    architecture: Qwen2ForCausalLM
+    limitations:
+      - >-
+        The approval is the owner's, not a measurement. What was checked is that
+        this exact revision loads, decodes and serves with these values applied,
+        not that they decode better than anything else.
+      - >-
+        Checkpoint defaults only: every value is read from this revision's
+        generation_config.json and from nothing else.
+      - >-
+        Not workload-tuned. Neither profile was derived for the workload it is
+        filed under.
+      - >-
+        Not compared for quality or performance, against the checkpoint's own
+        values or any others.
+      - >-
+        `code` and `general` carry identical values, because this checkpoint
+        authors one set of values rather than one per workload.
+    profiles:
+      code:
+        values:
+          temperature: 0.7
+          top_k: 20
+          top_p: 0.8
+        source: checkpoint_generation_config
+        source_ref: https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct/resolve/c03e6d358207e414f1eca0bb1891e29f1db0e242/generation_config.json
+        approval: approved_to_ship
+        approval_basis: owner_approval
+      general:
+        values:
+          temperature: 0.7
+          top_k: 20
+          top_p: 0.8
+        source: checkpoint_generation_config
+        source_ref: https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct/resolve/c03e6d358207e414f1eca0bb1891e29f1db0e242/generation_config.json
+        approval: approved_to_ship
+        approval_basis: owner_approval
+  - family: Qwen
+    model: Qwen2.5 Coder 32B Instruct
+    model_id: Qwen/Qwen2.5-Coder-32B-Instruct
+    revision: 381fc969f78efac66bc87ff7ddeadb7e73c218a7
+    architecture: Qwen2ForCausalLM
+    limitations:
+      - >-
+        Checkpoint defaults only: every value is read from this revision's
+        generation_config.json and from nothing else.
+      - >-
+        Not workload-tuned. Neither profile was derived for the workload it is
+        filed under.
+      - >-
+        Not compared for quality or performance, against the checkpoint's own
+        values or any others.
+      - >-
+        `code` and `general` carry identical values, because this checkpoint
+        authors one set of values rather than one per workload.
+    profiles:
+      code:
+        values:
+          temperature: 0.7
+          top_k: 20
+          top_p: 0.8
+        source: checkpoint_generation_config
+        source_ref: https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct/resolve/381fc969f78efac66bc87ff7ddeadb7e73c218a7/generation_config.json
+        approval: candidate
+      general:
+        values:
+          temperature: 0.7
+          top_k: 20
+          top_p: 0.8
+        source: checkpoint_generation_config
+        source_ref: https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct/resolve/381fc969f78efac66bc87ff7ddeadb7e73c218a7/generation_config.json
+        approval: candidate
+
+  # Hidden candidates, seeded from each checkpoint's own generation_config.json
+  # and approved for nothing. `selectable` drops an entry that has no
+  # approved_to_ship profile, so none of these reaches a menu, the postinst hint
+  # or `resolve`.
+  #
+  # A candidate changes nothing about what a box can run. Pointing one at these
+  # checkpoints takes TND_MODEL and TND_MODEL_REVISION and no registry entry at
+  # all; what an entry adds is the provenance — the exact commit these values
+  # were read from — so approving them later is an edit rather than a fresh
+  # investigation. Approving takes TWO fields, not one: `approval:
+  # approved_to_ship` AND an `approval_basis`, which the loader requires there
+  # and forbids on a candidate. Changing `approval` alone makes the file refuse
+  # to load.
+  #
+  # Both GLM files carry `temperature: 1.0`, and it is deliberately not carried
+  # here. That is one of the values HF_NEUTRAL_DEFAULTS pins as "the checkpoint
+  # says nothing", so naming it would claim a choice the author did not make.
+  # `top_p: 0.95` is the one sampling scalar those two checkpoints author.
+  - family: GLM
+    model: GLM-5.2
+    model_id: zai-org/GLM-5.2
+    revision: b4734de4facf877f85769a911abafc5283eab3d9
+    architecture: GlmMoeDsaForCausalLM
+    limitations:
+      - >-
+        Checkpoint defaults only: every value is read from this revision's
+        generation_config.json and from nothing else.
+      - >-
+        Not workload-tuned. Neither profile was derived for the workload it is
+        filed under.
+      - >-
+        Not compared for quality or performance, against the checkpoint's own
+        values or any others.
+      - >-
+        `code` and `general` carry identical values, because this checkpoint
+        authors one sampling scalar.
+      - >-
+        No TND run has served this profile.
+    profiles:
+      code:
+        values:
+          top_p: 0.95
+        source: checkpoint_generation_config
+        source_ref: https://huggingface.co/zai-org/GLM-5.2/resolve/b4734de4facf877f85769a911abafc5283eab3d9/generation_config.json
+        approval: candidate
+      general:
+        values:
+          top_p: 0.95
+        source: checkpoint_generation_config
+        source_ref: https://huggingface.co/zai-org/GLM-5.2/resolve/b4734de4facf877f85769a911abafc5283eab3d9/generation_config.json
+        approval: candidate
+  - family: GLM
+    model: GLM-5.2 FP8
+    model_id: zai-org/GLM-5.2-FP8
+    revision: ba978f7d347eaf65d22f1a86833408afdb953541
+    architecture: GlmMoeDsaForCausalLM
+    limitations:
+      - >-
+        Checkpoint defaults only: every value is read from this revision's
+        generation_config.json and from nothing else.
+      - >-
+        Not workload-tuned. Neither profile was derived for the workload it is
+        filed under.
+      - >-
+        Not compared for quality or performance, against the checkpoint's own
+        values or any others.
+      - >-
+        `code` and `general` carry identical values, because this checkpoint
+        authors one sampling scalar.
+      - >-
+        No TND run has served this profile.
+      - >-
+        FP8 weights. The checkpoint declares quantization_config.quant_method
+        fp8, which is a load path this entry makes no claim about.
+    profiles:
+      code:
+        values:
+          top_p: 0.95
+        source: checkpoint_generation_config
+        source_ref: https://huggingface.co/zai-org/GLM-5.2-FP8/resolve/ba978f7d347eaf65d22f1a86833408afdb953541/generation_config.json
+        approval: candidate
+      general:
+        values:
+          top_p: 0.95
+        source: checkpoint_generation_config
+        source_ref: https://huggingface.co/zai-org/GLM-5.2-FP8/resolve/ba978f7d347eaf65d22f1a86833408afdb953541/generation_config.json
+        approval: candidate
+
+  # DeepSeek-V3.1 authors two scalars, `temperature: 0.6` and `top_p: 0.95`,
+  # and both are carried: neither is one of the values HF_NEUTRAL_DEFAULTS pins
+  # as "the checkpoint says nothing". The model card recommends no sampling
+  # values at all, so the file is the only source here.
+  #
+  # Two checkpoints are absent for the same reason, recorded here so the next
+  # author does not re-investigate them. `deepseek-ai/DeepSeek-V3.2` is
+  # `DeepseekV32ForCausalLM` and `moonshotai/Kimi-K3` is
+  # `KimiK3ForConditionalGeneration`; neither is in
+  # tnd.models.SUPPORTED_ARCHITECTURES, so an entry for either would make the
+  # loader refuse this whole file rather than skip one row. Kimi-K3 fails twice
+  # over: its generation_config.json authors no sampling scalar at all, so
+  # "checkpoint defaults" would be an empty `values` map, which the schema also
+  # refuses.
+  - family: DeepSeek
+    model: DeepSeek-V3.1
+    model_id: deepseek-ai/DeepSeek-V3.1
+    revision: c0781d039fb7a1ba2abc4add0bdc293e92d2b8db
+    architecture: DeepseekV3ForCausalLM
+    limitations:
+      - >-
+        Checkpoint defaults only: every value is read from this revision's
+        generation_config.json and from nothing else.
+      - >-
+        Not workload-tuned. Neither profile was derived for the workload it is
+        filed under.
+      - >-
+        Not compared for quality or performance, against the checkpoint's own
+        values or any others.
+      - >-
+        `code` and `general` carry identical values, because this checkpoint
+        authors one set of values rather than one per workload.
+      - >-
+        No TND run has served this profile.
+    profiles:
+      code:
+        values:
+          temperature: 0.6
+          top_p: 0.95
+        source: checkpoint_generation_config
+        source_ref: https://huggingface.co/deepseek-ai/DeepSeek-V3.1/resolve/c0781d039fb7a1ba2abc4add0bdc293e92d2b8db/generation_config.json
+        approval: candidate
+      general:
+        values:
+          temperature: 0.6
+          top_p: 0.95
+        source: checkpoint_generation_config
+        source_ref: https://huggingface.co/deepseek-ai/DeepSeek-V3.1/resolve/c0781d039fb7a1ba2abc4add0bdc293e92d2b8db/generation_config.json
+        approval: candidate

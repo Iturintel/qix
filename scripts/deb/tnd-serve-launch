@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# =============================================================================
+# tnd-serve-launch — launch TND's OWN engine with the toolchain it needs
+#
+# WHY THIS EXISTS. tnd_serve is a PEER of vLLM and SGLang, not a third-party
+# engine with a TND wedge bolted on -- so there is no "unaccelerated tnd_serve",
+# only tnd_serve with or without its C++ core. But it was the ONE engine with no
+# launcher, and that asymmetry cost it on real hardware.
+#
+# `tnd-vllm-launch` and `tnd-sglang-launch` both consult `tnd-cuda-env`, so both
+# wedge arms get a CUDA root, nvcc/ninja on PATH, and TRITON_PTXAS_PATH for free.
+# `python -m tnd.serve` got none of it. Measured on a fresh B300/sm_103
+# (2026-08-19): Triton ships ptxas 12.8, which does not know Blackwell Ultra --
+#
+#     ptxas fatal : Value 'sm_103a' is not defined for option 'gpu-name'
+#
+# -- while /usr/local/cuda/bin/ptxas (13.0) on the same box accepts it. The
+# toolkit was present the whole time. With the environment applied, the same
+# workload went from failing outright to 9486.5 gen tok/s.
+#
+# So this launcher is deliberately thin: it resolves the serving interpreter,
+# applies what `tnd-cuda-env` reports, checks the C++ core can actually load, and
+# execs `python -m tnd.serve`. It adds no policy of its own.
+#
+# Usage:
+#   tnd-serve-launch -- --model <MODEL> --host 0.0.0.0 --port 8000
+#   tnd-serve-launch --python /path/to/venv/bin/python -- --model <MODEL>
+#   tnd-serve-launch --no-core-check -- --model <MODEL>     # serve anyway
+#
+# Exit codes:
+#   0  execs the server (replaces this process)
+#   3  no interpreter with a usable `tnd` package
+#   4  the C++ core cannot load and --no-core-check was not given
+# =============================================================================
+set -euo pipefail
+
+FWD_ARGS=()
+TND_PY=""
+CORE_CHECK=true
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --python)         TND_PY="${2:-}"; shift 2 ;;
+        --no-core-check)  CORE_CHECK=false; shift ;;
+        -h|--help)        sed -n '2,33p' "$0"; exit 0 ;;
+        --)               shift; FWD_ARGS+=("$@"); break ;;
+        *)                FWD_ARGS+=("$1"); shift ;;
+    esac
+done
+
+# The interpreter that will serve. Same precedence as the other two launchers,
+# and for the same reason: the ABI variant is keyed on THAT venv's torch, so
+# probing a different interpreter answers about a different box. `tnd` is the
+# package this engine needs, so a candidate must be able to import it.
+if [[ -z "$TND_PY" ]]; then
+    _cands=()
+    # Installed by pip into a virtual environment (a pyvenv.cfg one level above
+    # this script's directory): that environment's interpreter is the one the
+    # wheel's tnd package was installed for, activated or not. Do not probe
+    # another environment first: a failed ABI probe belongs to this wheel.
+    _self_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P || echo "")
+    if [[ -n "$_self_dir" && -f "${_self_dir}/../pyvenv.cfg" ]]; then
+        TND_PY="${_self_dir}/python"
+    else
+        [[ -n "${VIRTUAL_ENV:-}" ]] && _cands+=("${VIRTUAL_ENV}/bin/python")
+        # The interpreter the active variant was selected for is the best guess
+        # available: tnd-abi-activate recorded it precisely because it is the one
+        # whose torch the shipped .so was accepted against.
+        if [[ -r /etc/tnd/active_abi ]]; then
+            _rec=$(sed -n 's/^TND_ACTIVE_PY=//p' /etc/tnd/active_abi 2>/dev/null | head -1)
+            [[ -n "$_rec" ]] && _cands+=("$_rec")
+        fi
+        # The server units run as root with no User=, and systemd 255 (Ubuntu
+        # 24.04) then sets no HOME; under `set -u` a bare $HOME ends the launch.
+        _cands+=("${HOME:-/root}/.venvs/tnd/bin/python" "/opt/venvs/tnd/bin/python")
+        _cands+=("$(command -v python3 2>/dev/null || echo python3)")
+
+        # ACCEPTANCE IS "THE CUDA OPS LOAD", NOT "import tnd SUCCEEDS".
+        _probe_ops='import tnd, tnd.sampler as s; raise SystemExit(0 if s._cuda_ops_available else 1)'
+        for _c in "${_cands[@]}"; do
+            [[ -x "$_c" ]] || continue
+            if "$_c" -c "$_probe_ops" >/dev/null 2>&1; then TND_PY="$_c"; break; fi
+        done
+        if [[ -z "$TND_PY" ]]; then
+            for _c in "${_cands[@]}"; do
+                [[ -x "$_c" ]] || continue
+                if "$_c" -c 'import tnd' >/dev/null 2>&1; then TND_PY="$_c"; break; fi
+            done
+        fi
+    fi
+fi
+
+# THE SELECTOR AND THE CONSUMER MUST AGREE. tnd-abi-activate keys the active .so
+# on ONE interpreter's torch and records it; if we are about to exec a different
+# one, that .so was chosen for a different box. Harmless when they match, and the
+# whole bug when they do not -- so say it, and name the re-activation that fixes
+# it. Not fatal here: the core check below is the gate, and this can be a benign
+# difference (two venvs, same torch).
+if [[ -r /etc/tnd/active_abi ]]; then
+    _rec_py=$(sed -n 's/^TND_ACTIVE_PY=//p' /etc/tnd/active_abi 2>/dev/null | head -1)
+    _rec_abi=$(sed -n 's/^TND_ACTIVE_ABI=//p' /etc/tnd/active_abi 2>/dev/null | head -1)
+    if [[ -n "$_rec_py" && "$_rec_py" != "$TND_PY" ]]; then
+        echo "[tnd-serve-launch] note: active variant ${_rec_abi:-?} was selected for" >&2
+        echo "  ${_rec_py}, but this run will use ${TND_PY}." >&2
+        echo "  If the core check below fails, re-select for this interpreter:" >&2
+        echo "      sudo VIRTUAL_ENV=$(dirname "$(dirname "$TND_PY")") tnd-abi-activate" >&2
+    fi
+fi
+
+if [[ -z "$TND_PY" ]]; then
+    {
+        echo ""
+        echo "[tnd-serve-launch] FATAL: no interpreter found that can 'import tnd'."
+        echo "  Looked at: the virtual environment this script is installed in,"
+        echo "  \$VIRTUAL_ENV, /etc/tnd/active_abi's TND_ACTIVE_PY,"
+        echo "  ~/.venvs/tnd, /opt/venvs/tnd, python3."
+        echo ""
+        echo "  Create a serving environment and wire the DEB's payload into it:"
+        echo "      python3 -m venv ~/.venvs/tnd"
+        echo "      ~/.venvs/tnd/bin/pip install torch==<matching a bundled ABI>"
+        echo "      sudo tnd-setup --native"
+        echo ""
+        echo "  'tnd-status' lists the bundled torch ABIs."
+        echo ""
+    } >&2
+    exit 3
+fi
+echo "[tnd-serve-launch] python: ${TND_PY}" >&2
+
+# A HELP PROBE IS NOT A LAUNCH.
+#
+# Everything below this line prepares a box to SERVE: it resolves a CUDA root,
+# checks FlashInfer against torch, and proves the C++ core loads. `--help` needs
+# none of it -- argparse prints the same text on a box with no GPU at all. What
+# it costs is real, because each of those steps is a separate Python process
+# that imports torch, and two of them initialise a CUDA context:
+#
+#     tnd-cuda-env   import triton, then torch.cuda.get_device_capability(0),
+#                    then triton's ptx_get_version        (3 interpreter starts)
+#     drift check    import torch                                         (1)
+#     core check     import tnd, tnd._paged_core, tnd.sampler             (1)
+#
+# The benchmark harness probes this launcher for the server's option list before
+# every run, on a 30s budget. On 2026-09-20 that budget expired mid-probe on a
+# multi-GPU node: the arm died with rc=124 having printed exactly one line -- the
+# interpreter banner above -- while the other four engines in the bake-off
+# measured fine. The probe was not stuck. It was paying for a launch it never
+# made.
+#
+# So answer `--help` where it can be answered, and skip the rest. The banner has
+# already printed, which is what the harness reads the selected interpreter from,
+# and the remaining cost is the one `import tnd` the resolution above already
+# paid.
+#
+# STRICTLY `--help` ALONE. `-- --model X --help` still takes the full path: the
+# moment a real flag appears, the caller is describing a launch, and a launch
+# gets its toolchain and its core check. No message here may contain a `--flag`
+# token -- the harness greps this same output for the options it may pass, and a
+# flag named in prose would read as a supported option.
+if [[ ${#FWD_ARGS[@]} -eq 1 && ( "${FWD_ARGS[0]}" == "--help" || "${FWD_ARGS[0]}" == "-h" ) ]]; then
+    echo "[tnd-serve-launch] help probe: skipping the CUDA environment and the core check" >&2
+    exec "$TND_PY" -m tnd.serve "${FWD_ARGS[0]}"
+fi
+
+# THE TOOLCHAIN. Exactly what the other two launchers do, and the whole reason
+# this file exists. tnd-cuda-env emits eval-able exports: CUDA_HOME/CUDA_PATH, the
+# toolkit's bin on PATH (FlashInfer's attention JIT needs nvcc AND ninja), and
+# TRITON_PTXAS_PATH when the toolkit's ptxas is newer than Triton's bundled one.
+if command -v tnd-cuda-env >/dev/null 2>&1; then
+    eval "$(VIRTUAL_ENV="$(dirname "$(dirname "$TND_PY")")" \
+            tnd-cuda-env --export --python "$TND_PY" 2>/dev/null)" || true
+    [[ -n "${TRITON_PTXAS_PATH:-}" ]] \
+        && echo "[tnd-serve-launch] TRITON_PTXAS_PATH=${TRITON_PTXAS_PATH}" >&2
+else
+    echo "[tnd-serve-launch] WARN: tnd-cuda-env not found; Triton may fail to" >&2
+    echo "                   compile for this device (sm_103 needs ptxas >= 12.9)." >&2
+fi
+
+# Put the serving venv's bin first, so a `tnd`/`python` resolved later is this
+# environment's. Same fix the vLLM launcher needed after it execed a `vllm` from
+# PATH that belonged to a different install.
+_venv_bin="$(dirname "$TND_PY")"
+case ":${PATH}:" in
+    *":${_venv_bin}:"*) ;;
+    *) export PATH="${_venv_bin}:${PATH}" ;;
+esac
+
+# SERVE-STEP PROFILING DEFAULTS ON FOR THE DEB PATH.
+#
+# The step_profile instrument (python/tnd/step_profile.py, PR #759) exists to
+# attribute the v71 ~46 ms/seq serving-layer marginal on the first hardware
+# run -- and the first hardware run happens on a DEB-installed box, where an
+# operator who forgets the export loses exactly the measurement the 75M-TPM
+# engagement needs. So the DEB's own launcher supplies the default.
+#
+# An operator-set value ALWAYS wins: the :- expansion only fires when the
+# variable is unset. Set TND_STEP_PROFILE=0 to disable. Cost when profiling:
+# a few wall-clock pairs and dict updates per engine step, a CUDA event pair
+# per decode-graph replay (read later with query(), never waited on), and one
+# summary print per phase every TND_STEP_PROFILE_EVERY records (default 50).
+# Measured (T8N-1473, 1x B200, TinyLlama, 2026-11-11): ITL p50 +0.007-0.010 ms
+# per step (~0.1 %) against off, throughput inside server-to-server noise;
+# docs/model_runner/plans/plan-2026-11-10-step-profile-cost.md.
+export TND_STEP_PROFILE="${TND_STEP_PROFILE:-1}"
+# FLASHINFER_DISABLE_VERSION_CHECK: this launcher does not set it. FlashInfer's
+# import-time check refuses a CUDA-13 install (flashinfer-python 0.6.18 with
+# flashinfer-cubin 0.6.13, the newest cubin there is; debian/postinst). The engine
+# decides: python/tnd/lib_facts.py turns the check off in serve.main, before torch
+# loads, for that one pairing only, and logs it. An operator's value passes through
+# unchanged. Every process this launcher starts runs tnd.serve, so each makes the
+# decision itself.
+if [[ "${TND_STEP_PROFILE}" != "0" ]]; then
+    echo "[tnd-serve-launch] TND_STEP_PROFILE=${TND_STEP_PROFILE} (serve-step profiler ON; TND_STEP_PROFILE=0 disables)" >&2
+fi
+
+# FLASHINFER'S PREBUILT KERNELS ARE KEYED ON CUDA, AND NOTHING RE-DERIVES THEM
+# WHEN TORCH MOVES.
+#
+# `flashinfer-jit-cache` ships COMPILED kernels per CUDA version; the postinst
+# picks the index from `torch.version.cuda` AT INSTALL TIME. Change torch later
+# -- an upgrade, a pip resolve, a second venv -- and the cache stays on the old
+# CUDA while torch is on the new one. FlashInfer still imports, the engagement
+# markers still say LIVE, and prefill silently gets slower.
+#
+# Measured on a B200 (2026-08-23), torch moved 2.8+cu128 -> 2.11+cu130 with the
+# cache left at +cu128: 1,698 -> 1,239 gen tok/s (-27%), TTFT p50 496 -> 1,042 ms,
+# while p50 ITL was unchanged at ~13 ms -- decode fine, prefill halved. Realigning
+# the cache to +cu130 restored it to 1,648 with the best ITL and TTFT p99 measured
+# on this box. Nothing in the run said anything was wrong.
+#
+# A warning, not a refusal: the engine is CORRECT here, just slower, and an
+# operator may be mid-migration on purpose. But it is loud, and it prints the
+# command, because a 27% loss that announces nothing is how a bad number gets
+# published as a good one.
+if [[ "$CORE_CHECK" == "true" ]]; then
+    _fi_drift=$("$TND_PY" - <<'PY' 2>/dev/null || true
+try:
+    import torch
+    from importlib.metadata import version
+    tc = (torch.version.cuda or "").replace(".", "")
+    jc = version("flashinfer-jit-cache")           # e.g. 0.6.13+cu128
+    lc = jc.split("+cu")[1] if "+cu" in jc else ""
+    # A cache of the same CUDA major at or above torch's (cu129 under cu128 on a
+    # cc 10.x GPU) is flashinfer_toolchain.choose's deliberate pick, not drift:
+    # the cu128 build has no sm_103 image (tnd/lib_facts.py, same rule).
+    same_major_newer = (tc.isdigit() and lc.isdigit()
+                        and int(lc) // 10 == int(tc) // 10 and int(lc) > int(tc))
+    if tc and lc and tc != lc and not same_major_newer:
+        print(f"{tc} {lc}")
+except Exception:
+    pass
+PY
+)
+    if [[ -n "$_fi_drift" ]]; then
+        _tc="${_fi_drift%% *}"; _lc="${_fi_drift##* }"
+        {
+            echo ""
+            echo "[tnd-serve-launch] WARNING: FlashInfer's prebuilt kernels do not match torch."
+            echo "  torch is cu${_tc}; flashinfer-jit-cache is +cu${_lc}."
+            echo "  Prefill will be slower and NOTHING ELSE will say so -- measured"
+            echo "  -27% gen tok/s (1,698 -> 1,239) with p50 ITL unchanged."
+            echo "  Realign:"
+            echo "      ${TND_PY%/*}/pip install --force-reinstall --no-deps \\"
+            echo "        flashinfer-jit-cache --index-url https://flashinfer.ai/whl/cu${_tc}/ \\"
+            echo "        --extra-index-url https://pypi.org/simple"
+            echo ""
+        } >&2
+    fi
+fi
+
+# FAIL CLOSED ON A MISSING CORE, because the alternative is a silent 7.8x. The
+# eager fallback is CORRECT, just far slower, and on this card the only symptom
+# was one warning line: 1219.8 vs 9486.5 gen tok/s. An operator who typed
+# `tnd-serve-launch` asked for the accelerated engine.
+if [[ "$CORE_CHECK" == "true" ]]; then
+    # `import tnd, tnd._paged_core` is NOT sufficient: both succeed while the
+    # CUDA .so fails to dlopen, because that failure is logged as a warning.
+    # That is exactly how a 5x-slower eager run passed this gate on a B200.
+    # `sampler._cuda_ops_available` is the boolean the decode path branches on.
+    _core_probe='import tnd, tnd._paged_core, tnd.sampler as s
+if not s._cuda_ops_available:
+    raise SystemExit("tnd.sampler._cuda_ops_available is False: the CUDA .so did not load (see the warnings above); decode would run eager")
+'
+    if ! _err=$("$TND_PY" -c "$_core_probe" 2>&1); then
+        {
+            echo ""
+            echo "[tnd-serve-launch] FATAL: the TND C++ core will not import under"
+            echo "  ${TND_PY}:"
+            echo "$_err" | tail -4 | sed 's/^/      /'
+            echo ""
+            echo "  Serving anyway would run an EAGER PyTorch path. Measured on a"
+            echo "  B300: 1219.8 vs 9486.5 gen tok/s, with nothing raised."
+            echo ""
+            echo "  Usually the active variant was selected for a DIFFERENT"
+            echo "  interpreter than this one -- a second venv appearing after"
+            echo "  activation is enough -- or pip moved torch here afterwards."
+            echo "  Check with 'tnd-status', then re-select for THIS interpreter:"
+            echo "      sudo VIRTUAL_ENV=$(dirname "$(dirname "$TND_PY")") tnd-abi-activate"
+            echo ""
+            echo "  To serve on the eager path deliberately: --no-core-check"
+            echo ""
+        } >&2
+        exit 4
+    fi
+fi
+
+if [[ ${#FWD_ARGS[@]} -eq 0 ]]; then
+    echo "[tnd-serve-launch] no arguments; pass them after --, e.g." >&2
+    echo "  tnd-serve-launch -- --model <MODEL> --host 0.0.0.0 --port 8000" >&2
+    exit 3
+fi
+
+echo "[tnd-serve-launch] exec: $(basename "$TND_PY") -m tnd.serve ${FWD_ARGS[*]}" >&2
+exec "$TND_PY" -m tnd.serve "${FWD_ARGS[@]}"

@@ -1,0 +1,44 @@
+{
+  "name": "deepseek-v41-flash",
+  "description": "DeepSeek-V4.1-Flash (DeepseekV41ForCausalLM): 40 layers, 384 routed experts top-6, compressed KV shared from 4 source layers with two-level index selection, and two Engram n-gram tables of about 189 GiB at fp8 (model card and config.json). The checkpoint is about 510 GB, so one GPU cannot hold it. TND serves it as pure expert parallelism, one GPU per rank, behind the node router (python/tnd/models/deepseek_v41_serve.py; no tensor-parallel path). The group width must divide 384. Until this profile, tnd-serve resolved V4.1 to the default profile (one process), which cannot hold the model, so a launch needed TND_V41_SERVE=1 and hand-set EP flags. Every rule sets TND_V41_SERVE=1, the gate deepseek_v41.py reads. Measured: 4x B200 EP4 only (commit 7d10a9c86: c32 output 593-609 tok/s, decode step 16.6 ms, with --max-num-batched-tokens 2048; vLLM DP4+EP measured 1,391 tok/s on the same cell). Every other row is UNMEASURED.",
+  "match": {
+    "model_type_prefix": ["deepseek_v41"],
+    "architecture_contains": ["DeepseekV41ForCausalLM"]
+  },
+  "refuse_without_gpu": "no GPU is visible to this process",
+  "rules": [
+    {
+      "when": {"gpu_family": ["h100", "h200"]},
+      "refuse": "DeepSeek-V4.1-Flash has no Hopper path ({gpu_name}): its attention kernels (FlashMLA sm_100 sparse prefill, FlashInfer sparse MLA decode) are built for sm_100 / sm_103 only (python/tnd/kernels/v4_flashmla_prefill.py, v4_fi_sparse_decode.py)."
+    },
+    {
+      "when": {"gpus": 1},
+      "refuse": "one {gpu_name} cannot hold DeepSeek-V4.1-Flash (about 510 GB of weights; 140.9 GB per GPU at EP4, benchmarks/swebench/start_tnd_dep.sh). It needs 2 or more GPUs."
+    },
+    {
+      "when": {"gpu_family": ["b200", "b300"], "gpus": 2},
+      "layout": "ep",
+      "max_group": 2,
+      "env": {"TND_V41_SERVE": "1", "TND_V41_ENGRAM_OFFLOAD": "1"},
+      "reason": "two {gpu_name}: one EP2 group with the Engram tables in host memory. EP2 needs 263.8 GB per GPU with the tables on the GPU (serve._v41_check_fit), more than either card; the reference engines also move the tables to the host at this size (vLLM recipe: TP2 with Engram on the CPU). The fit check still refuses at start if it does not fit. UNMEASURED."
+    },
+    {
+      "when": {"gpu_family": ["b200"], "gpus_min": 4},
+      "layout": "ep",
+      "max_group": 4,
+      "env": {"TND_V41_SERVE": "1"},
+      "args": {"max-num-batched-tokens": "2048"},
+      "reason": "EP4 groups (two on 8 GPUs): the one measured V4.1 shape, 4x B200 EP4 (commit 7d10a9c86, c32 output 593-609 tok/s, decode step 16.6 ms), run with 2,048 prompt tokens per step, the budget deepseek_v41_budget.py was measured at. 8 GPUs as two EP4 groups is UNMEASURED."
+    },
+    {
+      "when": {"gpu_family": ["b300"], "gpus_min": 4},
+      "layout": "ep",
+      "max_group": 4,
+      "env": {"TND_V41_SERVE": "1"},
+      "reason": "EP4 groups (two on 8 GPUs), the B200 measured shape; a B300 holds more KV per rank at the same width. UNMEASURED on B300."
+    },
+    {
+      "refuse": "DeepSeek-V4.1-Flash has no measured layout on {gpus}x {gpu_name}: it runs as EP on 2 GPUs or in groups of 4 on B200 / B300 (sm_100 / sm_103 kernels). Pass the layout flags yourself to try anyway."
+    }
+  ]
+}

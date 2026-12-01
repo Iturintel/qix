@@ -1,0 +1,68 @@
+# The `iturai-qix` engine wheel: the `tnd` package and its C++ modules.
+# setup.py drives CMake and copies the built .so files into tnd/ (see its docstring).
+# Plan: docs/python_engine/plans/plan-2026-11-28-engine-wheel.md.
+
+[build-system]
+requires = [
+    "setuptools>=69",
+    "wheel",
+    "cmake>=3.24,<4",
+    "ninja",
+    "pybind11>=2.12",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+# D46 §10 D3: the distribution is `iturai-qix` (final pending trademark, Q11);
+# the import name stays `tnd`.
+name = "iturai-qix"
+# `dependencies` is dynamic: setup.py `dependencies` writes the list, because a
+# CUDA wheel requires the exact torch its libtnd_paged_cuda.so was linked to and
+# a host-only wheel takes any torch.
+dynamic = ["version", "dependencies"]
+description = "TensorNativeDriver: a C++-first paged-attention inference engine"
+readme = "README.md"
+requires-python = ">=3.10"
+# Every third-party module the `from tnd import LLM` and `python -m tnd.serve`
+# paths import, found by installing the wheel into a fresh venv and running
+# them (plan-2026-11-28-engine-wheel.md §4, W5), not by guessing:
+#   numpy            tnd/engine.py at module scope; `import tnd.serve`
+#   torch            every model path (tnd/config.py, tnd/llm.py, ...)
+#   transformers     tnd/llm.py:34 at module scope (AutoConfig); model_loader.py,
+#                    tokenizer.py, generation_config.py; serve.py:5719
+#   huggingface_hub  model_loader.py:_resolve_model_path (snapshot_download for a
+#                    repo id); serve.py
+#   safetensors      model_loader.py (every weight load)
+# Floors are the DEB's (scripts/deb/postinst TND_PIN_PKGS): transformers>=5.12
+# (the floor that knows glm_moe_dsa) and huggingface_hub>=1.5 (the hub range
+# transformers 5.x requires). The DEB's upper bound `<5.14` is NOT carried: it
+# exists for transformers_tnd (integrations/transformers-tnd), which this wheel
+# does not ship. No upper pins.
+#
+# torch and FlashInfer depend on the build (setup.py `dependencies`):
+#   host-only wheel  `torch`, unversioned: its modules do not link torch (ldd,
+#                    2026-11-29).
+#   CUDA wheel       `torch==<the release it was built with>`, because
+#                    tnd/libtnd_paged_cuda.so (csrc/torch_bindings.cpp) loads
+#                    only against that release; tnd/abi.json records it and
+#                    tnd/_abi.py refuses another one. Also
+#                    `flashinfer-python>=0.6.13`: a GPU install without the
+#                    attention kernels has a broken decode path.
+# The list itself is setup.py BASE_DEPENDENCIES and CUDA_DEPENDENCIES.
+
+# No `license` field yet: it is added together with the LICENSE file once
+# D2 (the licence) is signed.
+
+# Paths that import a package only when the feature is used, each behind an
+# ImportError that names the package:
+#   cuda     FlashInfer decode/prefill (tnd/_ep_runner.py, serve.py); floor from
+#            scripts/deb/postinst TND_PIN_FLASHINFER (the DEB pins ==0.6.13)
+#   grammar  structured output, tnd/llm.py:_ensure_grammar_compiler (xgrammar)
+#   metrics  the Prometheus endpoint, tnd/observability/metrics_collector.py
+#   profiles a sampling profile, tnd/sampling_profiles.py:load_registry (PyYAML;
+#            transformers already installs it)
+[project.optional-dependencies]
+cuda = ["flashinfer-python>=0.6.13"]
+grammar = ["xgrammar"]
+metrics = ["prometheus_client"]
+profiles = ["pyyaml"]

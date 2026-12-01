@@ -1,0 +1,158 @@
+# Release: a `v*` tag builds the CUDA wheels and the sdist, attests them, publishes them and attaches them to a
+# GitHub release. A manual run builds and uploads the artifacts but publishes nothing.
+#
+# Where a tag publishes:
+# - a final tag, digits and dots only (`v0.1.0`), goes to PyPI through the `pypi` environment;
+# - any other `v*` tag is a pre-release (`v0.1.0rc1`, `v0.1.0b2`) and goes to TestPyPI through the `testpypi`
+#   environment, with a GitHub pre-release. A release candidate never takes a PyPI version number, which PyPI
+#   never lets anyone reuse.
+#
+# Both use trusted publishing (OIDC): no token is stored. Before the first tag, register this repository as a
+# trusted publisher of `iturai-qix`: on PyPI with workflow `release.yml` and environment `pypi`, and on TestPyPI
+# with workflow `release.yml` and environment `testpypi`. Give both environments a required reviewer, so a tag
+# alone cannot publish.
+#
+# The wheel recipe is the one the private repository measured (cp310 + cp312, manylinux_2_28, CUDA 12.9 toolkit,
+# torch 2.8.0, about 22.5 MB per wheel). torch and the CUDA runtime are not bundled: torch's own wheel and its
+# nvidia-* dependencies supply them.
+#
+# Written by oss/prepare_public.py from the private repository (oss/public-release.yml).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  WHEEL_TORCH: "2.8.0"
+  WHEEL_TORCH_INDEX: "https://download.pytorch.org/whl/cu128"
+  # The GPU families the release supports: Ampere (80), Ada (89), Hopper (90), Blackwell (100, 103).
+  WHEEL_CUDA_ARCHS: "80;89;90;100;103"
+
+jobs:
+  wheels:
+    name: CUDA wheels (manylinux_2_28, cp310 + cp312)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    outputs:
+      index: ${{ steps.index.outputs.index }}
+    steps:
+      - name: Choose the package index
+        id: index
+        run: |
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+(\.[0-9]+)*$ ]]; then echo "index=pypi"; else echo "index=testpypi"; fi \
+            | tee -a "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0   # setup.py derives the version from the nearest v0.* tag
+
+      - name: Free disk space
+        # A GitHub-hosted ubuntu-24.04 runner has about 14 GB free on /. The full CUDA 12.9 toolkit
+        # inside the manylinux container did not fit: v0.1.0rc1's run (46751025622) failed with
+        # "libcublas-devel-12-9 needs 2460MB on the / filesystem", three times. These preinstalled
+        # toolchains are unused here and free about 30 GB.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker image prune --all --force >/dev/null
+          df -h /
+
+      - name: Build in manylinux_2_28
+        run: |
+          docker run --rm -e WHEEL_TORCH -e WHEEL_TORCH_INDEX -e WHEEL_CUDA_ARCHS -v "$PWD":/src \
+            quay.io/pypa/manylinux_2_28_x86_64 bash -c '
+          set -euo pipefail
+          dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+          for try in 1 2 3; do dnf install -y cuda-toolkit-12-9 gcc-toolset-12 && break; sleep 60; done
+          dnf clean all
+          export CC=/opt/rh/gcc-toolset-12/root/usr/bin/gcc CXX=/opt/rh/gcc-toolset-12/root/usr/bin/g++ \
+                 CUDAHOSTCXX=/opt/rh/gcc-toolset-12/root/usr/bin/g++
+          curl -sSf https://sh.rustup.rs | sh -s -- -y >/dev/null 2>&1
+          git config --global --add safe.directory /src
+          export CUDAARCHS="$WHEEL_CUDA_ARCHS" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
+          mkdir -p /src/dist
+          for TAG in cp310-cp310 cp312-cp312; do
+            PY=/opt/python/$TAG/bin/python
+            export PATH=/opt/python/$TAG/bin:/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
+            $PY -m pip install -q "cmake>=3.24,<4" ninja "pybind11>=2.12" "setuptools>=69" wheel numpy
+            $PY -m pip install -q "torch==$WHEEL_TORCH" --index-url "$WHEEL_TORCH_INDEX" --extra-index-url https://pypi.org/simple
+            rm -rf /src/raw && mkdir -p /src/raw
+            (cd /src && $PY -m pip wheel . --no-deps --no-build-isolation -w /src/raw)
+            auditwheel repair --plat manylinux_2_28_x86_64 -w /src/dist \
+              --exclude libtorch.so --exclude libtorch_cpu.so --exclude libtorch_cuda.so \
+              --exclude libc10.so --exclude libc10_cuda.so \
+              --exclude libcudart.so.12 --exclude libnvrtc.so.12 --exclude libnccl.so.2 --exclude libcuda.so.1 \
+              /src/raw/iturai_qix-*.whl
+          done
+          rm -rf /src/raw
+          '
+          ls -l dist/
+
+      - name: Check each wheel
+        run: |
+          set -euo pipefail
+          for W in dist/iturai_qix-*manylinux_2_28*.whl; do
+            L="$(unzip -Z1 "$W")"
+            for want in .data/scripts/tnd-serve .data/scripts/tnd-serve-launch .data/data/share/tnd/serving-profiles/ \
+                        tnd/libtnd_paged_cuda.so tnd/abi.json tnd/_paged_core.cpython-; do
+              grep -qF -- "$want" <<<"$L" || { echo "::error::$W is missing $want"; exit 1; }
+            done
+            unzip -p "$W" '*.dist-info/METADATA' | grep -qx "Requires-Dist: torch==$WHEEL_TORCH" \
+              || { echo "::error::$W does not require torch==$WHEEL_TORCH"; exit 1; }
+            BYTES=$(stat -c %s "$W")
+            [ "$BYTES" -le 100000000 ] || { echo "::error::$W is $BYTES bytes, over PyPI's 100 MB default limit"; exit 1; }
+            echo "$W: $BYTES bytes"
+          done
+
+      - name: Source distribution
+        run: |
+          python3 -m pip install -q build
+          python3 -m build --sdist --outdir dist/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Package index and GitHub release
+    needs: wheels
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.wheels.outputs.index }}
+    permissions:
+      contents: write      # the GitHub release
+      id-token: write      # PyPI trusted publishing and the attestation
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          repository-url: ${{ needs.wheels.outputs.index == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INDEX: ${{ needs.wheels.outputs.index }}
+        run: |
+          PRE=(); [ "$INDEX" = pypi ] || PRE=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+            --generate-notes "${PRE[@]}"

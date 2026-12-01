@@ -1,0 +1,75 @@
+{
+  "doc": "One table, two readers. tests/test_serve_auto.cpp (ServeAutoCheckpoint.AgreesWithTheLoaderOnEveryCase) checks that the tnd-serve planner (csrc/serve_auto/serving_profile.cpp) classifies each config as the table says. tests/test_serve_generic_row_cap.py (CheckpointQuantParityTest) checks that the loader gate (python/tnd/model_loader.py:_reject_unsupported_checkpoint_quant) accepts or refuses each config as the table says. `loadable`: the loader reads the weights. `quant`: the planner's ModelFacts.checkpoint_quant, the quant_method as written ('' = declares none, 'unknown' = declares a config with no quant_method). A change to what the loader reads edits this table and the planner in one commit, or one of the two tests fails.",
+  "cases": [
+    {"name": "no quantization_config", "config": {}, "loadable": true, "quant": ""},
+    {"name": "empty quantization_config", "config": {"quantization_config": {}}, "loadable": true, "quant": ""},
+    {
+      "name": "block-FP8 (zai-org/GLM-5.1-FP8)",
+      "config": {"quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]}},
+      "loadable": true, "quant": "fp8"
+    },
+    {
+      "name": "fp8 stated on text_config only (a multimodal wrapper)",
+      "config": {"text_config": {"quantization_config": {"quant_method": "fp8"}}},
+      "loadable": true, "quant": "fp8"
+    },
+    {
+      "name": "top-level quantization_config wins over text_config",
+      "config": {"quantization_config": {"quant_method": "fp8"}, "text_config": {"quantization_config": {"quant_method": "mxfp4"}}},
+      "loadable": true, "quant": "fp8"
+    },
+    {
+      "name": "compressed-tensors pack-quantized, 4-bit, symmetric, group 32",
+      "config": {"quantization_config": {"quant_method": "compressed-tensors", "format": "pack-quantized", "config_groups": {"group_0": {"weights": {"num_bits": 4, "strategy": "group", "symmetric": true, "group_size": 32}}}}},
+      "loadable": true, "quant": "compressed-tensors"
+    },
+    {
+      "name": "compressed-tensors 4-bit but asymmetric",
+      "config": {"quantization_config": {"quant_method": "compressed-tensors", "format": "pack-quantized", "config_groups": {"group_0": {"weights": {"num_bits": 4, "strategy": "group", "symmetric": false, "group_size": 32}}}}},
+      "loadable": false, "quant": "compressed-tensors"
+    },
+    {
+      "name": "compressed-tensors 8-bit",
+      "config": {"quantization_config": {"quant_method": "compressed-tensors", "format": "pack-quantized", "config_groups": {"group_0": {"weights": {"num_bits": 8, "strategy": "group", "symmetric": true, "group_size": 32}}}}},
+      "loadable": false, "quant": "compressed-tensors"
+    },
+    {
+      "name": "compressed-tensors 4-bit, group size 12 is not a whole number of 8-value words",
+      "config": {"quantization_config": {"quant_method": "compressed-tensors", "format": "pack-quantized", "config_groups": {"group_0": {"weights": {"num_bits": 4, "strategy": "group", "symmetric": true, "group_size": 12}}}}},
+      "loadable": false, "quant": "compressed-tensors"
+    },
+    {
+      "name": "compressed-tensors 4-bit, channel strategy",
+      "config": {"quantization_config": {"quant_method": "compressed-tensors", "format": "pack-quantized", "config_groups": {"group_0": {"weights": {"num_bits": 4, "strategy": "channel", "symmetric": true}}}}},
+      "loadable": false, "quant": "compressed-tensors"
+    },
+    {
+      "name": "compressed-tensors with a format other than pack-quantized",
+      "config": {"quantization_config": {"quant_method": "compressed-tensors", "format": "float-quantized", "config_groups": {"group_0": {"weights": {"num_bits": 4, "strategy": "group", "symmetric": true, "group_size": 32}}}}},
+      "loadable": false, "quant": "compressed-tensors"
+    },
+    {
+      "name": "mxfp4 of gpt-oss (openai/gpt-oss-120b's own config): read into GptOssMxFp4Residency since G1a step 7",
+      "config": {"architectures": ["GptOssForCausalLM"], "quantization_config": {"quant_method": "mxfp4", "modules_to_not_convert": ["model.layers.*.self_attn", "model.layers.*.mlp.router", "model.embed_tokens", "lm_head"]}},
+      "loadable": true, "quant": "mxfp4"
+    },
+    {
+      "name": "mxfp4 with no architecture named (the autobench run 20261116072631's refusal, still true for any non-gpt-oss model)",
+      "config": {"quantization_config": {"quant_method": "mxfp4", "modules_to_not_convert": ["model.layers.*.self_attn", "model.layers.*.mlp.router", "model.embed_tokens", "lm_head"]}},
+      "loadable": false, "quant": "mxfp4"
+    },
+    {
+      "name": "mxfp4 on another architecture",
+      "config": {"architectures": ["Qwen3MoeForCausalLM"], "quantization_config": {"quant_method": "mxfp4"}},
+      "loadable": false, "quant": "mxfp4"
+    },
+    {
+      "name": "modelopt NVFP4 (nvidia/GLM-5.2-NVFP4)",
+      "config": {"quantization_config": {"quant_method": "modelopt", "config_groups": {"group_0": {"weights": {"num_bits": 4, "type": "float", "group_size": 16}}}}},
+      "loadable": false, "quant": "modelopt"
+    },
+    {"name": "awq", "config": {"quantization_config": {"quant_method": "awq", "bits": 4}}, "loadable": false, "quant": "awq"},
+    {"name": "quantization_config with no quant_method", "config": {"quantization_config": {"bits": 4}}, "loadable": false, "quant": "unknown"},
+    {"name": "the method name is case-sensitive", "config": {"quantization_config": {"quant_method": "FP8"}}, "loadable": false, "quant": "FP8"}
+  ]
+}

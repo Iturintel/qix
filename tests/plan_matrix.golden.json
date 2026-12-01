@@ -1,0 +1,102 @@
+{
+ "Qwen/Qwen2.5-7B-Instruct @ b200x4": [
+  "profile dense-one-gpu",
+  "layout = 4 replicas, one per GPU, behind tnd-node-router"
+ ],
+ "Qwen/Qwen2.5-7B-Instruct @ b300x8": [
+  "profile dense-one-gpu",
+  "layout = 8 replicas, one per GPU, behind tnd-node-router"
+ ],
+ "Qwen/Qwen2.5-7B-Instruct @ h100x1": [
+  "profile dense-one-gpu",
+  "layout = single GPU"
+ ],
+ "Qwen/Qwen2.5-7B-Instruct @ h100x4": [
+  "profile dense-one-gpu",
+  "layout = 4 replicas, one per GPU, behind tnd-node-router"
+ ],
+ "Qwen/Qwen2.5-7B-Instruct @ h200x1": [
+  "profile dense-one-gpu",
+  "layout = single GPU"
+ ],
+ "Qwen/Qwen3-30B-A3B @ b200x4": [
+  "profile moe-hopper",
+  "layout = 4 replicas, one per GPU, behind tnd-node-router"
+ ],
+ "Qwen/Qwen3-30B-A3B @ b300x8": [
+  "profile moe-hopper",
+  "layout = 8 replicas, one per GPU, behind tnd-node-router"
+ ],
+ "Qwen/Qwen3-30B-A3B @ h100x1": [
+  "profile moe-hopper",
+  "layout = single GPU"
+ ],
+ "Qwen/Qwen3-30B-A3B @ h100x4": [
+  "profile moe-hopper",
+  "layout = 4 replicas, one per GPU, behind tnd-node-router"
+ ],
+ "Qwen/Qwen3-30B-A3B @ h200x1": [
+  "profile moe-hopper",
+  "layout = single GPU"
+ ],
+ "deepseek-ai/DeepSeek-V4-Flash @ b200x4": [
+  "profile deepseek-v4-flash",
+  "layout = 1 EP group(s) of 4 ranks, behind tnd-node-router --on-dead fail"
+ ],
+ "deepseek-ai/DeepSeek-V4-Flash @ b300x8": [
+  "profile deepseek-v4-flash",
+  "layout = 2 EP group(s) of 4 ranks, behind tnd-node-router --on-dead fail"
+ ],
+ "deepseek-ai/DeepSeek-V4-Flash @ h100x1": [
+  "profile deepseek-v4-flash",
+  "auto-config: refused -- DeepSeek-V4-Flash has no working layout on Hopper (NVIDIA H100 80GB HBM3) yet: one GPU cannot hold it, and the EP route faults on Hopper (EP=8 indexer refusal, 2026-09-25; scal"
+ ],
+ "deepseek-ai/DeepSeek-V4-Flash @ h100x4": [
+  "profile deepseek-v4-flash",
+  "auto-config: refused -- DeepSeek-V4-Flash has no working layout on Hopper (NVIDIA H100 80GB HBM3) yet: one GPU cannot hold it, and the EP route faults on Hopper (EP=8 indexer refusal, 2026-09-25; scal"
+ ],
+ "deepseek-ai/DeepSeek-V4-Flash @ h200x1": [
+  "profile deepseek-v4-flash",
+  "auto-config: refused -- DeepSeek-V4-Flash has no working layout on Hopper (NVIDIA H200) yet: one GPU cannot hold it, and the EP route faults on Hopper (EP=8 indexer refusal, 2026-09-25; scaled_grouped"
+ ],
+ "deepseek-ai/DeepSeek-V4.1-Flash @ b200x4": [
+  "profile deepseek-v41-flash",
+  "layout = 1 EP group(s) of 4 ranks, behind tnd-node-router --on-dead fail"
+ ],
+ "deepseek-ai/DeepSeek-V4.1-Flash @ b300x8": [
+  "profile deepseek-v41-flash",
+  "layout = 2 EP group(s) of 4 ranks, behind tnd-node-router --on-dead fail"
+ ],
+ "deepseek-ai/DeepSeek-V4.1-Flash @ h100x1": [
+  "profile deepseek-v41-flash",
+  "auto-config: refused -- DeepSeek-V4.1-Flash has no Hopper path (NVIDIA H100 80GB HBM3): its attention kernels (FlashMLA sm_100 sparse prefill, FlashInfer sparse MLA decode) are built for sm_100 / sm_1"
+ ],
+ "deepseek-ai/DeepSeek-V4.1-Flash @ h100x4": [
+  "profile deepseek-v41-flash",
+  "auto-config: refused -- DeepSeek-V4.1-Flash has no Hopper path (NVIDIA H100 80GB HBM3): its attention kernels (FlashMLA sm_100 sparse prefill, FlashInfer sparse MLA decode) are built for sm_100 / sm_1"
+ ],
+ "deepseek-ai/DeepSeek-V4.1-Flash @ h200x1": [
+  "profile deepseek-v41-flash",
+  "auto-config: refused -- DeepSeek-V4.1-Flash has no Hopper path (NVIDIA H200): its attention kernels (FlashMLA sm_100 sparse prefill, FlashInfer sparse MLA decode) are built for sm_100 / sm_103 only (p"
+ ],
+ "openai/gpt-oss-120b @ b200x4": [
+  "profile moe-hopper",
+  "layout = 4 replicas, one per GPU, behind tnd-node-router"
+ ],
+ "openai/gpt-oss-120b @ b300x8": [
+  "profile moe-hopper",
+  "layout = 8 replicas, one per GPU, behind tnd-node-router"
+ ],
+ "openai/gpt-oss-120b @ h100x1": [
+  "profile moe-hopper",
+  "layout = single GPU"
+ ],
+ "openai/gpt-oss-120b @ h100x4": [
+  "profile moe-hopper",
+  "layout = 4 replicas, one per GPU, behind tnd-node-router"
+ ],
+ "openai/gpt-oss-120b @ h200x1": [
+  "profile moe-hopper",
+  "layout = single GPU"
+ ]
+}
