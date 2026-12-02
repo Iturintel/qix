@@ -95,6 +95,11 @@ jobs:
           done
           rm -rf /src/raw
           '
+          # The container ran as root, and the build left root-owned files in the checkout
+          # (python/*.egg-info, build/, dist/). Hand them back to the runner user: the sdist
+          # step below runs as that user and stopped on
+          # "error: Cannot update time stamp of directory 'python/iturai_qix.egg-info'".
+          sudo chown -R "$(id -u):$(id -g)" .
           ls -l dist/
 
       - name: Check each wheel
