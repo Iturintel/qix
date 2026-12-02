@@ -39,7 +39,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q ninja-build
-          python -m pip install -q "cmake>=3.24,<4" "pybind11>=2.12" "setuptools>=69" wheel numpy pytest pytest-timeout pyyaml
+          python -m pip install -q "cmake>=3.24,<4" "pybind11>=2.12" "setuptools>=77" wheel numpy pytest pytest-timeout pyyaml
           python -m pip install -q "torch==2.8.0" --index-url https://download.pytorch.org/whl/cpu
           cargo --version   # the tokenizer is built with Rust; the runner image carries it
 
