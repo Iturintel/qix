@@ -4,7 +4,7 @@
 
 [build-system]
 requires = [
-    "setuptools>=69",
+    "setuptools>=77",
     "wheel",
     "cmake>=3.24,<4",
     "ninja",
@@ -50,8 +50,8 @@ requires-python = ">=3.10"
 #                    attention kernels has a broken decode path.
 # The list itself is setup.py BASE_DEPENDENCIES and CUDA_DEPENDENCIES.
 
-# No `license` field yet: it is added together with the LICENSE file once
-# D2 (the licence) is signed.
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 
 # Paths that import a package only when the feature is used, each behind an
 # ImportError that names the package:

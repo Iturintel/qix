@@ -83,7 +83,7 @@ jobs:
           for TAG in cp310-cp310 cp312-cp312; do
             PY=/opt/python/$TAG/bin/python
             export PATH=/opt/python/$TAG/bin:/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
-            $PY -m pip install -q "cmake>=3.24,<4" ninja "pybind11>=2.12" "setuptools>=69" wheel numpy
+            $PY -m pip install -q "cmake>=3.24,<4" ninja "pybind11>=2.12" "setuptools>=77" wheel numpy
             $PY -m pip install -q "torch==$WHEEL_TORCH" --index-url "$WHEEL_TORCH_INDEX" --extra-index-url https://pypi.org/simple
             rm -rf /src/raw && mkdir -p /src/raw
             (cd /src && $PY -m pip wheel . --no-deps --no-build-isolation -w /src/raw)
