@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="qix: a quick inference engine. Tunes itself to your GPU, layer by layer. By IturAI." src="docs/assets/logo/qix-banner.png" width="100%">
+  <img alt="qix: Faster than vLLM. Simpler than Ollama. By IturAI." src="docs/assets/logo/qix-banner.png" width="100%">
 </p>
 
 <p align="center"><a href="https://github.com/Iturintel/qix/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/Iturintel/qix/actions/workflows/ci.yml/badge.svg"></a></p>
@@ -13,8 +13,8 @@ HTTP API.
 
 [Benchmarks](#benchmarks) · [Install](#install) · [Quickstart](#quickstart) · [Models and GPUs](#models-and-gpus) · [How it works](#how-it-works) · [Documentation](#documentation) · [Contributing](#contributing)
 
-> **Status.** Early open-source release. There is no `LICENSE` file yet, so the terms are not stated. Each serving
-> rule names the measurement behind it, or says `UNMEASURED`.
+> **Status.** Early open-source release, licensed under the [Apache License 2.0](LICENSE). Each serving rule names
+> the measurement behind it, or says `UNMEASURED`.
 
 
 ### Why qix
