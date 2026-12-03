@@ -23,7 +23,9 @@ def _cache_on(monkeypatch, tmp_path):
     monkeypatch.setenv(sc.ENV_DIR, str(tmp_path / "cache"))
     # the host's own cgroup must not decide a test: no throttling unless a test scripts it
     monkeypatch.setattr(gpu_timing, "throttled_count", lambda: 0)
+    sc.reset_outcomes()
     yield
+    sc.reset_outcomes()
 
 
 def _counting(calls, value):
@@ -369,3 +371,136 @@ def test_cpu_throttled_count_sums_the_cgroup_path(tmp_path):
     proc.write_text("0::/kubepods/pod1\n")
     assert cpu_throttled_count(str(tmp_path), str(proc)) == 8
     assert cpu_throttled_count(str(tmp_path / "none"), str(proc)) is None
+
+
+IDENT = dict(gpus={"NVIDIA H100 80GB HBM3": 2}, driver="570.86", package="iturai-qix 0.4.0",
+             torch_version="2.11.0", torch_cuda="12.8")
+
+
+def test_the_root_holds_the_entries_and_the_compiler_caches_unless_set(tmp_path):
+    """QIX_CACHE_DIR roots everything; a compiler cache variable the operator set is kept; the
+    default root is the user cache directory."""
+    env = {"QIX_CACHE_DIR": str(tmp_path / "q"), "TRITON_CACHE_DIR": "/mine/triton"}
+    assert sc.cache_dir(env) == str(tmp_path / "q" / "startup")
+    got = {n: (v, src) for n, v, src in sc.point_compiler_caches(env)}
+    assert got["TRITON_CACHE_DIR"] == ("/mine/triton", "operator")
+    assert got["FLASHINFER_WORKSPACE_BASE"] == (str(tmp_path / "q" / "flashinfer"), "qix cache")
+    assert env["TORCHINDUCTOR_CACHE_DIR"] == str(tmp_path / "q" / "inductor")
+    assert sc.cache_root({"XDG_CACHE_HOME": "/x"}) == "/x/qix"
+    assert sc.cache_dir({"XDG_CACHE_HOME": "/x", sc.ENV_DIR: "/y"}) == "/y"
+    blocker = tmp_path / "file"
+    blocker.write_text("")                       # a root that cannot be a directory
+    env2 = {"QIX_CACHE_DIR": str(blocker / "q")}
+    assert {src for _, _, src in sc.point_compiler_caches(env2)} == {"unwritable root"}
+    assert "TRITON_CACHE_DIR" not in env2
+
+
+def test_run_identity_keys_gpu_driver_model_and_version(tmp_path):
+    """Each part of the identity changes the run record; a local checkpoint is its path and
+    the digest of its config.json; a hub snapshot directory names the revision."""
+    a = sc.run_identity("org/m", "abc123", **IDENT)
+    assert a["model"] == {"id": "org/m", "revision": "abc123"}
+    assert sc.run_identity("org/m", None, "/hf/models--org--m/snapshots/def456",
+                           **IDENT)["model"]["revision"] == "def456"
+    digests = {sc.key_digest(a)}
+    for change in ({"gpus": {"NVIDIA H100 80GB HBM3": 4}}, {"driver": "575.1"},
+                   {"package": "iturai-qix 0.5.0"}, {"torch_cuda": "13.0"}):
+        digests.add(sc.key_digest(sc.run_identity("org/m", "abc123", **{**IDENT, **change})))
+    digests.add(sc.key_digest(sc.run_identity("org/m", "other", **IDENT)))
+    assert len(digests) == 6
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text('{"hidden_size": 8}')
+    b = sc.run_identity(str(ckpt), **IDENT)
+    (ckpt / "config.json").write_text('{"hidden_size": 16}')
+    sc._FILE_DIGESTS.clear()
+    c = sc.run_identity(str(ckpt), **IDENT)
+    assert b["model"]["path"] == c["model"]["path"] and b != c
+
+
+def test_the_start_line_names_reuse_and_survives_a_torn_record(tmp_path):
+    """Start 1 measures and keeps a run record; start 2 reuses and says so; a torn entry or a
+    torn record means measure again, never a failed start."""
+    ident = sc.run_identity("org/m", "abc123", **IDENT)
+    sc.measured("mhc_tile", {"N": 1}, lambda: 1, facts=FACTS, describe="rows 1")
+    sc.measured("mhc_tile", {"N": 2}, lambda: 2, facts=FACTS, describe="rows 2")
+    line = sc.start_report(ident)
+    assert line.startswith("auto-config: start-up cache = reused 0 of 2 entries; measured mhc_tile")
+    assert "first start" in line
+    sc.reset_outcomes()                           # the next start, a new process
+    sc.measured("mhc_tile", {"N": 1}, lambda: 9, facts=FACTS, describe="rows 1")
+    sc.measured("mhc_tile", {"N": 2}, lambda: 9, facts=FACTS, describe="rows 2")
+    line = sc.start_report(ident)
+    assert "reused 2 of 2 entries (mhc_tile x2)" in line and "previous start" in line
+    with open(sc.run_record_path(ident), "w") as fh:
+        fh.write('{"identity": ')                 # torn record
+    path = sc.entry_path("mhc_tile", sc.make_key("mhc_tile", {"N": 1}, facts=FACTS))
+    with open(path, "w") as fh:
+        fh.write("not json")                      # torn entry
+    sc.reset_outcomes()
+    assert sc.measured("mhc_tile", {"N": 1}, lambda: 3, facts=FACTS, describe="rows 1") == 3
+    line = sc.start_report(ident)
+    assert "reused 0 of 1 entries; measured mhc_tile (unreadable" in line
+    assert "first start" in line                  # the torn record counts as no record
+    assert list(json.load(open(sc.run_record_path(ident)))["measured"]) == ["mhc_tile"]
+
+
+def test_an_unwritable_cache_directory_never_stops_a_start(tmp_path, monkeypatch):
+    blocker = tmp_path / "file"
+    blocker.write_text("")
+    monkeypatch.setenv(sc.ENV_DIR, str(blocker / "cache"))
+    assert sc.measured("m", {"N": 1}, lambda: 4, facts=FACTS) == 4
+    line = sc.start_report(sc.run_identity("org/m", "r", **IDENT))
+    assert "measured m" in line and "run record not written" in line
+
+
+def test_the_tally_counts_each_entry_once_per_key(tmp_path):
+    """One name looked up for several shapes is several entries (the `warmed_rows` pattern:
+    `lookup` then `store` per shape), and a peek `lookup` before a `measured` of the same key
+    (the mixed-route price) is one entry, not two."""
+    def start():
+        sc.reset_outcomes()
+        for n in (1, 2, 3):
+            key, path, value = sc.lookup("dg_warm", {"N": n}, facts=FACTS)
+            if value is None:
+                sc.store("dg_warm", key, path, {"rows": [n]})
+        for c in (8, 16):
+            sc.lookup("mrp", {"C": c}, facts=FACTS)
+        for c in (8, 16):
+            sc.measured("mrp", {"C": c}, lambda: 1, facts=FACTS, describe=f"ctx {c}")
+        return sc.start_report()
+    assert "reused 0 of 5 entries; measured dg_warm (absent), mrp (" in start()
+    assert "reused 5 of 5 entries (dg_warm x3, mrp x2)" in start()
+
+
+def test_the_default_root_is_the_user_cache_not_the_weights_disk():
+    """No QIX_CACHE_DIR: ${XDG_CACHE_HOME:-~/.cache}/qix, whatever HF_HOME or HF_HUB_CACHE say;
+    an explicit root (a resolved --cache-dir) wins over all of them."""
+    assert sc.cache_root({"HF_HOME": "/data/hf", "XDG_CACHE_HOME": "/x"}) == "/x/qix"
+    home = os.path.join(os.path.expanduser("~"), ".cache", "qix")
+    assert sc.cache_root({"HF_HUB_CACHE": "/data/hf/hub/"}) == home
+    assert sc.cache_root({}) == home
+    assert sc.cache_root({"QIX_CACHE_DIR": "/q", "HF_HOME": "/data/hf"}) == "/q"
+
+
+def test_the_explicit_root_puts_every_compiler_cache_under_it(tmp_path):
+    env = {"QIX_CACHE_DIR": str(tmp_path / "env")}
+    sc.point_compiler_caches(env, root=str(tmp_path / "flag"))
+    for name, sub in sc.COMPILER_CACHES:
+        assert env[name] == str(tmp_path / "flag" / sub)
+
+
+def test_serve_reports_the_cache_after_every_cached_measurement_and_points_caches_after_handoff():
+    """`start_report` runs after the KV-growth attach (the served-step warms and probes) and the
+    mixed-route price, before readiness; `point_compiler_caches` runs after the tnd-serve
+    hand-off, so ranks do not inherit the chosen paths as operator settings."""
+    src = open(os.path.join(os.path.dirname(__file__), "..", "python", "tnd", "serve.py"),
+               encoding="utf-8").read()
+    report = src.index("_sc.start_report(")
+    assert src.index("_attach(server.grow_kv_blocks") < report
+    assert src.index("        _price()\n") < report < src.index("compile_log.mark_ready()")
+    assert "model_revision_uri" in src[report:report + 300]
+    main = src.index("def main(")
+    assert (src.index("_auto_config_layout(args, ", main)
+            < src.index("_sc.point_compiler_caches()", main)
+            < src.index('os.environ["CUTE_DSL_CACHE_DIR"]', main))

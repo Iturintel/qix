@@ -184,7 +184,7 @@ constexpr double kStatsIntervalS = 10.0;
 // gives one per-GPU copy (scripts/systemd/tnd-server@.service): N copies load
 // weights at once over one disk, and four DeepSeek-V4-Flash copies on a 4x B300
 // took 1,421 to 1,810 s from process start to UP (2026-11-17/18, autobench runs
-// 20261117223254 and 20261118020230). At 1800 s the gate would have opened with
+//). At 1800 s the gate would have opened with
 // two of those four copies still loading, which is the race it exists to stop.
 constexpr double kDefaultReadyDeadlineS = 3600.0;
 // How often a stream waiting for its next upstream chunk checks that its client
@@ -618,7 +618,7 @@ enum class ProbeResult { kUp, kDown, kLocal, kUnknown };
 
 // Consecutive unanswered probes before a copy is marked DOWN. One is too few: a saturated
 // engine serves /health behind every open stream, and the router's own probe timeout fires
-// first. Run 20261126225657 (2 replicas, cell c512, 256 streams per engine on a 256-worker
+// first. (2 replicas, cell c512, 256 streams per engine on a 256-worker
 // pool) lost 437 probe answers that way, marked both copies DOWN, and re-routed 601 sessions
 // to a copy whose KV did not hold them: 48 % of returning turns re-prefilled in full.
 constexpr int kProbeUnansweredBeforeDown = 2;

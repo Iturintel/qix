@@ -54,3 +54,4 @@ jobs:
           /tmp/wheel-venv/bin/pip install -q numpy
           cd /tmp && /tmp/wheel-venv/bin/python -c "import tnd._paged_core; print('tnd._paged_core ok')"
           /tmp/wheel-venv/bin/tnd-serve --help > /dev/null
+          /tmp/wheel-venv/bin/qix-doctor --help > /dev/null

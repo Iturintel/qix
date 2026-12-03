@@ -22,6 +22,14 @@
 //   --rank-python PATH  start ranks as `PATH -m tnd.serve` (tnd.serve passes
 //                       its own interpreter when it delegates here)
 //
+//   --cache-dir DIR     parent of the startup, FlashInfer, Triton, Inductor and CUDA-home caches
+//                       (default $QIX_CACHE_DIR, else ${XDG_CACHE_HOME:-~/.cache}/qix); every
+//                       process started gets QIX_CACHE_DIR set to the resolved directory
+//
+// The QIX_ settings (qix_settings.h): QIX_MODEL, QIX_HOST, QIX_PORT and QIX_CACHE_DIR stand in for
+// --model, --host, --port and --cache-dir when no flag gives them; QIX_ARGS adds flags before the
+// command line's. A flag always wins. HF_TOKEN and HF_HOME reach every process unchanged.
+//
 // Env: TND_SERVE_RANK_CMD (rank command, default `tnd-serve-launch --`),
 // TND_NODE_ROUTER, TND_SERVE_LOG_DIR (default /var/log/tnd, else /tmp),
 // TND_SERVE_RANK_PORT (default --port + 10000), TND_SERVE_MASTER_PORT (default
@@ -53,6 +61,7 @@
 #include "csrc/serve_auto/model_config.h"
 #include "csrc/serve_auto/node_probe.h"
 #include "csrc/serve_auto/proc.h"
+#include "csrc/serve_auto/qix_settings.h"
 #include "csrc/serve_auto/serving_profile.h"
 
 #ifdef __APPLE__
@@ -69,7 +78,7 @@ void say(const std::string &s) { std::fprintf(stderr, "[tnd-serve] %s\n", s.c_st
 void usage() {
   std::fprintf(stderr,
                "usage: tnd-serve [--dry-run [--assume-node <family>x<count>]] [--layout single|ep|replicas --group-size N "
-               "[--groups N]] [--profile-dir DIR] [--rank-python PATH] [--plugin-config FILE] [--] "
+               "[--groups N]] [--profile-dir DIR] [--rank-python PATH] [--plugin-config FILE] [--cache-dir DIR] [--] "
                "<tnd.serve flags>\n");
 }
 
@@ -264,6 +273,26 @@ int main(int argc, char **argv) {
     say("FATAL: --assume-node describes a node this machine is not, so it needs --dry-run");
     return kExitBadArgs;
   }
+  // The QIX_ settings (qix_settings.h), before anything reads fwd: every branch below (the dry run,
+  // --no-auto-config, an operator's layout, the plan) then sees the same flags, and every process
+  // started gets the cache variables. A flag on the command line wins over the environment.
+  std::map<std::string, std::string> settings_env;
+  {
+    const auto getenv_fn = [](const char *n) -> const char * { return std::getenv(n); };
+    const QixSettings qs = resolve_qix_settings(fwd, getenv_fn);
+    if (!qs.error.empty()) {
+      say("FATAL: " + qs.error);
+      return kExitBadArgs;
+    }
+    for (const auto &line : qix_settings_lines(qs, getenv_fn)) say(line);
+    fwd = qs.argv;
+    settings_env = qs.env;
+    if (!dry_run) {
+      std::error_code ec;
+      fs::create_directories(qs.cache_dir, ec);
+      if (ec) say("WARN: cache-dir " + qs.cache_dir + " could not be created: " + ec.message());
+    }
+  }
 
   {
     // Every process this launcher starts (the copies, tnd-node-router) inherits the raised soft
@@ -287,7 +316,7 @@ int main(int argc, char **argv) {
   // Before every exec branch, so a fatal plugin config stops a --no-auto-config launch too.
   // The launcher runs MODEL_SOURCE only; it prints the whole table, and each rank and the
   // router resolve their own kinds. With no config this is one getenv and no file read.
-  std::map<std::string, std::string> plugin_env;
+  std::map<std::string, std::string> plugin_env = settings_env;
   {
     char why[1024];
     const int rc = tnd_ph_load(TND_PH_ROLE_LAUNCHER, plugin_config.empty() ? nullptr : plugin_config.c_str(),

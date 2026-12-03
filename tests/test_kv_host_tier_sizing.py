@@ -564,8 +564,8 @@ def test_serve_default_rule_v4_is_auto_and_gated(monkeypatch):
 
 def test_step_host_cost_stays_flat_while_the_pin_thread_grows_the_tier(monkeypatch):
     """The armed tier's step-side host work, timed with N spilled blocks per step
-    while the pin thread registers the slots they take (runs 20261122021257 and
-    20261122031741: decode launch_prep 11-18 ms once armed, against 0.9-1.5 ms).
+    while the pin thread registers the slots they take ( and
+    decode launch_prep 11-18 ms once armed, against 0.9-1.5 ms).
 
     A fake CUDA driver: a registration holds one lock (the driver) and costs
     time per byte it pins plus time per byte it must fault in first; a step's
@@ -640,7 +640,7 @@ def test_tier_and_http_count_sessions_at_the_context_cap():
     """Sessions at their real length: the host tier keeps what of `max_num_seqs`
     sessions at the context cap the GPU pool cannot (not all free RAM), and the
     HTTP pool divides by the same length, not by the pool's share per row
-    (run 20261122031741: 49,772 = pool / 128 rows counted 587 sessions, ~146 ran)."""
+    (49,772 = pool / 128 rows counted 587 sessions, ~146 ran)."""
     from tnd.kv_host_tier import session_host_tokens, session_overflow_blocks
     from tnd.serve import http_sessions_held
     pool_tokens, cap = 8_582_272, 2126 * 128      # one B300 replica; the swebv context cap

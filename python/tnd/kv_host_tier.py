@@ -220,8 +220,8 @@ STAGE_BUFFERS = 3
 # call of the step thread waits for it. One registration of 1 GiB stalled
 # another thread for up to 25 ms on an RTX 5080 PC; 64 MiB pieces for at most
 # 6.4 ms (plan §5.3). 256 MiB pieces took 0.15-2.5 s each on 4x B300 (run
-# 20261122021257, four tiers registering at once), with decode launch_prep at
-# 11-18 ms against 0.9-1.5 ms on the rank that never armed (run 20261122031741).
+#, four tiers registering at once), with decode launch_prep at
+# 11-18 ms against 0.9-1.5 ms on the rank that never armed.
 # So the pieces are 64 MiB, and their pages are faulted in before the call
 # (`_prefault`), outside the driver.
 PIN_FIRST_CHUNK = 64 << 20

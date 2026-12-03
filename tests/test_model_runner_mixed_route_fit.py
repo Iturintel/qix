@@ -2,7 +2,7 @@
 prompt cost, no route flipped by a fit artefact (CPU).
 
 #1017 (F5c) found the chooser's online least-squares fit of ``ms = a + b * P/1000 + c * D``
-pricing a negative cost per prompt token on Qwen3 run 20261122230113 (1x H200): P was the
+pricing a negative cost per prompt token on Qwen3 (1x H200): P was the
 chunk size on most mixed steps, so the intercept and the slope traded off (down to -212.69 ms
 per 1,000 tokens). The chooser no longer fits a line. It prices both routes at load per
 (context, prompt, decode rows) grid point on live KV (`tnd.mixed_route.RoutePrice`), bilinear

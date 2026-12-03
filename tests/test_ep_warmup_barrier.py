@@ -1,6 +1,6 @@
 """Every EP rank enters the decode graph warmup together (CPU).
 
-Autobench runs 20261120113801 and 20261120135405 (4x B300, one EP group of 4
+(4x B300, one EP group of 4
 ranks, ``TND_V4_FFN=mega``): the ranks finished mapping their KV pools 4-82 s
 apart and went straight into the decode graph warmup. Its first forward runs
 DeepGEMM's MegaMoE kernel, which waits for its peers on the device and traps

@@ -1,0 +1,34 @@
+# qix: OpenAI-compatible LLM server, installed by the qix package.
+# The package never enables or starts this unit. Set QIX_MODEL in /etc/qix/qix.env, then:
+#   sudo systemctl enable --now qix
+# Logs: journalctl -u qix -f
+[Unit]
+Description=qix OpenAI-compatible LLM server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qix
+Group=qix
+# Defaults. /etc/qix/qix.env overrides each of them: systemd lets EnvironmentFile= win over Environment=.
+Environment=HOME=/var/lib/qix
+Environment=QIX_CACHE_DIR=/var/lib/qix/qix
+Environment=HF_HOME=/var/lib/qix/huggingface
+EnvironmentFile=-/etc/qix/qix.env
+# systemd creates /var/lib/qix, owned by the qix user, before the start. It holds the models (huggingface/) and the
+# start-up, plan and kernel cache (qix/), the same layout every native qix install uses.
+StateDirectory=qix
+ExecStart=/opt/qix/bin/qix-service
+Restart=on-failure
+RestartSec=10
+# 78 is qix-service's "a setting is wrong": restarting cannot fix it, so systemd stops and the journal says why.
+RestartPreventExitStatus=78
+# A first start downloads the model and may build kernels; stopping lets in-flight requests finish.
+TimeoutStopSec=60
+LimitNOFILE=65536
+# CUDA pins host memory for transfers.
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

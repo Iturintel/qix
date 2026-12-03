@@ -361,7 +361,7 @@ def thread_cpu(task_dir: str = "/proc/self/task", top: int = THREAD_CPU_TOP) -> 
 
     Read once, at shutdown (``StepProfile.flush``), from each thread's
     ``/proc/self/task/<tid>/stat`` (fields 14 and 15, user and system clock
-    ticks). Run 20261124104741 (gpt-oss, 1x H100) was throttled by its
+    ticks). (gpt-oss, 1x H100) was throttled by its
     container's CPU quota in 73 % of periods with OpenMP capped at 5 threads,
     and no log line said which thread used the CPU. Threads are grouped by
     ``comm`` (the kernel's 15-character thread name), so unnamed C++ threads

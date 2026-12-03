@@ -106,8 +106,8 @@ def decode_graph_enabled() -> bool:
     without the window ring; `TND_GPT_OSS_DECODE_GRAPH=0` runs every decode step eager, as an
     A/B override. This is the one place the switch is read.
 
-    Why on: run 20261121225224 (1x H100) replayed 0 of 24,705 decode steps, each 29.3-30.4 ms of
-    model time, and run 20261122182235 lost to vLLM, which captures its decode, by 1.3-13.2 % in
+    Why on: (1x H100) replayed 0 of 24,705 decode steps, each 29.3-30.4 ms of
+    model time, and lost to vLLM, which captures its decode, by 1.3-13.2 % in
     tokens per minute. The window ring's per-step arrays now live in persistent device buffers
     (:class:`GraphRingBuffers`), so a replay reads the step's ring rows. UNMEASURED on a GPU:
     capture, replay speed and replay-equals-eager tokens wait for one `gptoss-auto-h100` run
@@ -1606,7 +1606,7 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
         state are on the GPU before the KV pool grows into the free memory.
 
         The runner calls this right after it builds the sized pool (`_measure_memory`). Without it
-        the runners were built on the first request: run 20261121225224 (1x H100) left 0.26 GiB
+        the runners were built on the first request: (1x H100) left 0.26 GiB
         free after growth, the first request's runners took 0.11 GiB of it for good (0.05 GiB in
         torch, 0.06 GiB outside), and its 512-token prompt step and the 448-token retry ran out of
         memory. The dummy step reads one page and writes nothing to the pool."""

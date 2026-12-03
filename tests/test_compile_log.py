@@ -1,6 +1,6 @@
 """tnd.compile_log: a compile inside a served step prints one line and is counted.
 
-Autobench run 20261123123343 (4x B300, DeepSeek-V4-Flash, EP4): rank 1 compiled three
+(4x B300, DeepSeek-V4-Flash, EP4): rank 1 compiled three
 `_compressor_feed_kernel` variants for 51 s inside its first served chunk and logged nothing
 for 84 s.
 
@@ -273,7 +273,7 @@ def test_an_async_compile_opens_no_record():
     assert clock.in_flight == 0 and not log.after
 
 
-# ---- autobench run 20261124082801: rank 1's step 3193 --------------------------------------
+# ---- rank 1's step 3193 --------------------------------------
 #
 # Ranks 0, 2 and 3 compiled three `_compressor_feed_kernel` variants (21.3-21.5 s) in step
 # 3193. Rank 1 logged three compiles there, disk-cache hits of 0.00 s each, and was busy

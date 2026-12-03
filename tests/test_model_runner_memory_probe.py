@@ -37,7 +37,7 @@ class ServeStepsTest(unittest.TestCase):
 
     def test_the_serving_steps_read_only_what_an_earlier_step_wrote(self):
         # gpt-oss-120b on 1x H100: 512-row chunks, 162 rows, 16-token blocks, 8,192 tokens;
-        # the probe's walk reached a chunk from position 1024 (run 20261122015817)
+        # the probe's walk reached a chunk from position 1024
         steps = mp.serve_steps(512, 162, 16, 8192, 201088, 8192, 5592, depth=1024)
         self.assertEqual([lbl for lbl, _ in steps],
                          ["prompt of 512 tokens",

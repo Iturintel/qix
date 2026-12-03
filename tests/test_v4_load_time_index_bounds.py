@@ -4,12 +4,12 @@ Both were first seen on a GPU, on 2026-11-11, in the `agent-replicas-b200` bench
 B200, `--max-blocks-per-seq 2126`), and both are index arithmetic a CPU reproduces. A device-side assert ends the CUDA
 context, so the `except` around each of these steps did not save the server: the next device call raised.
 
-1. MTP, the first decode graph capture (runs 20261111090003 and 20261111093529, 8x B200). Since the MTP state is keyed
+1. MTP, the first decode graph capture (8x B200). Since the MTP state is keyed
    by the request slot it has `max_num_seqs + 1` entries. The model runner's own capture (`cuda_graph.py` `_capture`)
    passes no slots, so `_spec_key` fell back to the first block id, and the capture's dummy rows carry the trash block,
    whose id is the block pool's size: `_spec_reject[b0]` read past the array, once per row.
 
-2. The selecting decode graphs' price run (run 20261111131404, 4x B200, MTP off). `_SelectGraphs.measure` runs a
+2. The selecting decode graphs' price run (4x B200, MTP off). `_SelectGraphs.measure` runs a
    real-looking row at the last position of each lane width. The widest lane is the first context bucket that HOLDS the
    block table, so with 2,126 blocks of 128 (272,128 tokens) it is the 524,288 bucket and the row sat at block 4,095 of
    2,126. `V4PagedCompressor.plan` clamps its block lookups when it is graph safe, except the closed entry's write

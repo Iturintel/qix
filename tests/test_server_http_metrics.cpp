@@ -1924,7 +1924,7 @@ TEST_F(HttpMetricsTest, AQueuedStreamWhoseClientClosesIsCancelledBeforeItsFirstT
 // A non-streaming client has no stream to fail a write on. Before the fix its
 // handler blocked in CollectingSink::wait_text() until the request finished, so
 // a client that gave up left its request queued and later served for nobody
-// (run 20261122181740: 200 of 634 requests at 256 sessions). The handler now
+// (200 of 634 requests at 256 sessions). The handler now
 // checks the socket every kClientCheckMs, as the streaming path does.
 TEST_F(HttpMetricsTest, AQueuedNonStreamingRequestWhoseClientClosesIsCancelled) {
   fwd_.finish_after = 1000;
@@ -1987,7 +1987,7 @@ TEST_F(HttpMetricsTest, AQueuedNonStreamingRequestWhoseClientClosesIsCancelled) 
 // When that passes and the scheduler has still never placed the request, the
 // server answers 503 with Retry-After and says how long the request waited and
 // how many were ahead; before, such a request waited for the client's own
-// timeout (1,800 s in run 20261122181740) with no answer.
+// timeout (1,800 s in) with no answer.
 TEST_F(HttpMetricsTest, AStatedDeadlineIsAnswered503WhenItPassesOrCannotBeMet) {
   fwd_.finish_after = 1000;
   fwd_.step_delay_ms.store(30); // 1000 tokens: ~30 s per request, longer than the test

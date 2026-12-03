@@ -1461,7 +1461,7 @@ def _resolve_dtype(dtype: str, config: PretrainedConfig) -> torch.dtype:
         # not in one: gpt-oss-120b's config states `quantization_config.quant_method =
         # "mxfp4"` and no `torch_dtype`. Falling back to float16 there is wrong twice
         # over -- its fused kernels gate on bf16, and bf16 is the dtype the packed
-        # weights were quantized against. On 2026-11-21 autobench run 20261121165943
+        # weights were quantized against. On 2026-11-21
         # died at its FIRST expert call with
         #     RuntimeError: moe_grouped_gemm_w4a16_sm90: x must be contiguous bf16 [R, Kx]
         # after 2 min 32 s of load, because this line chose float16

@@ -299,7 +299,7 @@ class GpuDeviceFault(RuntimeError):
 
     A probe that reads this as "the kernel cannot run here" picks the slower
     route for the whole process and logs the wrong cause. Autobench run
-    20261130132420 (4x B300): GPU 1 had 2 uncorrected ECC errors from boot, and
+    (4x B300): GPU 1 had 2 uncorrected ECC errors from boot, and
     rank g0r1 logged "mxfp8_quantize does not run on sm_103" for
     "CUDA-capable device(s) is/are busy or unavailable"."""
 

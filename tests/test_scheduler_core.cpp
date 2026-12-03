@@ -4461,7 +4461,7 @@ TEST(DecodeHoldTest, HeldRowsLeakNoBlockOnEitherPath) {
 namespace {
 
 // A known depth-dependent cost. Magnitudes come from DeepSeek-V4-Flash on
-// B300, autobench run 20261121030219: 16,384 prompt rows took 436, 810 and
+// B300, 16,384 prompt rows took 436, 810 and
 // 1,360 ms at 65K, 131K and 262K tokens of context. The least-squares line
 // through those points is 161 ms + 4.63 ms per 1,000 tokens of depth, so for
 // 16,384 rows: b = (161 - a) / 16,384 per row and d = 4.63 / (1,000 x 16,384)

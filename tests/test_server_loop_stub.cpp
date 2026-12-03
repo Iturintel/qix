@@ -332,7 +332,7 @@ TEST(ServeLoop, RequestsRetireByMaxTokens) {
 // (every /v1/completions body) gets the stripping decode; the gpt-oss chat
 // handler's false gets the one that keeps `<|channel|>`. Before, a gpt-oss
 // server kept the markers on every endpoint, and the gpt-oss chat template
-// raised when a client sent such a reply back (autobench run 20261122015817).
+// raised when a client sent such a reply back.
 TEST(ServeLoop, SkipSpecialTokensPicksTheDecodePerRequest) {
   ForwardSampleFn stub = [](const tnd::BatchAssembler::AssembledBatch& b,
       const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*, const RowSampling*,

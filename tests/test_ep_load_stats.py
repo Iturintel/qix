@@ -297,7 +297,7 @@ class TestDispatcherExchange:
     ])
     def test_the_graph_planner_gather_gets_its_int64_values_back(self, monkeypatch, values):
         # `tnd.planner_group` sends int64 through this exchange. Read back as int32,
-        # every value became two and the reshape raised: run 20261120022458 (2x B200,
+        # every value became two and the reshape raised: (2x B200
         # EP 2) logged "shape '[2, 1]' is invalid for input of size 4" and "shape
         # '[2, 8]' is invalid for input of size 32". Only the byte all-to-all is faked.
         from tnd import _ep_ops, planner_group

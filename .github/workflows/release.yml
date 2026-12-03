@@ -108,9 +108,15 @@ jobs:
           for W in dist/iturai_qix-*manylinux_2_28*.whl; do
             L="$(unzip -Z1 "$W")"
             for want in .data/scripts/tnd-serve .data/scripts/qix-serve .data/scripts/tnd-serve-launch .data/data/share/tnd/serving-profiles/ \
-                        tnd/libtnd_paged_cuda.so tnd/abi.json tnd/_paged_core.cpython-; do
+                        tnd/libtnd_paged_cuda.so tnd/abi.json tnd/_paged_core.cpython- qix_doctor.py \
+                        tnd/cli.py tnd/model_aliases.json; do
               grep -qF -- "$want" <<<"$L" || { echo "::error::$W is missing $want"; exit 1; }
             done
+            unzip -p "$W" '*.dist-info/entry_points.txt' | grep -qE '^qix-doctor *= *qix_doctor:main' \
+              || { echo "::error::$W has no qix-doctor console script"; exit 1; }
+            # `qix` is a console script: pip writes <venv>/bin/qix from entry_points.txt.
+            unzip -p "$W" '*.dist-info/entry_points.txt' | grep -qx 'qix = tnd.cli:main' \
+              || { echo "::error::$W does not declare the qix console script"; exit 1; }
             unzip -p "$W" '*.dist-info/METADATA' | grep -qx "Requires-Dist: torch==$WHEEL_TORCH" \
               || { echo "::error::$W does not require torch==$WHEEL_TORCH"; exit 1; }
             BYTES=$(stat -c %s "$W")

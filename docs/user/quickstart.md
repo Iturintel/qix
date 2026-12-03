@@ -27,6 +27,31 @@ from the build tree: every `qix-serve` below is then `PYTHONPATH=$PWD/build ./bu
 The example model is `Qwen/Qwen2.5-7B-Instruct`. Any model on
 [supported-models.md](supported-models.md) works the same way.
 
+### The short way: `qix run`
+
+The wheel also installs `qix`, one command that takes a short model name. `cmake --install` installs
+it too. From a build tree, put the build on `PATH` first
+(`PATH=$PWD/build:$PATH PYTHONPATH=$PWD/build python3 -m tnd.cli run qwen2.5-7b`), or use
+`qix-serve` directly:
+
+```bash
+qix models                 # the short names, each with its Hugging Face id and a GPU hint
+qix plan qwen2.5-7b        # the plan only: the same as qix-serve --dry-run --model Qwen/Qwen2.5-7B-Instruct
+qix run qwen2.5-7b         # start the server: the same as qix-serve --model Qwen/Qwen2.5-7B-Instruct
+qix run qwen2.5-7b --port 9000
+```
+
+- `qix run` replaces itself with `qix-serve`, so the log, the flags and the exit codes below are
+  the same. Every flag after the model goes to `qix-serve` unchanged.
+- A Hugging Face id (`org/name`) or a local directory works in place of a short name. An unknown
+  short name stops with the closest names; nothing starts.
+- `qix serve <flags>` is `qix-serve <flags>`. `qix doctor` checks the machine, when the build has
+  the doctor command.
+- `qix run` and `qix plan` with no model read `QIX_MODEL`.
+
+The short names are listed on [supported-models.md](supported-models.md#short-names). The steps
+below use `qix-serve` directly.
+
 ## 1. See the plan without starting anything
 
 ```bash

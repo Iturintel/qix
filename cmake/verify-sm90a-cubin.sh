@@ -69,7 +69,7 @@ if command -v cuobjdump >/dev/null 2>&1; then
         echo "[verify-sm90a] OK: $SO carries a $ARCH cubin"
         if [ "${TND_VERIFY_ONLY:-0}" = "1" ]; then
             # Collect into a variable, then test it: never pipe into grep -q
-            # under pipefail (run 30906281186).
+            # under pipefail.
             _OTHERS="$(echo "$ELVES" | grep -F ".cubin" | grep -vF ".$ARCH." || true)"
             if [ -n "$_OTHERS" ]; then
                 echo "[verify-sm90a] FAIL: TND_VERIFY_ONLY=1 and $SO carries other cubins:" >&2
@@ -85,7 +85,7 @@ if command -v cuobjdump >/dev/null 2>&1; then
         #
         # This gate was written to catch "the `a` cubin is MISSING". It never
         # looked at what ELSE is in the fatbinary, and the answer turns out to be
-        # "the plain arches too": on run 32126112315 the sm_100a object carried
+        # "the plain arches too": on the sm_100a object carried
         # sm_90 + sm_100 + sm_100a, and the sm_90a object beside it carried
         # sm_90 + sm_100 + sm_90a.
         #

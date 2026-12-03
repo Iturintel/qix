@@ -1,0 +1,113 @@
+# The qix Linux package, built by nfpm into a .deb (apt) and an .rpm (dnf).
+#
+#   QIX_VERSION=0.1.0 nfpm pkg --packager deb --config nfpm.yaml --target dist/
+#   QIX_VERSION=0.1.0 nfpm pkg --packager rpm --config nfpm.yaml --target dist/
+#
+# Run nfpm from this directory (deploy/packages/): every source below is relative to it.
+# ./build/qix must hold the bundle that build-bundle.sh writes: a standalone Python and a venv with qix and its
+# exact torch. Build the bundle at /opt/qix (its venv records that path), then move it to ./build/qix; nfpm does not
+# expand variables in a source path, so the source is fixed. docs/user/linux-packages.md describes the whole build.
+#
+# A release does not pack this file as it is. torch and the CUDA libraries are about 3.9 GB of compressed wheels, so
+# one package cannot fit in a 2 GiB GitHub release asset. split-bundle.py moves them into separate runtime packages
+# (qix-runtime-cu12-torch, -dnn, -libs, and qix-flashinfer-cu12) and writes build/qix.nfpm.yaml: this file with an
+# exact `= version-release` dependency on each of them in place of the two `@runtime-depends-*@` lines.
+#
+# Every installed path is new to the system: /opt/qix, /etc/qix, /usr/lib/systemd/system/qix.service and
+# /usr/bin/qix-serve. None of them is a path the licensed `tensor-native-driver` package installs (/opt/tnd,
+# /usr/bin/tnd-*, /etc/tnd-server), so the two packages install side by side and neither conflicts with the other.
+name: qix
+arch: amd64
+platform: linux
+# QIX_VERSION is the release without the `v`, for example 0.1.0. QIX_PRERELEASE is empty for a final release or
+# `rc1` for a release candidate; nfpm writes 0.1.0~rc1, which apt and dnf both sort before 0.1.0.
+version: ${QIX_VERSION}
+prerelease: ${QIX_PRERELEASE}
+release: "1"
+section: misc
+priority: optional
+maintainer: qix maintainers <https://github.com/Iturintel/qix/issues>
+vendor: Iturintel
+homepage: https://github.com/Iturintel/qix
+license: Apache-2.0
+description: |-
+  qix: an OpenAI-compatible LLM inference server for NVIDIA GPUs.
+  The package and the qix-runtime-cu12-* packages it depends on carry their own
+  Python, PyTorch and CUDA runtime libraries under /opt/qix. It needs the NVIDIA
+  driver, which it does not install. FlashInfer kernels need a CUDA toolkit with
+  nvcc, or FlashInfer's prebuilt kernels (the qix-flashinfer-cu12 package, when
+  the release has it). It adds the qix-serve command and a qix systemd service
+  that is never started for you: set QIX_MODEL in /etc/qix/qix.env, then
+  `systemctl enable --now qix`.
+
+# The bundle carries its own Python and libraries, so the package needs only the C library and the tool that adds
+# the `qix` system user. The NVIDIA driver is NOT a dependency: a driver package name differs per distribution and
+# per driver branch, and a container host has none. docs/user/linux-packages.md says which driver to install.
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.28)
+      - passwd
+      # @runtime-depends-deb@
+  rpm:
+    depends:
+      - glibc >= 2.28
+      - shadow-utils
+      # @runtime-depends-rpm@
+
+contents:
+  # The bundle: /opt/qix/python (a standalone CPython) and /opt/qix/venv (qix and its small dependencies; after
+  # split-bundle.py, torch and the CUDA libraries are in the runtime packages, under the same /opt/qix/venv).
+  - src: ./build/qix
+    dst: /opt/qix
+    type: tree
+
+  - dst: /opt/qix/bin
+    type: dir
+    file_info:
+      mode: 0755
+  - src: ./qix-serve
+    dst: /opt/qix/bin/qix-serve
+    file_info:
+      mode: 0755
+  - src: ./qix-service.py
+    dst: /opt/qix/bin/qix-service
+    file_info:
+      mode: 0755
+  - src: /opt/qix/bin/qix-serve
+    dst: /usr/bin/qix-serve
+    type: symlink
+
+  # The service unit. The package never enables or starts it.
+  - src: ./qix.service
+    dst: /usr/lib/systemd/system/qix.service
+    file_info:
+      mode: 0644
+
+  # The settings file. `config|noreplace`: an upgrade never overwrites a file the administrator edited (dpkg keeps
+  # it as a conffile; rpm writes the new one beside it as qix.env.rpmnew). Mode 0600 because it may hold HF_TOKEN;
+  # systemd reads it as root before it starts the service as the `qix` user.
+  - dst: /etc/qix
+    type: dir
+    file_info:
+      mode: 0755
+  - src: ./qix.env
+    dst: /etc/qix/qix.env
+    type: config|noreplace
+    file_info:
+      mode: 0600
+
+scripts:
+  postinstall: ./scripts/postinstall.sh
+  preremove: ./scripts/preremove.sh
+  postremove: ./scripts/postremove.sh
+
+deb:
+  # A bundle with torch and the CUDA libraries is several gigabytes; zstd packs it smaller and unpacks faster than
+  # gzip. dpkg reads zstd since 1.21.18 (Ubuntu 22.04, Debian 12).
+  compression: zstd
+
+rpm:
+  # rpm reads zstd since 4.14 (RHEL 8 and later).
+  compression: zstd
+  group: Applications/System

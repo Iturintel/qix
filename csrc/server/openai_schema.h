@@ -73,7 +73,7 @@ struct ServerSamplingParams {
     // Harmony's `<|channel|>` / `<|message|>` markers (harmony_view). On
     // /v1/completions a gpt-oss reply kept `<|channel|>analysis<|message|>`, and
     // the gpt-oss chat template raises on that text when a client sends it
-    // back as an assistant turn (autobench run 20261122015817).
+    // back as an assistant turn.
     bool  skip_special_tokens = true;
 
     // Penalties active => the driver must supply per-request output-token history

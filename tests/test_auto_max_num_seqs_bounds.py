@@ -102,7 +102,7 @@ def test_decode_graph_top_bucket_pays_for_itself_in_kv():
 def test_auto_config_cap_lowers_to_the_captured_top(caplog):
     """An auto-config cap above the top captured bucket is lowered to it; an operator's is kept.
 
-    Seen 2026-11-23, Qwen3-30B-A3B on 1x H200 (runs 20261123161944, 20261123205820): auto-config
+    Seen 2026-11-23, Qwen3-30B-A3B on 1x H200: auto-config
     chose 1,024, only buckets up to 128 captured, and every larger decode batch ran eager."""
     import logging
     caplog.set_level(logging.INFO, logger=serve.logger.name)
@@ -143,7 +143,7 @@ def test_auto_config_cap_lowers_to_the_captured_top(caplog):
     assert kept.max_prefill_tokens == 1024
 
 def test_decode_graph_ladder_adds_buckets_above_128():
-    """Qwen3-30B-A3B on 1x H200 (run 20261122230113): top rung 665, 96 KiB of KV per token at
+    """Qwen3-30B-A3B on 1x H200: top rung 665, 96 KiB of KV per token at
     1,225 tokens per row, and 468 MiB recorded by the 1..128 family. Each midpoint split pays
     until the gaps are 67 rows wide, so a 129-row batch replays 195 rows, not 665."""
     from tnd.cuda_graph import decode_graph_ladder

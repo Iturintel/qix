@@ -1,7 +1,7 @@
 """tnd._ep_warm -- the steps an expert-parallel rank runs once at load, so that every kernel
 a served step launches is compiled before the server is ready.
 
-Autobench run 20261123123343 (4x B300, DeepSeek-V4-Flash, EP4) served 0 requests: rank 1
+(4x B300, DeepSeek-V4-Flash, EP4) served 0 requests: rank 1
 compiled three `_compressor_feed_kernel` variants for 51 s inside its first served prompt
 chunk, and the convoy aborted the group. On one GPU the model runner warms the serving
 kernels on the served KV pool before it grows (`GenerationModelRunner._measure_serve_step`).

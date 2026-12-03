@@ -150,7 +150,7 @@ bool next_or_client_gone(SseSink &sink, httplib::DataSink &data_sink, std::strin
 // CollectingSink::wait_text for the non-streaming path, with the same check.
 // Before this the handler blocked until the request finished: a client that
 // timed out left its request queued, and later served for nobody (run
-// 20261122181740: 200 of 634 requests at 256 sessions).
+// 200 of 634 requests at 256 sessions).
 std::string text_or_client_gone(CollectingSink &sink) {
   wait_or_client_gone(
       [&](std::chrono::milliseconds wait) { return sink.wait_done_for(wait) ? 0 : -1; },

@@ -782,7 +782,7 @@ TEST(ConvoyCoordinator, EnvBridgeCapsBuckets) {
 
 // ---------------------------------------------------------------------------
 // Liveness. Autobench run
-// 20261123123343 (4x B300, DeepSeek-V4-Flash, EP4): rank 1 compiled a Triton
+// (4x B300, DeepSeek-V4-Flash, EP4): rank 1 compiled a Triton
 // kernel for 51 s inside its first served step, the round deadline (first
 // report + 30 s) fired, and the group served 0 requests.
 // ---------------------------------------------------------------------------
@@ -806,7 +806,7 @@ void wait_links(const std::vector<std::unique_ptr<tnd::ConvoyCoordinator>> &coor
 // The rule at the failing runs' scale, without waiting for them.
 TEST(ConvoyLiveness, VerdictOrder) {
   using tnd::ConvoyWait;
-  // Autobench run 20261124082801, step 3194, rank 1 as rank 0 saw it: busy
+  //, step 3194, rank 1 as rank 0 saw it: busy
   // 21,940 ms in the step after 3193, 4 ms of it its own compiles, no progress
   // of its own (blocked in the MoE exchange) while rank 0, still in the step,
   // compiled. Warm seed 9,785 ms, slowest step 635 ms.
@@ -1008,7 +1008,7 @@ std::vector<std::unique_ptr<tnd::ConvoyCoordinator>> make_group(
 
 }  // namespace
 
-// Autobench run 20261124082801, scaled 1:70 (the 21.9 s wait is 1.2 s here,
+//, scaled 1:70 (the 21.9 s wait is 1.2 s here
 // the 19.6 s first-rule bound 0.3 s). Ranks 2 and 3 report at once. Rank 0
 // compiles (its progress moves) for 4x the stall bound, then reports. Rank 1
 // is blocked on rank 0 in the MoE exchange: no progress of its own, and it

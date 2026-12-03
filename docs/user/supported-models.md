@@ -47,6 +47,25 @@ The loader reads unquantized bf16 and fp16 weights, fp8, compressed-tensors pack
 `quantization_config.quant_method` before it starts a rank
 (`csrc/serve_auto/serving_profile.cpp:240-250`).
 
+## Short names
+
+`qix run <short name>` and `qix plan <short name>` accept these names in place of a Hugging Face id.
+The list is `python/tnd/model_aliases.json`, which ships inside the package; `qix models` prints it.
+Each row is one checkpoint of an architecture listed above. The GPU column is a hint: the serving
+profile decides the layout, and refuses a node it has no rule for. Any other supported checkpoint
+runs by its full Hugging Face id or a local path.
+
+| Short name | Hugging Face id | `architectures` entry | GPUs |
+|---|---|---|---|
+| `qwen2.5-7b` | `Qwen/Qwen2.5-7B-Instruct` | `Qwen2ForCausalLM` | 1 GPU with 24 GB or more |
+| `qwen3-8b` | `Qwen/Qwen3-8B` | `Qwen3ForCausalLM` | 1 GPU with 24 GB or more |
+| `llama3.1-8b` | `meta-llama/Llama-3.1-8B-Instruct` | `LlamaForCausalLM` | 1 GPU with 24 GB or more; gated on Hugging Face, set HF_TOKEN |
+| `qwen3-30b-a3b` | `Qwen/Qwen3-30B-A3B` | `Qwen3MoeForCausalLM` | 1 GPU with 80 GB or more |
+| `gpt-oss-20b` | `openai/gpt-oss-20b` | `GptOssForCausalLM` | 1 H100 or H200 (sm_90 only) |
+| `gpt-oss-120b` | `openai/gpt-oss-120b` | `GptOssForCausalLM` | 1 H100 or H200 with 80 GB or more (sm_90 only) |
+| `deepseek-v4-flash` | `deepseek-ai/DeepSeek-V4-Flash` | `DeepseekV4ForCausalLM` | 1 or more B200 or B300; refused on H100 and H200 |
+| `deepseek-v4.1-flash` | `deepseek-ai/DeepSeek-V4.1-Flash` | `DeepseekV41ForCausalLM` | 2 or more B200 or B300; refused on one GPU and on H100 and H200 |
+
 ## Embedding models
 
 These load through the Python API, `tnd.LLM(...).embed(...)`. The HTTP server has no embeddings

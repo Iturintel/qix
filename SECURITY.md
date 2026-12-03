@@ -15,7 +15,7 @@ suspected vulnerability.**
 Use either channel:
 
 1. **GitHub private vulnerability reporting** (preferred):
-   https://github.com/Iturintel/Inference/security/advisories/new
+   https://github.com/Iturintel/qix/security/advisories/new
 2. **Email**: `<SECURITY_EMAIL>` (placeholder: the address is not published yet)
 
 Please include:

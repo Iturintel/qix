@@ -28,6 +28,12 @@ serving (`csrc/server/py_module.cpp:350`). Before that, a connection to the port
 Once the port is open, `GET /health` answers `200 {"status":"ok","model":"<id>"}`
 (`csrc/server/http_server.cpp:1035`).
 
+The time to ready depends on whether the start-up cache is filled. A first start on a machine
+measures kernels and compiles them; a later start with the same GPU, driver, software and shapes
+reuses those results. The `auto-config: start-up cache =` line says what was reused
+([configuration.md](configuration.md#start-up-cache)). Keep the cache root (`QIX_CACHE_DIR`) on a
+disk that survives restarts.
+
 ### Several copies behind the node router
 
 The router listens at once, before the copies are up. Until every copy has passed one health probe,

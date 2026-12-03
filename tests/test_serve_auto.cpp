@@ -26,6 +26,7 @@
 #include "csrc/serve_auto/model_config.h"
 #include "csrc/serve_auto/node_probe.h"
 #include "csrc/serve_auto/proc.h"
+#include "csrc/serve_auto/qix_settings.h"
 #include "csrc/serve_auto/serving_profile.h"
 
 namespace fs = std::filesystem;
@@ -1269,7 +1270,7 @@ TEST(ServeAutoConfig, ExpertCountUnderEveryNameAndMoeWeightEstimate) {
   EXPECT_GT(facts(bf16).approx_weight_bytes, 3 * facts(kGptOss120B).approx_weight_bytes);
 }
 
-// ---- a checkpoint the loader cannot read (autobench run 20261116072631) ------------------------
+// ---- a checkpoint the loader cannot read ------------------------
 //
 // tnd-serve chose 4 replicas for openai/gpt-oss-120b on 4x H200 and started them. All four died in
 // python/tnd/model_loader.py: quant_method 'mxfp4' was a layout the loader refused. The planner then
@@ -1545,4 +1546,162 @@ TEST(ServeAutoV1Models, EveryV1ModelGetsAProfileAndALayoutOnEveryTargetNode) {
           << where << "\n" << r.out;
     }
   }
+}
+
+// ---- the QIX_ settings (qix_settings.h; the same cases in tests/test_qix_settings.py) ---------------
+
+namespace {
+
+// A fake environment for resolve_qix_settings.
+struct FakeEnv {
+  std::map<std::string, std::string> vars;
+  std::function<const char *(const char *)> fn() const {
+    return [this](const char *n) -> const char * {
+      auto it = vars.find(n);
+      return it == vars.end() ? nullptr : it->second.c_str();
+    };
+  }
+};
+
+const QixSetting &row(const QixSettings &s, const std::string &name) {
+  for (const auto &r : s.table)
+    if (r.name == name) return r;
+  throw std::out_of_range(name);
+}
+
+}  // namespace
+
+TEST(QixSettings, ModelFromEnv) {
+  FakeEnv env{{{"QIX_MODEL", "Qwen/Qwen3-8B"}}};
+  const auto s = resolve_qix_settings({}, env.fn());
+  EXPECT_EQ(flag_value(s.argv, "--model"), std::optional<std::string>("Qwen/Qwen3-8B"));
+  EXPECT_EQ(row(s, "model").source, "env QIX_MODEL");
+  // Unset: no --model is added, and the row says so.
+  const auto none = resolve_qix_settings({}, FakeEnv{}.fn());
+  EXPECT_FALSE(flag_value(none.argv, "--model"));
+  EXPECT_EQ(row(none, "model").source, "default");
+}
+
+TEST(QixSettings, HostFromEnvAndLoopbackByDefault) {
+  FakeEnv env{{{"QIX_HOST", "0.0.0.0"}}};
+  const auto s = resolve_qix_settings({}, env.fn());
+  EXPECT_EQ(flag_value(s.argv, "--host"), std::optional<std::string>("0.0.0.0"));
+  EXPECT_EQ(row(s, "host").source, "env QIX_HOST");
+  const auto def = resolve_qix_settings({}, FakeEnv{}.fn());
+  EXPECT_EQ(row(def, "host").value, "127.0.0.1");
+  EXPECT_EQ(row(def, "host").source, "default");
+}
+
+TEST(QixSettings, PortFromEnvAndABadPortIsRefused) {
+  FakeEnv env{{{"QIX_PORT", "9001"}}};
+  const auto s = resolve_qix_settings({}, env.fn());
+  EXPECT_EQ(flag_value(s.argv, "--port"), std::optional<std::string>("9001"));
+  EXPECT_EQ(row(s, "port").source, "env QIX_PORT");
+  EXPECT_EQ(row(resolve_qix_settings({}, FakeEnv{}.fn()), "port").value, "8000");
+  for (const char *bad : {"0", "65536", "80a", "-1", " 80", "+80"}) {
+    FakeEnv b{{{"QIX_PORT", bad}}};
+    EXPECT_NE(resolve_qix_settings({}, b.fn()).error.find("QIX_PORT"), std::string::npos) << bad;
+  }
+}
+
+TEST(QixSettings, CacheDirFromEnvFillsOnlyUnsetCacheVariables) {
+  FakeEnv env{{{"QIX_CACHE_DIR", "/cache/qix"}, {"TRITON_CACHE_DIR", "/mine/triton"}}};
+  const auto s = resolve_qix_settings({"--model", "m"}, env.fn());
+  EXPECT_EQ(s.cache_dir, "/cache/qix");
+  EXPECT_EQ(row(s, "cache-dir").source, "env QIX_CACHE_DIR");
+  EXPECT_EQ(s.env.at("TND_STARTUP_CACHE_DIR"), "/cache/qix/startup");
+  EXPECT_EQ(s.env.at("FLASHINFER_WORKSPACE_BASE"), "/cache/qix/flashinfer");
+  EXPECT_EQ(s.env.at("TORCHINDUCTOR_CACHE_DIR"), "/cache/qix/inductor");
+  EXPECT_EQ(s.env.count("TRITON_CACHE_DIR"), 0u);  // the operator's own value stays
+  EXPECT_EQ(s.env.at("QIX_CACHE_DIR"), "/cache/qix");  // every process started gets the resolved value
+  // --cache-dir is the launcher's: it never reaches tnd.serve.
+  const auto f = resolve_qix_settings({"--cache-dir", "/c", "--model", "m", "--cache-dir=/d"}, FakeEnv{}.fn());
+  EXPECT_EQ(f.cache_dir, "/d");
+  EXPECT_EQ(f.argv, (std::vector<std::string>{"--model", "m"}));
+  EXPECT_EQ(f.env.at("QIX_CACHE_DIR"), "/d");
+}
+
+TEST(QixSettings, CacheDirDefaultIsXdgCacheHomeQix) {
+  FakeEnv home{{{"HOME", "/home/u"}}};
+  const auto d = resolve_qix_settings({}, home.fn());
+  EXPECT_EQ(d.cache_dir, "/home/u/.cache/qix");
+  EXPECT_EQ(row(d, "cache-dir").source, "default");
+  EXPECT_EQ(d.env.at("TND_CUDA_HOME_CACHE"), "/home/u/.cache/qix/cuda-home");
+  EXPECT_EQ(d.env.at("QIX_CACHE_DIR"), "/home/u/.cache/qix");
+  FakeEnv xdg{{{"HOME", "/home/u"}, {"XDG_CACHE_HOME", "/x"}}};
+  EXPECT_EQ(resolve_qix_settings({}, xdg.fn()).cache_dir, "/x/qix");
+}
+
+TEST(QixSettings, ArgsAreShellSplitAndComeBeforeTheCommandLine) {
+  FakeEnv env{{{"QIX_ARGS", "--max-num-seqs 64 --served-model-name 'my model' --x \"a \\\"b\\\"\""}}};
+  const auto s = resolve_qix_settings({"--model", "m", "--max-num-seqs", "8"}, env.fn());
+  EXPECT_EQ(s.argv, (std::vector<std::string>{"--max-num-seqs", "64", "--served-model-name", "my model", "--x",
+                                              "a \"b\"", "--model", "m", "--max-num-seqs", "8"}));
+  EXPECT_EQ(flag_value(s.argv, "--max-num-seqs"), std::optional<std::string>("8"));  // the command line wins
+  EXPECT_EQ(row(s, "extra args").source, "env QIX_ARGS");
+  std::string why;
+  EXPECT_FALSE(shell_split("--a 'open", &why));
+  EXPECT_FALSE(shell_split("--a \\", &why));
+  EXPECT_EQ(*shell_split("a'b c'd '' \\ x", &why), (std::vector<std::string>{"ab cd", "", " x"}));
+  FakeEnv bad{{{"QIX_ARGS", "--a \"open"}}};
+  EXPECT_NE(resolve_qix_settings({}, bad.fn()).error.find("QIX_ARGS"), std::string::npos);
+}
+
+TEST(QixSettings, FlagBeatsEnv) {
+  FakeEnv env{{{"QIX_MODEL", "env-model"},
+               {"QIX_HOST", "0.0.0.0"},
+               {"QIX_PORT", "9001"},
+               {"QIX_CACHE_DIR", "/env-cache"},
+               {"QIX_ARGS", "--port 9002"}}};
+  const auto s = resolve_qix_settings({"--model", "flag-model", "--host=10.0.0.1", "--cache-dir", "/flag-cache"},
+                                      env.fn());
+  EXPECT_EQ(flag_value(s.argv, "--model"), std::optional<std::string>("flag-model"));
+  EXPECT_EQ(flag_value(s.argv, "--host"), std::optional<std::string>("10.0.0.1"));
+  EXPECT_EQ(row(s, "model").source, "flag");
+  EXPECT_EQ(row(s, "host").source, "flag");
+  EXPECT_EQ(s.cache_dir, "/flag-cache");
+  // A flag in QIX_ARGS beats the dedicated variable, and a command-line flag beats both.
+  EXPECT_EQ(flag_value(s.argv, "--port"), std::optional<std::string>("9002"));
+  EXPECT_EQ(row(s, "port").source, "env QIX_ARGS");
+  const auto c = resolve_qix_settings({"--port", "9003"}, env.fn());
+  EXPECT_EQ(flag_value(c.argv, "--port"), std::optional<std::string>("9003"));
+  EXPECT_EQ(row(c, "port").source, "flag");
+}
+
+// The binary end to end: a replicas launch from QIX_ variables alone. Every copy gets the model and
+// QIX_ARGS as flags, the cache variables, and HF_TOKEN / HF_HOME unchanged; the router gets the
+// QIX_HOST / QIX_PORT bind; the log names each value's source and never prints the token.
+TEST_F(ServeAutoBinary, QixSettingsAndHfVariablesReachEveryRank) {
+  write_exec(dir_ / "rank.sh", R"(#!/bin/sh
+port=""; prev=""
+for a in "$@"; do [ "$prev" = "--port" ] && port="$a"; prev="$a"; done
+printf '%s\n' "$@" > "$FAKE_OUT/rank_$port.args"
+echo "token=$HF_TOKEN home=$HF_HOME startup=$TND_STARTUP_CACHE_DIR qix=$QIX_CACHE_DIR" > "$FAKE_OUT/rank_$port.env"
+exec sleep 60
+)");
+  const std::map<std::string, std::string> vars = {
+      {"QIX_MODEL", "m"},          {"QIX_HOST", "0.0.0.0"},        {"QIX_PORT", "9100"},
+      {"QIX_CACHE_DIR", (dir_ / "cache").string()}, {"QIX_ARGS", "--max-num-seqs 7"},
+      {"HF_TOKEN", "hf_secret_test"}, {"HF_HOME", (dir_ / "hf").string()}};
+  for (const auto &[k, v] : vars) ::setenv(k.c_str(), v.c_str(), 1);
+  start({"--layout", "replicas", "--group-size", "2"}, "0,1");
+  for (const auto &[k, v] : vars) ::unsetenv(k.c_str());
+  wait_files(3);
+  for (const char *port : {"18000", "18001"}) {
+    const auto args = lines(std::string("rank_") + port + ".args");
+    EXPECT_EQ(flag_value(args, "--model"), std::optional<std::string>("m")) << port;
+    EXPECT_EQ(flag_value(args, "--max-num-seqs"), std::optional<std::string>("7")) << port;
+    EXPECT_EQ(text(std::string("rank_") + port + ".env"),
+              "token=hf_secret_test home=" + (dir_ / "hf").string() + " startup=" + (dir_ / "cache").string() +
+                  "/startup qix=" + (dir_ / "cache").string() + "\n");
+  }
+  const auto router = lines("router.args");
+  EXPECT_EQ(flag_value(router, "--port"), std::optional<std::string>("9100"));
+  EXPECT_EQ(flag_value(router, "--host"), std::optional<std::string>("0.0.0.0"));
+  const std::string out = text("serve.out");
+  EXPECT_NE(out.find("settings: port = 9100 (env QIX_PORT)"), std::string::npos) << out;
+  EXPECT_NE(out.find("settings: model = m (env QIX_MODEL)"), std::string::npos) << out;
+  EXPECT_NE(out.find("settings: HF_TOKEN set (value not printed)"), std::string::npos) << out;
+  EXPECT_EQ(out.find("hf_secret_test"), std::string::npos) << out;
+  EXPECT_TRUE(fs::is_directory(dir_ / "cache"));
 }

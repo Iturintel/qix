@@ -6,7 +6,7 @@
 // Why: an in-flight request through the router holds two sockets, the client's and the one to
 // the copy. At a soft limit of 1,024, 512 sessions need ~1,024 descriptors, and socket() starts
 // failing with EMFILE. cpp-httplib reports that as Error::Connection, the same error a dead copy
-// gives, and the router marked live copies DOWN (autobench run 20261122021257, 4x B300, c512:
+// gives, and the router marked live copies DOWN (4x B300, c512
 // 4,451 DOWN/UP events, 88 % of requests answered 502, 7.26M TPM against 11.69M at c256).
 
 #include <cerrno>

@@ -1,0 +1,26 @@
+#!/bin/sh
+# qix-serve from the Linux package: /usr/bin/qix-serve links here (/opt/qix/bin/qix-serve).
+#
+# The bundle's own `qix-serve` looks for `tnd-serve` beside itself or on PATH, and `tnd-serve` starts the ranks with
+# the Python it finds there. Run through the /usr/bin link, "beside itself" would be /usr/bin, where neither exists.
+# So this launcher puts the bundle's venv first on PATH, then runs the bundle's command. Every flag passes through
+# unchanged.
+set -eu
+
+self=$(readlink -f "$0")
+root=$(dirname "$(dirname "$self")")
+venv="$root/venv"
+
+PATH="$venv/bin:$PATH"
+export PATH
+# A PYTHONHOME set for another Python would point the bundled interpreter at the wrong standard library.
+unset PYTHONHOME
+
+if [ -x "$venv/bin/qix-serve" ]; then
+    exec "$venv/bin/qix-serve" "$@"
+fi
+if [ -x "$venv/bin/tnd-serve" ]; then
+    exec "$venv/bin/tnd-serve" "$@"
+fi
+echo "qix-serve: no qix-serve or tnd-serve in $venv/bin; reinstall the qix package" >&2
+exit 127

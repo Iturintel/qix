@@ -301,7 +301,7 @@ def serve_margin(probe_margin: int, costs) -> tuple[int, int, int]:
     context. The serving steps run at shallow context but through the serving entry, with
     sampling and the decode rows. So the larger transient wins. What the thread left behind
     stays allocated while every later step runs, so it adds on top. 1x H100, gpt-oss-120b,
-    run 20261122015817: the probe margin was 0.26 GiB, and the first served step used
+    the probe margin was 0.26 GiB, and the first served step used
     0.10 GiB more than that before its 198 MiB logits allocation failed."""
     costs = list(costs)
     transient = max([int(t) for t, _ in costs], default=0)

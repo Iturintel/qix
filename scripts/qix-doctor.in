@@ -1,0 +1,5 @@
+#!/bin/sh
+# qix-doctor for a CMake install (`cmake --install`, the DEB): check this machine and name the fix.
+# CMakeLists.txt fills in the Python that holds the installed `tnd` package and qix_doctor.py; QIX_PYTHON overrides it.
+# A pip install gets the same command as a console script (pyproject.toml [project.scripts]).
+exec "${QIX_PYTHON:-@TND_DOCTOR_PYTHON@}" -m qix_doctor "$@"

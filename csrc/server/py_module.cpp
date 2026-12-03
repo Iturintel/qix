@@ -95,7 +95,7 @@ public:
     // text (http_server.cpp, harmony_view); stripping them left every chat
     // reply with empty content (2026-11-20, 2x H100). /v1/completions strips,
     // so a gpt-oss reply no longer carries the markers that the gpt-oss chat
-    // template refuses in an assistant turn (autobench run 20261122015817).
+    // template refuses in an assistant turn.
     tnd::tokenize::Tokenizer *tok_ptr = tok_.get();
     DecodeFn decode = [tok_ptr](const std::vector<int32_t> &ids) {
       return tok_ptr->decode(ids, /*skip_special_tokens=*/true);

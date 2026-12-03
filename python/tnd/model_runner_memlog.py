@@ -38,7 +38,7 @@ _GIB = 1024 ** 3
 _last: dict[int, tuple[int, int, int]] = {}
 
 # `time.monotonic()` at process start, set by `tnd.serve`. With it every ledger row also says how many
-# seconds into start-up it was, so a 2,075 s start-up (autobench run 20261121204315, 4x B300, V4-Flash)
+# seconds into start-up it was, so a 2,075 s start-up (4x B300, V4-Flash)
 # splits by milestone instead of being one number. 0.0 means unset: the row carries no time.
 _t_origin: float = 0.0
 

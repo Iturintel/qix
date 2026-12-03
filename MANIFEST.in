@@ -10,12 +10,16 @@
 #   patch_tokenizers.py       tokenizers-cpp's PATCH_COMMAND (CMakeLists.txt FetchContent)
 # Third-party code CMake fetches at configure time (abseil, xxHash, ...) is not
 # carried: FetchContent downloads it, as in a git checkout.
-# Plan: docs/python_engine/plans/plan-2026-11-28-engine-wheel.md (W5).
+# Plan: (W5).
 include CMakeLists.txt
 include patch_tokenizers.py
 # The shell launcher tnd-serve starts each rank through; setup.py
 # StageLaunchers copies it into the wheel scripts beside tnd-serve.
 include scripts/deb/tnd-serve-launch
+# The qix-doctor wrapper CMakeLists.txt configures for `cmake --install` (configure_file at configure time).
+include scripts/qix-doctor.in
+# The `qix` launcher CMake's install writes (configure_file at configure time).
+include scripts/qix.in
 graft cmake
 graft csrc
 graft include

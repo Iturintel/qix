@@ -49,7 +49,7 @@ void on_signal(int) { g_stop = 1; }
 // `NodeRouter::stop()` ends every request that waits on a copy (a stream, a buffered answer), in
 // milliseconds. Before that, one such request held a worker for the 1,800 s I/O timeout and the
 // router ran on past the 30 s, which tnd-serve logged as "grace period expired; SIGKILL to the
-// remainder" after all four copies had logged "stopped cleanly" (autobench run 20261121204315).
+// remainder" after all four copies had logged "stopped cleanly".
 //
 // This deadline can still fire for a client that `stop()` cannot reach: one that sent half a
 // request (the server waits up to the 1,800 s read timeout for the rest), or one that stopped

@@ -20,6 +20,9 @@ What ships:
   - `tnd/libtnd_paged_cuda.so` (the torch.ops library the V4 kernels and the
     sampler load) and `tnd/abi.json` (the torch it was linked against) when
     nvcc is found. The wheel then requires exactly that torch.
+  - `qix` (tnd/cli.py) as a console script, declared in pyproject.toml
+    [project.scripts]: a `[project]` table makes setuptools ignore an
+    `entry_points` argument here.
   - `tnd-serve`, `tnd-node-router` and `tnd-serve-launch` as wheel scripts
     (`<venv>/bin`), and the serving profiles as wheel data
     (`<venv>/share/tnd/serving-profiles`, where `tnd-serve` looks first:
@@ -57,6 +60,10 @@ EXCLUDED_PACKAGES = ("tnd.harness", "tnd.harness.*")
 # Top-level modules that sit beside tnd/ in python/ or integrations/ and must
 # never reach the wheel. The test asserts none of them is in the package list.
 FORBIDDEN_TOP_LEVEL = ("tnd_autowire", "transformers_tnd")
+# Top-level modules beside tnd/ that the wheel does carry. qix_doctor is the
+# `qix-doctor` console script; it sits outside `tnd` so it runs without
+# tnd/__init__.py (numpy, the engine, the Triton probe) on a broken machine.
+ENGINE_MODULES = ("qix_doctor",)
 
 # Non-Python files that python/tnd reads from its own package directory:
 #   sampling_profiles.yaml       -> tnd/sampling_profiles.py:45 (BUNDLED_REGISTRY)
@@ -64,8 +71,9 @@ FORBIDDEN_TOP_LEVEL = ("tnd_autowire", "transformers_tnd")
 # csrc/serve_auto/profiles/*.json is NOT here: no module under python/tnd reads
 # it. The C++ tnd-serve launcher does, so the profiles ship as wheel data
 # (PROFILE_DEST below), not inside the package.
+#   model_aliases.json           -> tnd/cli.py (ALIASES_FILE, the `qix run` short names)
 PACKAGE_DATA = {
-    "tnd": ["sampling_profiles.yaml"],
+    "tnd": ["sampling_profiles.yaml", "model_aliases.json"],
     "tnd.kernels": ["configs/*/*.json"],
 }
 
@@ -563,6 +571,7 @@ def setup_kwargs() -> dict:
         version=wheel_version(),
         package_dir={"": PYTHON_SRC},
         packages=engine_packages(),
+        py_modules=list(ENGINE_MODULES),
         package_data=PACKAGE_DATA,
         include_package_data=False,
         install_requires=dependencies(cuda, build_torch() if cuda else None),

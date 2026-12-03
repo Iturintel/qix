@@ -1,6 +1,6 @@
 """The V4 arena kernels compile one variant whatever the KV pool's size (CPU).
 
-4x B300, DeepSeek-V4-Flash, EP4 (autobench agent-ep-vs-b300, run 20261123123343): rank 1's
+4x B300, DeepSeek-V4-Flash, EP4 (autobench agent-ep-vs-b300): rank 1's
 first eager mid-sequence chunk (16,384 rows at position 16,384) spent 51 s compiling three
 `_compressor_feed_kernel` variants. The node's Triton cache holds their files, written
 13:22:09-13:23:00 UTC. Ranks 0, 2 and 3 waited in that chunk's MoE exchange, and the

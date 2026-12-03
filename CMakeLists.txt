@@ -1681,6 +1681,19 @@ if(pybind11_FOUND)
     install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python/tnd DESTINATION ${PYTHON_SITE_PACKAGES})
     install(TARGETS _paged_core DESTINATION ${PYTHON_SITE_PACKAGES}/tnd)
 
+    # qix-doctor (python/qix_doctor.py): checks the machine and names the fix. A top-level module beside
+    # tnd/, so it runs without tnd/__init__.py. The DEB installs it into the system python3's dist-packages,
+    # so its wrapper runs /usr/bin/python3 (as /usr/bin/qix does): a python3 from PATH in an active venv
+    # cannot import it. Any other install runs the Python CMake found. QIX_PYTHON overrides both.
+    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/python/qix_doctor.py DESTINATION ${PYTHON_SITE_PACKAGES})
+    if(TND_DEB_PYTHON_LAYOUT)
+        set(TND_DOCTOR_PYTHON "/usr/bin/python3")
+    else()
+        set(TND_DOCTOR_PYTHON "${Python_EXECUTABLE}")
+    endif()
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/scripts/qix-doctor.in ${CMAKE_CURRENT_BINARY_DIR}/qix-doctor @ONLY)
+    install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/qix-doctor DESTINATION ${CMAKE_INSTALL_BINDIR})
+
     # Auto-integration: ship the top-level bootstrap module + its .pth activator
     # into the SAME site dir so `import transformers|vllm|tensorrt_llm` in any
     # process transparently wires in TND acceleration (see python/tnd_autowire.py
@@ -1803,7 +1816,8 @@ add_library(tnd_serve_auto STATIC
     csrc/serve_auto/serving_profile.cpp
     csrc/serve_auto/model_config.cpp
     csrc/serve_auto/proc.cpp
-    csrc/serve_auto/launch.cpp)
+    csrc/serve_auto/launch.cpp
+    csrc/serve_auto/qix_settings.cpp)
 target_include_directories(tnd_serve_auto PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(tnd_serve_auto PUBLIC nlohmann_json::nlohmann_json pthread ${CMAKE_DL_LIBS})
 add_executable(tnd-serve csrc/serve_auto/tnd_serve_main.cpp)
@@ -2469,6 +2483,17 @@ install(TARGETS tnd_paged_core DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(TARGETS tnd-node-router DESTINATION ${CMAKE_INSTALL_BINDIR})
 # /usr/bin/tnd-serve and the serving profiles it reads.
 install(TARGETS tnd-serve DESTINATION ${CMAKE_INSTALL_BINDIR})
+# /usr/bin/qix (python/tnd/cli.py): a two-line launcher that runs `python3 -m tnd.cli` with the
+# interpreter the tnd package was installed for above. Only when that package is installed.
+if(DEFINED PYTHON_SITE_PACKAGES)
+    if(TND_DEB_PYTHON_LAYOUT)
+        set(TND_QIX_PYTHON "/usr/bin/python3")
+    else()
+        set(TND_QIX_PYTHON "${Python_EXECUTABLE}")
+    endif()
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/scripts/qix.in ${CMAKE_CURRENT_BINARY_DIR}/qix @ONLY)
+    install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/qix DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 install(DIRECTORY csrc/serve_auto/profiles/
         DESTINATION ${CMAKE_INSTALL_DATADIR}/tnd/serving-profiles
         FILES_MATCHING PATTERN "*.json")

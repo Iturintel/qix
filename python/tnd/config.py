@@ -897,7 +897,7 @@ def _fi_graph_plan_bytes(
     - ``batch_prefill_tmp_v`` = ``num_qo_heads * partial_rows * head_dim * 4`` B (fp32);
     - ``batch_prefill_tmp_s`` = ``num_qo_heads * partial_rows * 4`` B (fp32).
 
-    Checked against run 20261123161944 and run 20261123205820 (Qwen3-30B-A3B, 1x H200, FlashInfer
+    Checked against (Qwen3-30B-A3B, 1x H200, FlashInfer
     0.6.18): 1024 rows, 32 query heads, 4 KV heads, head_dim 128 give ``cta_tile_q`` 16, padded 1535,
     ``tmp_v`` 402,391,040 B and ``tmp_s`` 3,143,680 B, the sizes FlashInfer logged. The workspace was
     402,653,184 B, so ``tmp_s`` overflowed and the 1024-row bucket never captured.
@@ -983,7 +983,7 @@ def _default_max_blocks_per_seq(
     hand: a third bound belongs here, on what the graph reserve the
     cap buys is worth against the KV pool it takes. DeepSeek-V4-Flash declares
     ``max_position_embeddings = 1048576``, so it derives 8,192 blocks at
-    block 128 where the contracts pin 2,126, and run 20261121133413 spent
+    block 128 where the contracts pin 2,126, and spent
     3,286 MiB per GPU on a chunk-graph family capped at 272,128 tokens. Which
     of the two serves more tokens per second has never been run. Until that A/B
     exists this function must not invent the threshold.

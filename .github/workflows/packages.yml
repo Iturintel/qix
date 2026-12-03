@@ -1,0 +1,160 @@
+# Linux packages: after the `release` workflow finishes a `v*` tag, build the qix .deb (apt) and .rpm (dnf) packages
+# from that release's CUDA wheel and attach them to the same GitHub release.
+#
+# Why it waits for `release`: the packages are made from the published wheel, and that wheel takes the release
+# workflow about four hours to build. A `workflow_run` trigger starts this one when `release` completes; for a tag
+# push, `head_branch` is the tag name. A manual run takes the tag as input, for a release that already exists.
+#
+# The packages carry their own Python, torch and CUDA libraries under /opt/qix (deploy/packages/build-bundle.sh),
+# so they need the NVIDIA driver, and a CUDA toolkit with nvcc only when the release has no FlashInfer prebuilt
+# kernels. No apt or dnf repository is published and nothing is signed: the files are release assets only
+# (docs/user/linux-packages.md, "A signed apt and dnf repository").
+#
+# One package with everything would be about 5 GB (torch and its CUDA wheels are 3.9 GB compressed, FlashInfer's
+# prebuilt kernels 1.3 GB) against GitHub's 2 GiB limit per asset. deploy/packages/split-bundle.py divides the bundle
+# into qix (small) and qix-runtime-cu12-torch, qix-runtime-cu12-dnn, qix-runtime-cu12-libs and qix-flashinfer-cu12,
+# about 1.3 GB each; qix depends on the exact same version of each.
+#
+# Written by oss/prepare_public.py from the private repository (oss/public-packages.yml).
+name: packages
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package, for example v0.1.0 (the release must already have its wheels)"
+        required: true
+
+concurrency:
+  group: packages-${{ github.event.workflow_run.head_branch || inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.10.4"
+  NFPM_VERSION: "2.43.0"
+  # A GitHub release asset can be at most 2 GiB.
+  ASSET_LIMIT_BYTES: "2147483648"
+
+jobs:
+  packages:
+    name: .deb and .rpm
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write   # attach the packages to the release
+    env:
+      TAG: ${{ github.event.workflow_run.head_branch || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Free disk space
+        # torch and the CUDA libraries unpack to several GB, and the package, the smoke installs and the bundle
+        # each hold a copy. These preinstalled toolchains are unused here.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker image prune --all --force >/dev/null
+          df -h /
+
+      - name: Version from the tag
+        # v0.1.0 -> 0.1.0; v0.1.0rc1 -> 0.1.0 with pre-release rc1, which nfpm writes as 0.1.0~rc1 (sorts first).
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v([0-9]+(\.[0-9]+)*)([a-z]+[0-9]*)?$ ]] || { echo "::error::$TAG is not a v* release tag"; exit 1; }
+          echo "QIX_VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          echo "QIX_PRERELEASE=${BASH_REMATCH[3]}" >> "$GITHUB_ENV"
+
+      - name: Download the CPython 3.12 CUDA wheel of the release
+        run: |
+          set -euo pipefail
+          mkdir -p wheel
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir wheel \
+            --pattern 'iturai_qix-*-cp312-cp312-manylinux_2_28_x86_64.whl'
+          ls -l wheel/
+
+      - name: Install uv and nfpm
+        run: |
+          set -euo pipefail
+          curl -LsSf "https://astral.sh/uv/$UV_VERSION/install.sh" | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          curl -sSfL -o /tmp/nfpm.deb \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_amd64.deb"
+          sudo dpkg -i /tmp/nfpm.deb
+
+      - name: Build the bundle at /opt/qix
+        run: |
+          set -euo pipefail
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/qix
+          deploy/packages/build-bundle.sh wheel/iturai_qix-*.whl /opt/qix
+          cat /opt/qix/BUNDLE
+          # nfpm packs ./build/<package>; the venv inside still names /opt/qix, where the packages install it.
+          mkdir -p deploy/packages/build
+          mv /opt/qix deploy/packages/build/qix
+          python3 -I deploy/packages/split-bundle.py deploy/packages/build
+          df -h /
+
+      - name: Pack the .deb and .rpm packages
+        working-directory: deploy/packages
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for config in build/*.nfpm.yaml; do
+            nfpm pkg --packager deb --config "$config" --target dist/
+            nfpm pkg --packager rpm --config "$config" --target dist/
+          done
+          rm -rf build
+          (cd dist && sha256sum ./*.deb ./*.rpm > SHA256SUMS)
+          ls -l dist/
+
+      - name: Install the packages and run qix-serve --help
+        working-directory: deploy/packages
+        run: |
+          set -euo pipefail
+          for img in ubuntu:24.04 rockylinux:9; do
+            docker run --rm -v "$PWD/dist:/dist:ro" "$img" sh -c '
+              set -eu
+              if command -v dpkg >/dev/null; then dpkg -i /dist/*.deb; else rpm -i /dist/*.rpm; fi
+              cat /opt/qix/BUNDLE
+              df -h /
+              qix-serve --help >/dev/null
+              /opt/qix/venv/bin/python -I -c "import torch; print(\"torch\", torch.__version__)"
+              echo "$0: install and qix-serve --help passed"
+            ' "$img"
+          done
+
+      - name: Attach to the release
+        working-directory: deploy/packages/dist
+        run: |
+          set -euo pipefail
+          too_big=()
+          for f in ./*.deb ./*.rpm; do
+            size=$(stat -c %s "$f")
+            echo "$f: $size bytes"
+            [ "$size" -lt "$ASSET_LIMIT_BYTES" ] || too_big+=("$f")
+          done
+          if [ "${#too_big[@]}" -gt 0 ]; then
+            echo "::error::over the 2 GiB GitHub release asset limit: ${too_big[*]}. The workflow artifact below keeps them for 14 days."
+            exit 1
+          fi
+          gh release upload "$TAG" ./*.deb ./*.rpm SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Keep the packages as a workflow artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: linux-packages
+          path: deploy/packages/dist/
+          retention-days: 14
+          if-no-files-found: ignore

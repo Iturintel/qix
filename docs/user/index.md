@@ -15,10 +15,12 @@ These pages describe the tree as it is. A feature that is still in review is not
 | Page | What it covers |
 |---|---|
 | [installation.md](installation.md) | The two ways to install (the wheel with `uv` or `pip`, or a source build), what the machine needs, and what each way puts where |
+| [linux-packages.md](linux-packages.md) | Install with apt or dnf: the `.deb` and `.rpm` packages, the `qix` service and its settings file |
 | [build-from-source.md](build-from-source.md) | The CMake commands, the CUDA architectures a build targets, and the tests |
+| [doctor.md](doctor.md) | `qix-doctor`: check a machine (OS, driver, GPUs, torch, FlashInfer, disk, a model's size) and get the fix for each problem |
 | [quickstart.md](quickstart.md) | Start a server on one GPU, send a request, read the start-up log |
 | [openai-server.md](openai-server.md) | Every HTTP route, the request fields read and ignored, tool calls, structured output, streaming |
-| [configuration.md](configuration.md) | What auto-configuration derives, serving profiles, and the flags `qix-serve` takes |
+| [configuration.md](configuration.md) | The `QIX_` settings every launch reads, what auto-configuration derives, serving profiles, and the flags `qix-serve` takes |
 | [supported-models.md](supported-models.md) | The model architectures qix loads, the profiles that cover them, and the GPU families those profiles have rules for |
 | [model-validation.md](model-validation.md) | What the CPU planning check proves for each model, and what still needs a GPU |
 | [plugins.md](plugins.md) | The plugin ABI headers, what the plugin host loads, which hooks the engine calls, and the Python provider registry |
