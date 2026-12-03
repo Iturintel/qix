@@ -1,16 +1,14 @@
-# Release: a `v*` tag builds the CUDA wheels and the sdist, attests them, publishes them and attaches them to a
-# GitHub release. A manual run builds and uploads the artifacts but publishes nothing.
+# Release: a final version tag (`v0.1.1`: `v`, then three dot-separated numbers) builds the CUDA wheels and the
+# sdist, attests them, publishes them to PyPI and attaches them to a GitHub release. A manual run builds and
+# uploads the artifacts but publishes nothing.
 #
-# Where a tag publishes:
-# - a final tag, digits and dots only (`v0.1.0`), goes to PyPI through the `pypi` environment;
-# - any other `v*` tag is a pre-release (`v0.1.0rc1`, `v0.1.0b2`) and goes to TestPyPI through the `testpypi`
-#   environment, with a GitHub pre-release. A release candidate never takes a PyPI version number, which PyPI
-#   never lets anyone reuse.
+# This repository publishes final releases only. Release candidates are tested before the tag, in the repository
+# this one is made from: its export builds the wheel, and a clean GPU node installs that wheel file. A tag such as
+# `v0.1.1rc1` starts nothing here, and the build job refuses one that reaches it through a manual run.
 #
-# Both use trusted publishing (OIDC): no token is stored. Before the first tag, register this repository as a
-# trusted publisher of `iturai-qix`: on PyPI with workflow `release.yml` and environment `pypi`, and on TestPyPI
-# with workflow `release.yml` and environment `testpypi`. Give both environments a required reviewer, so a tag
-# alone cannot publish.
+# Publishing uses trusted publishing (OIDC): no token is stored. PyPI's trusted publisher of `iturai-qix` names
+# workflow `release.yml` and environment `pypi`. The `pypi` environment has a required reviewer, so a tag alone
+# cannot publish.
 #
 # The wheel recipe is the one the private repository measured (cp310 + cp312, manylinux_2_28, CUDA 12.9 toolkit,
 # torch 2.8.0, about 22.5 MB per wheel). torch and the CUDA runtime are not bundled: torch's own wheel and its
@@ -21,7 +19,7 @@ name: release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
 
 concurrency:
@@ -42,14 +40,12 @@ jobs:
     name: CUDA wheels (manylinux_2_28, cp310 + cp312)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
-    outputs:
-      index: ${{ steps.index.outputs.index }}
     steps:
-      - name: Choose the package index
-        id: index
+      - name: Refuse a pre-release tag
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
-          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+(\.[0-9]+)*$ ]]; then echo "index=pypi"; else echo "index=testpypi"; fi \
-            | tee -a "$GITHUB_OUTPUT"
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::$GITHUB_REF_NAME is not a final version tag (v<major>.<minor>.<patch>); this repository publishes final releases only"; exit 1; }
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -140,7 +136,7 @@ jobs:
     needs: wheels
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    environment: ${{ needs.wheels.outputs.index }}
+    environment: pypi
     permissions:
       contents: write      # the GitHub release
       id-token: write      # PyPI trusted publishing and the attestation
@@ -156,14 +152,10 @@ jobs:
           subject-path: dist/*
 
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
-        with:
-          repository-url: ${{ needs.wheels.outputs.index == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
 
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          INDEX: ${{ needs.wheels.outputs.index }}
         run: |
-          PRE=(); [ "$INDEX" = pypi ] || PRE=(--prerelease)
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
-            --generate-notes "${PRE[@]}"
+            --generate-notes
