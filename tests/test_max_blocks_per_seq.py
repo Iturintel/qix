@@ -84,7 +84,7 @@ class TestDefaultMaxBlocksPerSeq(unittest.TestCase):
         from tnd.config import _default_max_blocks_per_seq
         cfg = MagicMock(spec=["max_position_embeddings"])
         cfg.max_position_embeddings = 1_048_576
-        # The pool measured on 2x B300 in run 20261121133413: 9,925,120 tokens per GPU.
+        # The pool measured on 2x B300 in 9,925,120 tokens per GPU.
         self.assertEqual(
             _default_max_blocks_per_seq(cfg, block_size=128, pool_tokens=9_925_120), 8192)
 

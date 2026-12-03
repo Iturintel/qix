@@ -34,7 +34,7 @@ from tnd.config import _fi_graph_plan_bytes, _fi_workspace_bytes  # noqa: E402
 
 
 class FiGraphPlanBytesTest(unittest.TestCase):
-    """Run 20261123205820 (Qwen3-30B-A3B, 1x H200, FlashInfer 0.6.18): the 1024-row decode graph asked
+    """ (Qwen3-30B-A3B, 1x H200, FlashInfer 0.6.18): the 1024-row decode graph asked
     for tmp_v 402,391,040 B and tmp_s 3,143,680 B from a 402,653,184 B workspace and never captured."""
 
     def test_reproduces_the_logged_plan_and_covers_it(self):

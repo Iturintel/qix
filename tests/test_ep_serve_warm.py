@@ -1,7 +1,7 @@
 """The served-step warm under EP: the same steps and exchanges on every rank, every served
 step class covered, nothing left to compile after ready (CPU).
 
-Autobench run 20261123123343 (4x B300, DeepSeek-V4-Flash, EP4) served 0 requests: rank 1
+(4x B300, DeepSeek-V4-Flash, EP4) served 0 requests: rank 1
 compiled three `_compressor_feed_kernel` variants for 51 s inside its first served chunk.
 The load-time walk had compiled that kernel on a 2,126-block pool, where its untyped arena
 offsets fit i32; the served pool held 169,559 blocks, where they do not. Under EP the warm

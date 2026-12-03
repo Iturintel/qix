@@ -1,0 +1,58 @@
+{
+  "_doc": [
+    "Short names for `qix run <name>` (python/tnd/cli.py). Each row names one checkpoint whose architecture",
+    "docs/user/supported-models.md lists, and the same row is in that page's 'Short names' table;",
+    "tests/test_qix_cli.py checks the two agree. `gpus` is a hint printed by `qix models`; the serving",
+    "profile, not this file, decides the layout."
+  ],
+  "models": [
+    {
+      "name": "qwen2.5-7b",
+      "hf_id": "Qwen/Qwen2.5-7B-Instruct",
+      "architecture": "Qwen2ForCausalLM",
+      "gpus": "1 GPU with 24 GB or more"
+    },
+    {
+      "name": "qwen3-8b",
+      "hf_id": "Qwen/Qwen3-8B",
+      "architecture": "Qwen3ForCausalLM",
+      "gpus": "1 GPU with 24 GB or more"
+    },
+    {
+      "name": "llama3.1-8b",
+      "hf_id": "meta-llama/Llama-3.1-8B-Instruct",
+      "architecture": "LlamaForCausalLM",
+      "gpus": "1 GPU with 24 GB or more; gated on Hugging Face, set HF_TOKEN"
+    },
+    {
+      "name": "qwen3-30b-a3b",
+      "hf_id": "Qwen/Qwen3-30B-A3B",
+      "architecture": "Qwen3MoeForCausalLM",
+      "gpus": "1 GPU with 80 GB or more"
+    },
+    {
+      "name": "gpt-oss-20b",
+      "hf_id": "openai/gpt-oss-20b",
+      "architecture": "GptOssForCausalLM",
+      "gpus": "1 H100 or H200 (sm_90 only)"
+    },
+    {
+      "name": "gpt-oss-120b",
+      "hf_id": "openai/gpt-oss-120b",
+      "architecture": "GptOssForCausalLM",
+      "gpus": "1 H100 or H200 with 80 GB or more (sm_90 only)"
+    },
+    {
+      "name": "deepseek-v4-flash",
+      "hf_id": "deepseek-ai/DeepSeek-V4-Flash",
+      "architecture": "DeepseekV4ForCausalLM",
+      "gpus": "1 or more B200 or B300; refused on H100 and H200"
+    },
+    {
+      "name": "deepseek-v4.1-flash",
+      "hf_id": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "architecture": "DeepseekV41ForCausalLM",
+      "gpus": "2 or more B200 or B300; refused on one GPU and on H100 and H200"
+    }
+  ]
+}

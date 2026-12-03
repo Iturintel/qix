@@ -465,7 +465,7 @@ struct ScheduleResult {
 // The depth term. A prompt chunk costs more the deeper in its context it
 // starts: DeepSeek-V4-Flash on B300, 16,384 prompt rows took 436 ms at 65K
 // tokens of context, 810 ms at 131K and 1,360 ms at 262K (autobench run
-// 20261121030219, ROUTE_COST lines). The straight line through those three
+//, ROUTE_COST lines). The straight line through those three
 // points misses each by at most 6.4 %, so the cost is taken as linear in
 // depth. A second fit, fed by observe_at_depth(), adds one column:
 //
@@ -1773,7 +1773,7 @@ public:
     // 2026-11-23. Off under the expert-parallel convoy (set_ep_convoy), whose
     // admission is unchanged. Needs LPM and prefix caching.
     //
-    // The defect it removes (run 20261122140255, Qwen3-30B-A3B, 1x H200, 256
+    // The defect it removes (Qwen3-30B-A3B, 1x H200, 256
     // sessions): LPM put the longest cache hit first with no limit on age.
     // Every first request shared the 64-token system prompt, and a slot's
     // later sessions shared 16 more tokens of the session header with the

@@ -2520,7 +2520,7 @@ NodeRouter::NodeRouter(NodeRouterConfig cfg)
     //    result. So DOWN takes K = 1 failed probe within probe_timeout_s, the rule the monitor
     //    already applies every health_interval_s; a request's connect error only runs that probe
     //    early. Before 2026-11-22 the request's own error marked the copy DOWN, and an EMFILE
-    //    storm in the router took every copy out (run 20261122021257, 4,451 DOWN/UP events).
+    // storm in the router took every copy out (4,451 DOWN/UP events).
     //  - a read or write error after connecting: the copy answered and then failed; it is marked
     //    DOWN at once, as before. Load routing leaves liveness to the monitor in every case.
     auto after_fault = [&](int copy, httplib::Error code, int err, const std::string &why) {

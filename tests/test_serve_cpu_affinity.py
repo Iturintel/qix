@@ -196,13 +196,13 @@ def test_a_job_list_without_this_gpu_falls_back_to_every_gpu(monkeypatch):
 
 def test_http_pool_holds_twice_max_num_seqs_with_a_floor():
     from tnd.serve import _HTTP_CONTROL_HEADROOM
-    # The control headroom is added to whichever term wins (run 20261126225657).
+    # The control headroom is added to whichever term wins.
     assert http_pool_threads(64, env={}) == 256 + _HTTP_CONTROL_HEADROOM
     assert http_pool_threads(1024, env={}) == 2048 + _HTTP_CONTROL_HEADROOM
 
 
 def test_http_pool_counts_held_sessions_up_to_the_interim_cap():
-    """V4-Flash on one B300 replica (run 20261121030219): 8,400,896 pool tokens,
+    """V4-Flash on one B300 replica: 8,400,896 pool tokens
     128 rows, so 65,632 tokens per session; a host tier of 8 pools adds 8 x 128
     sessions. The held term is those sessions plus the control headroom, capped
     at `_HTTP_HELD_CAP`; with no host tier the old rule stands."""
@@ -213,7 +213,7 @@ def test_http_pool_counts_held_sessions_up_to_the_interim_cap():
     assert held + _HTTP_CONTROL_HEADROOM > _HTTP_HELD_CAP
     assert http_pool_threads(128, env={}, sessions=held) == _HTTP_HELD_CAP + _HTTP_CONTROL_HEADROOM
     # the headroom survives a floor above the capped held term: 256 streams on a
-    # 256-worker pool left /health no worker (run 20261126225657)
+    # 256-worker pool left /health no worker
     assert http_pool_threads(8, env={}, sessions=100) == 256 + _HTTP_CONTROL_HEADROOM
     assert http_pool_threads(128, env={}, sessions=http_sessions_held(pool, 0, seq)) == 256 + _HTTP_CONTROL_HEADROOM
     # the cap never lowers the 2 x max_num_seqs term, and the headroom still adds

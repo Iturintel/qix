@@ -464,7 +464,7 @@ class MeasuredMarginTest(unittest.TestCase):
         return g, sp, st
 
     def test_the_serving_steps_raise_the_margin_by_what_they_measured(self):
-        # 1x H100, gpt-oss-120b, run 20261122015817 in units: the probe's margin was 0.26 GiB
+        # 1x H100, gpt-oss-120b in units: the probe's margin was 0.26 GiB
         # and the first served step needed 0.10 GiB more before its logits allocation.
         # Readings injected per step: free before/after, reserved peak, reserved after.
         U = self.U

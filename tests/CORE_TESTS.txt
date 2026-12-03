@@ -93,3 +93,5 @@ tests/test_model_runner_stable_streams.py
 tests/test_serve_autoconfig_per_layout.py
 tests/test_served_gc.py
 tests/test_v4_ep_decode_step.py
+tests/test_qix_cli.py
+tests/test_qix_settings.py

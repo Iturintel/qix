@@ -249,7 +249,7 @@ class TestCaptureAtLoad:
     def test_price_replays_run_only_off_the_collective(self, monkeypatch, world, priced_calls):
         """A price replay enters the MoE all-to-all and its count depends on local host
         timing (`gpu_timing.gpu_ms` retries), so under EP ranks replay different counts and
-        the DeepGEMM NVLink barrier times out (run 20261128151709, 2x B200)."""
+        the DeepGEMM NVLink barrier times out (2x B200)."""
         from tnd import config
         from tnd.models.deepseek_v4_runner import _LaneFamily
         monkeypatch.setattr(config, "ep_world_size", lambda: world)

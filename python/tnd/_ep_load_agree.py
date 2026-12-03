@@ -47,7 +47,7 @@ What is agreed, and where it is called:
   a cross-rank kernel: DeepGEMM's MegaMoE waits for its peers on the device and
   traps after a few seconds ("DeepGEMM grid sync timeout"). The ranks map their
   KV pools at different speeds (4-82 s apart on a 4x B300, autobench runs
-  20261120113801 and 20261120135405), so without the barrier the first rank
+  ), so without the barrier the first rank
   into the warmup timed out and the server died at start-up.
 - `ranks_on_this_node`: how many ranks share this node's RAM (the host-RAM
   tier sizes its share from it, `tnd.kv_host_tier.resolve_host_tier_bytes`).

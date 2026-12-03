@@ -161,6 +161,23 @@ if [[ ${#FWD_ARGS[@]} -eq 1 && ( "${FWD_ARGS[0]}" == "--help" || "${FWD_ARGS[0]}
     exec "$TND_PY" -m tnd.serve "${FWD_ARGS[0]}"
 fi
 
+# The QIX_ cache directory (docs/user/configuration.md): the last --cache-dir on
+# this command line, else QIX_CACHE_DIR, else ${XDG_CACHE_HOME:-~/.cache}/qix.
+# tnd-cuda-env runs before tnd.serve resolves the settings, so its cuda-home/
+# cache is pointed there now, unless TND_CUDA_HOME_CACHE is already set. QIX_ARGS
+# is not read here: it is split by tnd.serve with shell quoting rules (shlex),
+# never by this shell.
+_qix_cache="${QIX_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/qix}"
+_qix_prev=""
+for _qix_a in ${FWD_ARGS[@]+"${FWD_ARGS[@]}"}; do
+    [[ "$_qix_prev" == "--cache-dir" ]] && _qix_cache="$_qix_a"
+    [[ "$_qix_a" == --cache-dir=* ]] && _qix_cache="${_qix_a#--cache-dir=}"
+    _qix_prev="$_qix_a"
+done
+export QIX_CACHE_DIR="$_qix_cache"
+export TND_CUDA_HOME_CACHE="${TND_CUDA_HOME_CACHE:-$_qix_cache/cuda-home}"
+unset _qix_cache _qix_prev _qix_a
+
 # THE TOOLCHAIN. Exactly what the other two launchers do, and the whole reason
 # this file exists. tnd-cuda-env emits eval-able exports: CUDA_HOME/CUDA_PATH, the
 # toolkit's bin on PATH (FlashInfer's attention JIT needs nvcc AND ninja), and
@@ -197,9 +214,8 @@ esac
 # a few wall-clock pairs and dict updates per engine step, a CUDA event pair
 # per decode-graph replay (read later with query(), never waited on), and one
 # summary print per phase every TND_STEP_PROFILE_EVERY records (default 50).
-# Measured (T8N-1473, 1x B200, TinyLlama, 2026-11-11): ITL p50 +0.007-0.010 ms
+# Measured (1x B200, TinyLlama, 2026-11-11): ITL p50 +0.007-0.010 ms
 # per step (~0.1 %) against off, throughput inside server-to-server noise;
-# docs/model_runner/plans/plan-2026-11-10-step-profile-cost.md.
 export TND_STEP_PROFILE="${TND_STEP_PROFILE:-1}"
 # FLASHINFER_DISABLE_VERSION_CHECK: this launcher does not set it. FlashInfer's
 # import-time check refuses a CUDA-13 install (flashinfer-python 0.6.18 with

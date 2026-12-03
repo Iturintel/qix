@@ -537,7 +537,7 @@ class CUDAGraphRunner:
         self._fi_shared_workspace: torch.Tensor | None = None
         if flashinfer_template is not None:
             # The graph plan's own scratch (tmp_v + tmp_s for the largest bucket) is a third
-            # demand beside the decode and prefill terms; the largest wins. Run 20261123205820:
+            # demand beside the decode and prefill terms; the largest wins.
             # 405,534,720 B needed at 1024 rows against a 402,653,184 B workspace.
             t = flashinfer_template
             try:

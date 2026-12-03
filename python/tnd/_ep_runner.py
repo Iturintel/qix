@@ -1081,7 +1081,7 @@ def _dispatcher_exchange(dispatcher, world: int):
 
     The bytes are read back in the dtype ``ring`` was sent in: the load stats and
     `tnd._ep_load_agree` send int32, `tnd.planner_group` sends int64. A fixed int32
-    read made every int64 value two, and the reshape raised (run 20261120022458:
+    read made every int64 value two, and the reshape raised
     "shape '[2, 1]' is invalid for input of size 4" at EP 2)."""
     def exchange(ring):
         import torch

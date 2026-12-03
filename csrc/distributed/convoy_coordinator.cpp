@@ -396,7 +396,7 @@ ConvoyWait convoy_wait_verdict(const ConvoyWaitFacts &f) {
   // A wedge: nobody the round waits for moved. The first rule (busy time
   // outside the rank's OWN compiles past 2 x the warm seed) charged a rank
   // blocked in an MoE exchange with its peers' compiles, and aborted a live
-  // group at 21.9 s (autobench run 20261124082801).
+  // group at 21.9 s.
   if (f.group_idle_ms > f.bound_ms)
     return ConvoyWait::kStalled;
   const int64_t busy = f.rank_step < 0 ? f.round_age_ms : f.busy_ms;

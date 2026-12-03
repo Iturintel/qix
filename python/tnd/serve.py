@@ -540,7 +540,7 @@ _HTTP_THREADS_FLOOR = 256
 
 # Workers kept for requests that are not generation streams, added on top of
 # every other term (never folded into the held-sessions term: a floor above it
-# would swallow the headroom, which is what run 20261126225657 hit). http_server.cpp serves 4 such endpoints (/health,
+# would swallow the headroom, which is what hit). http_server.cpp serves 4 such endpoints (/health
 # /metrics, /tnd/window_stats, /tnd/reset_prefix_cache). Each of their clients (a
 # Prometheus scrape, a health probe, the node router, an operator) can hold one
 # idle keep-alive connection, which keeps a worker for up to
@@ -611,7 +611,7 @@ def http_pool_threads(max_num_seqs: int, env=None, sessions: int = 0,
         held = min(held, _HTTP_HELD_CAP)
     # The control headroom rides ON TOP of every term, never inside it: with it
     # folded into `held`, a floor or a 2 x max_num_seqs term above the held term
-    # swallowed it entirely. Run 20261126225657 (2 replicas, cell c512) used
+    # swallowed it entirely. (2 replicas, cell c512) used
     # exactly 256 streams on a 256-worker pool, so /health had no worker for
     # 1.5 s, the router marked both copies DOWN 437 times, and 601 sessions
     # re-routed to the other copy where their KV was not cached.
@@ -2827,7 +2827,7 @@ def _resolve_max_num_seqs(
     top_bucket = captured_max or _max_graph_bucket()
     if not explicit and captured_max and args.max_num_seqs > captured_max:
         # Seen 2026-11-23, Qwen3-30B-A3B on 1x H200 (autobench runs
-        # 20261123161944 and 20261123205820): auto-config chose 1,024 rows, the
+        #): auto-config chose 1,024 rows, the
         # 1,024-row FlashInfer decode graph overflowed its workspace, and every
         # decode batch above 128 would have run eager.
         logger.warning(
@@ -2958,7 +2958,7 @@ _V4_GRAPH_MIB_PER_ROW = 0.846
 _V4_MODEL_RESERVES_GIB = 2.0
 _V4_FIT_BUDGETS = (16384, 8192, 4096, 2048)
 # The device memory DeepSeek-V4's decode graph family took at a 128-row top bucket: 6,358 MiB,
-# measured on B300 (autobench run 20261121030219, V4-Flash). `decode_graph_top_bucket` scales
+# measured on B300 (V4-Flash). `decode_graph_top_bucket` scales
 # it by rows to price a bucket above 128 against the KV it displaces. The scaling is
 # UNMEASURED above 128 rows, and on other GPUs the 128-row number itself is unmeasured.
 _V4_DECODE_GRAPH_BYTES_AT_128 = 6358 * 1024 ** 2
@@ -2992,7 +2992,7 @@ def _boot_expected_seq_len(args, pool_tokens: int, rows_ceiling: int,
     -2.4 % at 320 rows against 256 (A100-40, 2026-08-02, `_sustainable_max_num_seqs`). A cap
     below it costs rows: a decode step costs 7.41 ms at one row and 11.75 ms at 128 on V4-Flash
     (B300, lane 16,384, the engine price table at `server_tnd.log:381` recorded in PLAN.md), and
-    29.3-30.4 ms at any row count on gpt-oss (run 20261121225224, plan 0.2.2). So the boot value
+    29.3-30.4 ms at any row count on gpt-oss (plan 0.2.2). So the boot value
     assumes the longest rows at which the cap still sits at the ceiling the measured runs used
     (128 on V4 and V4.1, the CSR limit elsewhere), and never fewer tokens than the one measured
     length. Where the pool feeds fewer rows than the ceiling even at that length, the cap is
@@ -3118,7 +3118,7 @@ def _session_rows_ceiling(args, ceiling: int, ranks: int, *, seq_cap_tokens: int
     are not free: under the EP convoy the 1-token forward of every prompt-bearing step pads to
     ``max_num_seqs`` (`V4ForCausalLM._decode_pad`), and the indexer alone costs 2.38 ms at 16
     rows, 7.05 at 64 and 13.30 at 128 at 200k context on 1x B300 (2026-11-05). A pure decode step is
-    fixed-cost-bound (V4-Flash, 2x B300, run 20261121133413: 9.71 ms at 64 rows, 11.75 at 128),
+    fixed-cost-bound (V4-Flash, 2x B300, 9.71 ms at 64 rows, 11.75 at 128)
     so the ceiling is never cut below the rows the clients can fill.
 
     Seats on (``seats`` above 0, `TND_ROUTER_SEATS=1`): the router places a new conversation by
@@ -4144,8 +4144,8 @@ def fp8_kv_pool_line(*, pool_tokens: int, pool_bytes: int, kv_itemsize: int,
 #: requests/min must rise at c64-c256 and the turn-matched probes must not fall.
 #: EMPTY since 2026-11-24 until that gate is measured: with Qwen3-MoE listed, auto-config switched
 #: Qwen3-30B-A3B on 1x H200 to fp8, the pool doubled (814,646 -> 1,629,292 tokens), the row cap
-#: rose 665 -> 1,024, and the 1,024-row decode graph failed to capture (runs 20261123161944 and
-#: 20261123205820). The references in our contracts run bf16 KV (`--kv-cache-dtype auto`). Add an
+#: rose 665 -> 1,024, and the 1,024-row decode graph failed to capture ( and
+#:). The references in our contracts run bf16 KV (`--kv-cache-dtype auto`). Add an
 #: architecture back only with the A/B's numbers in this comment.
 FP8_KV_AUTO_ARCHITECTURES: tuple = ()
 
@@ -4337,7 +4337,7 @@ def _pool_budget_share(args, vram_bytes: int, *, engine_share: bool = False) -> 
     set it or EP/TP allocate after startup (`kv_growth_keeps_util_share`). Same rule here,
     called not copied. Where the growth keeps no share, the share is the whole card.
 
-    gpt-oss-120b on one 80 GB H100 (autobench run 20261121225224): the share kept at
+    gpt-oss-120b on one 80 GB H100: the share kept at
     0.891 estimated 73,779 tokens at start, and the same process then measured 213,504.
 
     Without ``engine_share`` (the V4 branches) it stays the flat 0.85 or the operator's
@@ -6440,7 +6440,7 @@ def _serve_tnd(args) -> None:
     # is built and published first.
     # A session at its real length is the per-sequence context cap, not the pool's
     # share per row (`_boot_expected_seq_len`): that share is a row-cap prior, and
-    # run 20261122031741 divided by it (49,772 = pool / 128 rows) to count 587
+    # divided by it (49,772 = pool / 128 rows) to count 587
     # sessions against ~146 served. The host tier and the HTTP pool both count
     # sessions with it.
     from tnd.kv_host_tier import session_host_tokens
@@ -6589,6 +6589,15 @@ def _serve_tnd(args) -> None:
         logger.info(
             "TP=%d: every rank is ready; ranks 1..%d replay rank 0's steps",
             tp_size, tp_size - 1)
+
+    # What the start-up cache gave this start: entries reused and measured, and whether this
+    # GPU / driver / model / version started here before (`tnd.startup_cache.start_report`).
+    # After the last cached measurement (the KV-growth attach's warms and probes, the
+    # mixed-route price above), so the line counts every one.
+    from tnd import startup_cache as _sc
+    logger.info("%s", _sc.start_report(_sc.run_identity(
+        getattr(args, "model_uri", None) or args.model,
+        getattr(args, "model_revision_uri", args.model_revision), model_dir)))
 
     # From here a compile is inside a served step: one [TND-COMPILE] line each.
     compile_log.mark_ready()
@@ -6877,7 +6886,7 @@ def publish_kv_host_tier(tier, env, arm: str = "start", costs=None) -> None:
 #:     tok/s and 8 from 135.0 to 82.8; it pinned 123.6 GiB and added 30 s to start.
 #:     The demand arm stages ~1 % of the pool (`tnd.kv_host_tier.stage_rows`,
 #:     at most 96 MiB) and pins nothing before the first KV demand above the pool.
-#:     Why on: run 20261121030219 (2x B300, 2 replicas, c60) logged `KV DEMAND >
+#: Why on: (2x B300, 2 replicas, c60) logged `KV DEMAND >
 #:     POOL` at 30 sessions/GPU against a 8,400,896-token pool that holds 38
 #:     sessions of 221k tokens; at c512 on 4x B300 (128 sessions/GPU) about 90 of
 #:     128 sessions would re-prefill their whole prompt every turn.
@@ -7047,7 +7056,7 @@ def measure_dense_host_tier(runner, session_len: int, link=None) -> tuple:
 #: Whether the dense restore-against-recompute rule (`dense_host_tier_rule`) may turn the tier on with no flag.
 #: False until the A/B passes (`qwen3moe-hosttier-h200` with the reference engines' tiers on, models plan §9.1 F4):
 #: CLAUDE.md § "Baseline" forbids flipping a default on partial evidence, and the 64-session crash of run
-#: 20261122162253 (`CUBLAS_STATUS_EXECUTION_FAILED`) is unexplained. `--kv-host-tier-gib auto` still turns the tier on.
+#: (`CUBLAS_STATUS_EXECUTION_FAILED`) is unexplained. `--kv-host-tier-gib auto` still turns the tier on.
 DENSE_HOST_TIER_DEFAULT = False
 
 
@@ -7105,7 +7114,7 @@ def host_tier_arm(args, explicit: bool) -> str:
     else "gate" for the no-flag default rule and for ``--kv-host-tier-gib
     auto``, and "start" for a size given in GiB (unchanged).
 
-    History. Before 2026-11-22 ``auto`` armed at the start: run 20261122162253
+    History. Before 2026-11-22 ``auto`` armed at the start
     (Qwen3-30B-A3B, 1x H200, 32 sessions) spilled 6,109 blocks and restored 53
     in 7 minutes that way and lost 36 % (1,817,073 against 2,838,152
     tok/min/GPU). From 2026-11-22 to 2026-11-23 the default was "demand": on a
@@ -7137,7 +7146,7 @@ def host_tier_pin_policy(kv_cache, arm: str, env=None) -> str:
     11.6 ms after), and the cell that happened to run first lost 7.2 % (lg4
     c128) while the same cell without it gained 16.9 % (j120). The dense family
     pinned under "arm" (from the first copy list on, also while serving):
-    run 20261122162253 logged steps waiting 1.5-37 ms under "lazy" there."""
+    logged steps waiting 1.5-37 ms under "lazy" there."""
     from tnd.kv_host_tier import default_pin_policy
     return default_pin_policy(env)
 
@@ -7379,7 +7388,7 @@ def attach_kv_host_tier(runner, args, env, exchange=None, session_tokens: int = 
     ``session_tokens`` (> 0): the KV tokens of the sessions the engine can hold
     at their real length (`tnd.kv_host_tier.session_host_tokens`); an auto size
     keeps only what of them the GPU pool cannot, not all free RAM. Run
-    20261122031741 (2x B300, c60) reserved 650 GiB per replica from free RAM and
+    (2x B300, c60) reserved 650 GiB per replica from free RAM and
     pinned 85.7 GiB of it while 0 of 37,831 spilled blocks came back."""
     from tnd import _ep_load_agree as la
     exchange = la.runner_exchange(runner) if exchange is None else exchange
@@ -8145,18 +8154,24 @@ def main(argv: list[str] | None = None) -> None:
     # operator (or the launcher) set. Reported at the end of start-up (autoconfig_report).
     from tnd import autoconfig_report as _acr
     _ACR_SNAPSHOT = _acr.snapshot(os.environ)
-    # The CuTe-DSL compile cache follows the FlashInfer workspace. FlashInfer's
-    # own disk cache for its CuTe-DSL kernels lives under
-    # $FLASHINFER_WORKSPACE_BASE/.cache/flashinfer, but the DSL compiler keeps a
-    # second cache of its own at /tmp/<user>/cutlass_python_cache unless
-    # CUTE_DSL_CACHE_DIR says otherwise -- and /tmp dies with the node. A
-    # deployment that persists the FlashInfer workspace (the benchmark's cache
-    # disk) gets the DSL cache persisted too, without a second setting.
-    _ws = os.environ.get("FLASHINFER_WORKSPACE_BASE")
-    if _ws and not os.environ.get("CUTE_DSL_CACHE_DIR"):
-        os.environ["CUTE_DSL_CACHE_DIR"] = os.path.join(_ws, "cute_dsl_cache")
     # An unset conffile key reaches here as `--flag ""` (systemd): not given (D8).
     argv = drop_unset_conffile_flags(list(sys.argv[1:] if argv is None else argv))
+    # The QIX_ settings (tnd.qix_settings). A process tnd-serve started (TND_AUTOCONFIG_CHILD) has
+    # them as flags already. Otherwise they are resolved here for this process's parse, while the
+    # hand-off to tnd-serve below passes the command line as given, so tnd-serve resolves and logs
+    # them once for every process it starts. QIX_CACHE_DIR and the cache variables are set now,
+    # before the CuTe-DSL cache below reads FLASHINFER_WORKSPACE_BASE, and every process started
+    # from here inherits them.
+    raw_argv = list(argv)
+    qix = None
+    if not os.environ.get("TND_AUTOCONFIG_CHILD"):
+        from tnd import qix_settings as _qix
+        qix = _qix.resolve(argv, os.environ)
+        if qix.error:
+            print(f"tnd.serve: {qix.error}", file=sys.stderr)
+            raise SystemExit(2)
+        argv = qix.argv
+        os.environ.update(qix.env)
     _ACR_ARGV = list(argv)
     args = build_arg_parser().parse_args(argv)
     # A bad TND_ASYNC_SPEC stops the start here, before torch and the model load.
@@ -8172,7 +8187,34 @@ def main(argv: list[str] | None = None) -> None:
     for _name in drop_trivial_layout_env():
         logger.info("%s set to a world of 1 / rank 0: ignored, this is a one-GPU server "
                     "(TND_EP_WORLD1=1 keeps it)", _name)
-    _auto_config_layout(args, list(argv))
+    _auto_config_layout(args, raw_argv)
+    # Still here: this process serves, so it reports the settings tnd-serve would have.
+    if qix is not None:
+        for _line in _qix.lines(qix, os.environ):
+            logger.info("%s", _line)
+        try:
+            os.makedirs(qix.cache_dir, exist_ok=True)
+        except OSError as exc:
+            logger.warning("cache-dir %s could not be created: %s", qix.cache_dir, exc)
+    # Only the process that serves gets here (the hand-off above execs tnd-serve, whose ranks
+    # come back to `main` with the launch environment). The compilers' disk caches go under the
+    # start-up cache root (`tnd.startup_cache.cache_root`) unless the operator set them:
+    # TRITON_CACHE_DIR, FLASHINFER_WORKSPACE_BASE, TORCHINDUCTOR_CACHE_DIR
+    # (`tnd.startup_cache.point_compiler_caches`). After the snapshot and the hand-off, so no
+    # rank inherits them and reports them as the operator's.
+    from tnd import startup_cache as _sc
+    for _name, _value, _source in _sc.point_compiler_caches():
+        logger.info("auto-config: %s = %s (%s)", _name, _value or "compiler default", _source)
+    # The CuTe-DSL compile cache follows the FlashInfer workspace. FlashInfer's
+    # own disk cache for its CuTe-DSL kernels lives under
+    # $FLASHINFER_WORKSPACE_BASE/.cache/flashinfer, but the DSL compiler keeps a
+    # second cache of its own at /tmp/<user>/cutlass_python_cache unless
+    # CUTE_DSL_CACHE_DIR says otherwise -- and /tmp dies with the node. A
+    # deployment that persists the FlashInfer workspace (the benchmark's cache
+    # disk) gets the DSL cache persisted too, without a second setting.
+    _ws = os.environ.get("FLASHINFER_WORKSPACE_BASE")
+    if _ws and not os.environ.get("CUTE_DSL_CACHE_DIR"):
+        os.environ["CUTE_DSL_CACHE_DIR"] = os.path.join(_ws, "cute_dsl_cache")
     # Plugins (the plugin host; ABI in include/tnd/plugin/):
     # before the first read of the model. With a config, a configured model source opens here
     # and args.model becomes its local root (args.model_uri keeps the name); a failure exits 2.

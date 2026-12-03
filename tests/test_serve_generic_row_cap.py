@@ -12,13 +12,13 @@ allowed about 671 rows.
 Reading the checkpoint fixed the weights but not the share of the card. With the weights
 right, the estimate still kept the share outside `gpu_memory_utilization` free, while the
 runner's KV growth maps all of it on one auto-configured GPU. gpt-oss-120b on one H100 (autobench
-run 20261121225224) logged an estimate of 73,779 tokens at start and then measured a pool of
+) logged an estimate of 73,779 tokens at start and then measured a pool of
 213,504 (`KV pool after the graph captures`). The cases below pin both fixes with those
 numbers. A checkpoint here is a directory holding one safetensors file that has a header and no
 data, which is all `_checkpoint_weight_bytes` reads.
 
 `CheckpointQuantParityTest` below is the Python half of the same gpt-oss story: auto-config sized that
-pool for a checkpoint the loader then refused (autobench run 20261116072631, mxfp4).
+pool for a checkpoint the loader then refused (mxfp4).
 """
 
 import json
@@ -44,7 +44,7 @@ KV_PER_TOKEN = 73_728             # gpt-oss-120b: 2 * 8 kv heads * 64 * 2 bytes 
 SEQ_LEN = 1225
 DENSE_FORMULA_WEIGHTS = int(6.5 * GB)   # what the dense formula gave for gpt-oss-120b
 CHECKPOINT_WEIGHTS = 65 * GB            # about 61 GB of 4-bit experts plus the rest
-# gpt-oss-120b on one H100, autobench run 20261121225224: what the runner measured at start.
+# gpt-oss-120b on one H100, what the runner measured at start.
 MEASURED_POOL_TOKENS = 213_504          # 13,344 blocks of 16, `KV pool after the graph captures`
 RUN_CARD = 85_080_000_000               # `total_memory` of that H100 (79.2 GiB)
 RUN_WEIGHTS = int(60.77 * 2**30)        # `weights 60.77 GiB/GPU (checkpoint headers)`
@@ -176,7 +176,7 @@ class GenericRowCapTest(unittest.TestCase):
 class GptOssStartLogTest(unittest.TestCase):
     """Gate 0.2.7 of the Hopper gpt-oss work:
     the start log's estimate is within 10 % of the pool the runner measures. The inputs are
-    run 20261121225224's: weights 60.77 GiB from the headers, 73,728 B/token, a 79.2 GiB H100,
+    's: weights 60.77 GiB from the headers, 73,728 B/token, a 79.2 GiB H100
     flags none. The run logged `est pool=73779 tokens` and then measured 213,504."""
 
     def test_gpt_oss_on_one_h100_logs_an_estimate_within_10_percent_of_the_run(self):

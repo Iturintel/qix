@@ -3,7 +3,7 @@
 A prompt chunk of T rows used to build [T, vocab] logits and keep one row per request.
 On gpt-oss-120b (vocab 201,088) a 512-row chunk allocated 196 MiB of bf16 logits for
 the 0.4 MiB it kept, and that allocation ran out of memory on the first prompt step of
-run 20261122015817. The runner now hands the model the rows it samples
+. The runner now hands the model the rows it samples
 (`takes_sample_indices`, `LogitRows`).
 
 Both tests drive the real `GenerationModelRunner._forward_impl` over a tiny random Llama

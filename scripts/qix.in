@@ -1,0 +1,5 @@
+#!/bin/sh
+# qix: one command for the server, the plan, the checks and the model short names (python/tnd/cli.py).
+# `cmake --install` writes this file into bin/ with the interpreter whose site-packages holds tnd;
+# a wheel install gets the same command as a console script (pyproject.toml [project.scripts]) instead.
+exec "${QIX_PYTHON:-@TND_QIX_PYTHON@}" -m tnd.cli "$@"

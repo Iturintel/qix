@@ -1,6 +1,6 @@
 """tnd.compile_log -- one log line for every JIT compile that happens inside a served step.
 
-Autobench run 20261123123343 (4x B300, DeepSeek-V4-Flash, EP4) served 0 requests. Rank 1
+(4x B300, DeepSeek-V4-Flash, EP4) served 0 requests. Rank 1
 compiled three `_compressor_feed_kernel` variants for 51 s inside its first served prompt
 chunk, and logged nothing for 84 s; the cause was found from the times of the Triton cache
 files. This module makes such a compile visible the moment it ends.
@@ -42,7 +42,7 @@ time it spent compiling, and rank 0 counts a compile in flight as progress
 (``tnd::convoy_progress``, csrc/distributed/convoy_coordinator.h).
 
 A compile on one rank stalls every rank of an EP group: each forward exchanges with every
-peer at each MoE layer. Autobench run 20261124082801: ranks 0, 2 and 3 compiled three
+peer at each MoE layer. ranks 0, 2 and 3 compiled three
 `_compressor_feed_kernel` variants (21.3-21.5 s) in step 3193; rank 1 compiled nothing
 (its three compiles there were disk-cache hits, 0.00 s each, all bracketed) and waited
 21.9 s in the exchange. Its own clock rightly read 4 ms. Rank 0's coordinator now counts the

@@ -214,7 +214,7 @@ class DtypeAutoResolvesAStringTest(unittest.TestCase):
     def test_a_quantized_checkpoint_with_no_declared_dtype_falls_back_to_bfloat16(self):
         """gpt-oss-120b states `quant_method: "mxfp4"` and no dtype.
 
-        Autobench run 20261121165943 died at its first expert call with
+        died at its first expert call with
         `moe_grouped_gemm_w4a16_sm90: x must be contiguous bf16 [R, Kx]` because the
         fallback chose float16. A declared quantization means the activations are read
         in bf16."""

@@ -58,10 +58,10 @@ def _ep_warmup_barrier(runner, tag: int) -> None:
     """Host barrier over the runner's EP group before a graph warmup; nothing
     when there is no peer (one process, or an EP group of one rank).
 
-    Run 20261120113801 (4x B300, EP 4, ``TND_V4_FFN=mega``): rank 1 entered the
+    (4x B300, EP 4, ``TND_V4_FFN=mega``): rank 1 entered the
     decode warmup 62-82 s before its peers, DeepGEMM's MegaMoE kernel logged
     "grid sync timeout" and trapped, and the server died at start-up. Retry
-    20261120135405 died the same way with the ranks 4-30 s apart."""
+    died the same way with the ranks 4-30 s apart."""
     from tnd._ep_load_agree import agree_barrier, runner_exchange
     exchange = runner_exchange(runner)
     if exchange is None:
@@ -2200,12 +2200,12 @@ class GenerationModelRunner(BaseModelRunner):
         The probe's margin (`memory_probe.step_margin`) is the live peak of a greedy
         `_forward_impl` on the load thread. The serve loop calls `forward_launch` /
         `forward_collect` from its own thread, samples, and mixes decode rows into prompt
-        steps. 1x H100, gpt-oss-120b, run 20261122015817: growth left 0.27 GiB free for a
+        steps. 1x H100, gpt-oss-120b, growth left 0.27 GiB free for a
         0.26 GiB margin. The first served step took 0.10 GiB more device memory (0.07 GiB
         outside torch, 0.03 GiB in torch), then its 198 MiB logits allocation found
         164 MiB free and failed.
 
-        4x B300, V4-Flash, run 20261122021257: copy2 died at its first launch of
+        4x B300, V4-Flash, copy2 died at its first launch of
         `_topk_entries_wide_kernel` (`Triton Error [CUDA]: out of memory` in
         `load_binary`). Growth had kept exactly the 16.16 GiB margin, and loading a kernel
         module takes device memory that margin never counted.
@@ -2382,7 +2382,7 @@ class GenerationModelRunner(BaseModelRunner):
         the served KV pool and before it grows, so every kernel they launch (Triton,
         DeepGEMM, FlashInfer) is compiled and loaded before the server is ready.
 
-        4x B300, V4-Flash, EP4, run 20261123123343: rank 1's first served chunk (16,384
+        4x B300, V4-Flash, EP4, rank 1's first served chunk (16,384
         rows at position 16,384) compiled three `_compressor_feed_kernel` variants for 51 s.
         The load-time walk had compiled the kernel on a 2,126-block pool; the served pool had
         169,559 blocks. On one GPU `_measure_serve_step` warms these steps; under EP it did
@@ -2512,7 +2512,7 @@ class GenerationModelRunner(BaseModelRunner):
         would pair its first exchange with the wrong one of theirs.
 
         The allocator's cache is emptied before every walked chunk, so the walk does not
-        fill the GPU with cached blocks. In autobench run 20261121204315 (4x B300,
+        fill the GPU with cached blocks. In (4x B300
         V4-Flash) each GPU reached 99.6 % full during the walk, PyTorch released its cache
         and retried after an out-of-memory, and every later driver mapping call ran about
         25x slower; whether the two are linked is unproven. The peak a chunk

@@ -306,7 +306,7 @@ fi
 # WHY. The cu128-torch2.8 core library is compiled by nvcc 12.9 and runs on the 12.8
 # libcudart.so.12 and libcublasLt.so.12 that torch ships in its nvidia wheels. A system
 # cuBLAS on the default library path (the DEB Recommends one) can put a second cuBLASLt
-# in the process. That mix is unmeasured (docs/delivery/plans/plan-2026-08-24-sm103-support.md,
+# in the process. That mix is unmeasured
 # Q3), so this prints the path and version of each and warns when cuBLASLt is not the
 # one inside the torch install. WARN-ONLY: it never changes the exit code.
 if [ -n "$PY" ]; then

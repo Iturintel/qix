@@ -48,7 +48,7 @@
 //     round waits for its missing ranks while their beats arrive and the
 //     progress of at least one of them moves, or a report arrives. A missing
 //     rank blocked in an MoE exchange makes no progress itself; the peer it
-//     waits for does, so the round waits (autobench run 20261124082801: rank 1
+// waits for does, so the round waits (rank 1
 //     waited 21.9 s on its peers' compiles and the first liveness rule aborted
 //     the group). The round fails when it did not move for the stall bound
 //     (convoy_stall_bound_ms, never below the start-up budget, 30 s), or when a
@@ -62,7 +62,7 @@
 //     budget: how long a rank may take to connect at all. Before 2026-11-24 it
 //     ended every round 30 s after its first report, and a rank compiling a
 //     Triton kernel for 51 s in its first served step aborted a 4x B300 EP4
-//     group (autobench run 20261123123343).
+// group.
 //   * Group-idle: T_group == 0 means every rank reported 0 rows; the response
 //     carries group_idle=true and the caller (serve driver) extends its
 //     per-rank idle condvar group-wide with a bounded re-edge interval

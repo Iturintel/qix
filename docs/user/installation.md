@@ -1,11 +1,17 @@
 # Installation
 
-There are two ways to get qix onto a machine:
+Every way to get qix (qix) onto a machine. Each one needs an NVIDIA GPU and its driver; FlashInfer's kernels need
+a CUDA toolkit with nvcc, or FlashInfer's prebuilt kernels (the "Machine" row under [Install the wheel](#install-the-wheel)).
 
-1. **Install the wheel** with `uv` or `pip` ([below](#install-the-wheel)). No C++ compiler is needed, but a CUDA toolkit is required at serving time because FlashInfer may compile an attention kernel during warm-up.
-   This is the way to use qix.
-2. **Build from source** ([build-from-source.md](build-from-source.md)). This is the way to
-   change qix, or to use a `torch` other than the one the wheel was built with.
+| Channel | What you run | What you get | Page |
+|---|---|---|---|
+| Wheel | `uv pip install` or `pip install` | the `tnd` package and `qix-serve` in your own Python environment. This is the way to use qix | [below](#install-the-wheel) |
+| Linux packages | `apt install` or `dnf install` of the release files | `/opt/qix` with its own Python, torch and CUDA libraries, FlashInfer's prebuilt kernels, and a `qix` systemd service | [linux-packages.md](linux-packages.md) |
+| Install script | one shell command | `/opt/qix` and a service, on hosts without the packages | `install-script.md` (not published yet) |
+| Container image | `docker run` | qix in an image, caches in `/cache/qix` | `container.md` (not published yet) |
+| Kubernetes | a Helm chart | qix pods | `kubernetes.md` (not published yet) |
+| Cloud images and recipes | a VM image, or a recipe per cloud | a GPU VM with qix installed | `cloud-images.md`, `cloud-recipes.md` (not published yet) |
+| Build from source | CMake, or `pip install .` | a build you can change, or one against another `torch` | [build-from-source.md](build-from-source.md) |
 
 A source build installs in one of two ways:
 
@@ -66,7 +72,7 @@ What the wheel needs and brings:
 
 | | |
 |---|---|
-| Machine | Linux on x86_64 with glibc 2.28 or newer (the wheel's tag is `manylinux_2_28_x86_64`), an NVIDIA GPU, its driver, and a CUDA toolkit with `nvcc` for FlashInfer warm-up compilation |
+| Machine | Linux on x86_64 with glibc 2.28 or newer (the wheel's tag is `manylinux_2_28_x86_64`), an NVIDIA GPU, its driver, and a CUDA toolkit with nvcc, or FlashInfer's prebuilt kernels: `flashinfer-jit-cache` at the installed `flashinfer-python` version, from https://flashinfer.ai/whl/cu128 (the Linux packages install it) |
 | Python | 3.10 or 3.12: one wheel file per version |
 | `torch` | `2.8.0`, installed with the wheel. The CUDA library in the wheel loads only against the `torch` release it was built with |
 | Other packages installed with it | `flashinfer-python`, `transformers`, `huggingface_hub`, `safetensors`, `numpy` |
@@ -153,6 +159,7 @@ results into the wheel's `tnd/` package (`setup.py:158-229`):
 | `tnd/libtnd_paged_cuda.so` (the CUDA library the sampler and the DeepSeek-V4 kernels load) and `tnd/abi.json` (the `torch` and CUDA it was built with) | when `nvcc` is found |
 | `tnd/sampling_profiles.yaml`, the Triton config files under `tnd/kernels/configs/` | always (`setup.py:56-59`) |
 | `qix-serve`, `tnd-node-router`, `tnd-serve-launch`, in the environment's `bin` | always |
+| `qix-doctor`, in the environment's `bin` (a console script that runs `qix_doctor`) | always |
 | the serving profiles, in `<environment>/share/tnd/serving-profiles` | always |
 
 `qix-serve` finds the profiles beside itself: it reads `<its directory>/../share/tnd/serving-profiles`
@@ -174,6 +181,7 @@ After the build on [build-from-source.md](build-from-source.md), `cmake --instal
 |---|---|---|
 | `qix-serve` (the launcher) | `<prefix>/bin` | `CMakeLists.txt:2389` |
 | `tnd-node-router` | `<prefix>/bin` | `CMakeLists.txt:2387` |
+| `qix-doctor` (a shell wrapper that runs `python3 -m qix_doctor` with the Python CMake found) | `<prefix>/bin` | `CMakeLists.txt`, next to the `tnd` package install |
 | Serving profiles | `<prefix>/share/tnd/serving-profiles` | `CMakeLists.txt:2390-2392` |
 | `libtnd_paged_core.so`, and `libtnd_paged_cuda.so` with CUDA | `<prefix>/lib` | `CMakeLists.txt:2385`, `:2394` |
 | `libtnd_server.so`, when pybind11 was found | `<prefix>/lib` | `CMakeLists.txt:2448` |
@@ -215,6 +223,10 @@ python3 -c "import tnd, tnd._paged_core; print('ok')"
 commands it would run, and starts nothing. [quickstart.md](quickstart.md) explains its output.
 
 ## Common problems
+
+Run `qix-doctor` first ([doctor.md](doctor.md)). It checks the OS, glibc, the NVIDIA driver, each
+GPU, `torch`, FlashInfer, `nvcc`, `/dev/shm` and free disk, and prints the fix for each problem it
+finds. `qix-doctor --model <id>` also says whether the checkpoint fits the GPUs.
 
 | Symptom | Cause | Fix |
 |---|---|---|

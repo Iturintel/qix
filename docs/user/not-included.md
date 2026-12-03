@@ -25,8 +25,10 @@ runs its built-in behaviour.
   exporter. The open engine serves `GET /metrics` ([metrics.md](metrics.md)).
 - **Accelerator integrations for other engines.** Hooks that load qix code into other inference
   engines' processes.
-- **The `.deb` package and its systemd units.** The package scripts, the `tnd-server` units and
-  the launch scripts they run. Pages that describe them mark the passage "packaged build only".
+- **The licensed `.deb` package and its systemd units.** The package scripts, the `tnd-server` units
+  and the launch scripts they run. Pages that describe them mark the passage "packaged build only".
+  The open `qix` package for apt and dnf is a different package, built from `deploy/packages/`
+  ([linux-packages.md](linux-packages.md)).
 
 Code for some of these parts still sits in this tree at this commit. It leaves the open tree
 before the first open release. While a part is in the tree, the CMake build still builds and

@@ -2649,7 +2649,7 @@ def _align_stage_pair(padded: bool, runtime_numel: bool):
 # Stage 2 runs a num_experts-step serial loop in each of num_experts programs;
 # stage 3 runs one in a single program. Qwen3-30B-A3B decode on 1x H200 pays a
 # fixed per-step cost of 9.0 ms with ~50 kernels per layer against ~17 in vLLM
-# 0.30.0 (autobench run 20261122162237, server_tnd.log:196).
+# 0.30.0 (server_tnd.log:196).
 #
 # ``moe_align_fused_kernel`` does the whole job in one program, with every
 # per-expert quantity held as an [E_POW2] register vector:
@@ -2921,8 +2921,8 @@ def _moe_align_fused(topk_ids: torch.Tensor, block_size: int, num_experts: int,
 # and loses above it, and that break-even tile count grows with num_experts.
 #
 # Measured, Qwen3-30B-A3B on 1x H200 (E = 128, top_k = 8, 48 MoE layers, TILE_S
-# = 128): autobench run 20261122181740 (fused aligner, with three other decode
-# fixes) against run 20261122162237 (4-stage aligner). Planner D per recording
+# = 128): (fused aligner, with three other decode
+# fixes) against (4-stage aligner). Planner D per recording
 # (server_tnd.log), step time in ms:
 #
 #   rows  numel  tiles   D before  D after   change

@@ -7775,7 +7775,7 @@ class _LaneFamily:
         # (`gpu_timing.gpu_ms`, `reached = e0.query()`), so each rank replays a
         # different number of times and the rank that replays more waits in the
         # DeepGEMM NVLink barrier until it times out. Seen 2026-11-28 on 2x B200
-        # (run 20261128151709, rank 0 at (128, 65536): "NVLink barrier timeout",
+        # (rank 0 at (128, 65536): "NVLink barrier timeout"
         # then CUDA "unspecified launch failure"). The planner prices an unpriced
         # size from its neighbours (`capture`), as `_SelectGraphs.measure` does off
         # the convoy only.

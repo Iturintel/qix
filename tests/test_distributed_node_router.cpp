@@ -1928,7 +1928,7 @@ TEST(NodeRouterLoadProxy, AStatsLineEveryTenSecondsWhileProbesAreQuiet) {
 
 // F0.2: a copy that ACCEPTS the probe and does not answer is saturated, not dead. The
 // engine serves /health from the same worker pool as the streams, so a full pool looks
-// exactly like this. Run 20261126225657 marked both copies DOWN 437 times this way and
+// exactly like this. marked both copies DOWN 437 times this way and
 // re-routed 601 sessions to a copy whose KV did not hold them.
 TEST(NodeRouterProbe, AStalledProbeIsNotADeadCopy) {
   FakeCopy a("a"), b("b");
@@ -2118,7 +2118,7 @@ TEST(NodeRouterGate, FourCopiesOneUpIsNotReadyThenConversationsSpreadEvenly) {
                      /*start_unverified=*/true);
   p.arm_ready_gate(1800.0, 0.0);
   EXPECT_FALSE(p.ready());
-  p.mark_alive(3); // the first copy up, as in run 20261117223254
+  p.mark_alive(3); // the first copy up, as in
   EXPECT_FALSE(p.check_ready(6.0));
   EXPECT_EQ(p.readiness_text(6.0),
             "1 of 4 copies up; waiting for copies 0,1,2; start-up deadline in 1794 s");
@@ -2689,7 +2689,7 @@ TEST(NodeRouterBurst, FiveHundredTwelveStreamsAfter128KeepAliveOnesAreAllServed)
   EXPECT_EQ(h["live"].get<int>(), kCopies) << "a copy was marked down during the burst";
 }
 
-// The router out of descriptors (autobench run 20261122021257: 4x B300, 512 sessions, a 1,024
+// The router out of descriptors (4x B300, 512 sessions, a 1,024
 // soft limit). socket() fails with EMFILE, which cpp-httplib reports as Error::Connection, the
 // error a dead copy gives. Before the fix every such forward marked its copy DOWN, all copies went
 // DOWN together and the router answered 502 `none-live`. Now the copies stay live, the forward

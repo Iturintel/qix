@@ -5,7 +5,7 @@
 layer for the softmax scorer (softmax, topk, sum, add eps, divide, scale, dtype cast, int32
 cast) and about 10 for sigmoid / sqrtsoftplus (bias cast and add, topk, gather on top).
 Qwen3-30B-A3B decode on 1x H200 pays 9.0 ms of fixed per-step cost from about 50 kernels per
-layer (autobench run 20261122162237, `server_tnd.log:196`); vLLM runs the same tail as one
+layer (`server_tnd.log:196`); vLLM runs the same tail as one
 ``topk_softmax`` op. `router_topk` runs it as one launch per layer, after the router GEMM.
 
 One program owns one token row. It loads the row's ``E`` logits into registers, scores them,

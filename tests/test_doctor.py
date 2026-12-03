@@ -1,0 +1,220 @@
+"""qix-doctor judges a machine from facts, so each test fakes one machine and reads the verdicts.
+
+No GPU, torch or CUDA is needed: the module is loaded from its file, and the
+facts it would read from NVML, nvidia-smi and package metadata are written here.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+GIB = 1 << 30
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("qix_doctor", ROOT / "python/qix_doctor.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["qix_doctor"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+doctor = _load()
+
+ABI = {"torch_version": "2.8.0", "cuda": "12.8", "cuda_build": "12.9", "cuda_archs": "80;89;90;100;103"}
+
+
+def healthy(**over):
+    f = doctor.Facts(
+        system="Linux", machine="x86_64", glibc=(2, 35), python=(3, 12, 3),
+        gpus=[doctor.Gpu("NVIDIA B200", (10, 0), 180 * GIB)] * 2, driver_version="580.95.05",
+        abi=dict(ABI), packages={"torch": "2.8.0+cu128", "flashinfer-python": "0.6.13"},
+        nvcc="/usr/local/cuda/bin/nvcc", nvcc_release="12.9", shm_bytes=64 * GIB,
+        disks=[("HF_HOME", "/data/hf", 900 * GIB)],
+    )
+    for k, v in over.items():
+        setattr(f, k, v)
+    return f
+
+
+def by_name(checks):
+    return {c.name: c for c in checks}
+
+
+def test_a_healthy_b200_node_passes_every_check():
+    checks = doctor.run_checks(healthy())
+    assert [c.name for c in checks if c.status != doctor.PASS] == []
+    assert doctor.exit_code(checks) == 0
+    assert by_name(checks)["GPUs"].detail == "2 x NVIDIA B200 (10.0, 180.0 GiB)"   # identical GPUs collapse
+
+
+def test_a_broken_machine_fails_each_check_with_its_fix():
+    f = healthy(
+        gpus=[doctor.Gpu("Tesla T4", (7, 5), 15 * GIB), doctor.Gpu("Tesla T4", (7, 5), 15 * GIB)],
+        driver_version="550.54.15", packages={"torch": "2.11.0+cu130"}, nvcc=None, nvcc_release=None,
+        shm_bytes=64 << 20, glibc=(2, 17), engine_error="ImportError: undefined symbol",
+    )
+    c = by_name(doctor.run_checks(f))
+    assert c["NVIDIA driver"].status == doctor.FAIL and "570" in c["NVIDIA driver"].fix
+    assert c["GPUs"].status == doctor.FAIL and "7.5" in c["GPUs"].detail and "T4" in c["GPUs"].detail
+    assert c["torch"].status == doctor.FAIL and "torch==2.8.0" in c["torch"].fix
+    assert c["FlashInfer"].status == doctor.FAIL          # a CUDA build without FlashInfer cannot decode
+    assert c["nvcc"].status == doctor.WARN                 # a warning, never a failure
+    assert c["/dev/shm"].status == doctor.WARN and "--ipc=host" in c["/dev/shm"].fix
+    assert c["glibc"].status == doctor.FAIL
+    assert c["engine modules"].status == doctor.FAIL
+    assert "cmake --install" in c["engine modules"].fix and "pip" not in c["engine modules"].fix   # no pip dist owns tnd
+    f.packages["tnd-dist"] = "iturai-qix"
+    assert "pip install --force-reinstall iturai-qix" in by_name(doctor.run_checks(f))["engine modules"].fix
+    assert doctor.exit_code(c.values()) == 1
+
+
+def test_driver_at_the_runtime_floor_passes_whatever_compiled_the_kernels():
+    """cuda_build 12.9 sets no driver floor: none is measured, and minor-version compatibility loads its cubins."""
+    c = by_name(doctor.run_checks(healthy(driver_version="570.86.15")))
+    assert c["NVIDIA driver"].status == doctor.PASS
+
+
+def test_machines_without_an_nvidia_gpu_are_refused_plainly():
+    mac = by_name(doctor.run_checks(healthy(system="Darwin", machine="arm64", gpus=[], driver_version=None)))
+    assert mac["OS and CPU"].status == doctor.FAIL and "Mac" in mac["OS and CPU"].detail
+    assert "Apple" in mac["GPUs"].detail
+    amd = by_name(doctor.run_checks(healthy(gpus=[], driver_version=None, amd_gpu=True)))
+    assert "AMD" in amd["GPUs"].detail
+    box = by_name(doctor.run_checks(healthy(gpus=[], driver_version=None, in_container=True)))
+    assert "--gpus all" in box["NVIDIA driver"].fix
+
+
+def test_b300_follows_the_install_time_arch_rule():
+    f = healthy(gpus=[doctor.Gpu("NVIDIA B300", (10, 3), 270 * GIB)])
+    for archs in ("80;89;90;100", "80;90;100f", "70;75;80;86;89;90;100"):   # plain sm_100 ran on two B300s
+        f.abi["cuda_archs"] = archs
+        assert by_name(doctor.run_checks(f))["GPUs"].status == doctor.PASS, archs
+    f.abi["cuda_archs"] = "90a;100a"                      # an arch-specific image is exact
+    c = by_name(doctor.run_checks(f))["GPUs"]
+    assert c.status == doctor.FAIL and "10.3" in c.fix and "CUDA 12.9" in c.fix
+
+
+def test_an_uncovered_gpu_names_its_own_capability_in_the_fix():
+    f = healthy(gpus=[doctor.Gpu("NVIDIA L40S", (8, 9), 45 * GIB)])
+    f.abi["cuda_archs"] = "90a;100a"
+    c = by_name(doctor.run_checks(f))["GPUs"]
+    assert c.status == doctor.FAIL and "CUDAARCHS including 8.9" in c.fix and "12.9" not in c.fix
+
+
+def test_kernels_the_server_cannot_load_fail_and_a_missing_c_toolchain_warns():
+    """The engine's start-up verdict on FlashInfer's kernels is the doctor's; no startup_check means no row."""
+    assert "FlashInfer kernels" not in by_name(doctor.run_checks(healthy()))
+    refuse = ["auto-config: flashinfer kernels = no prebuilt FlashInfer kernels (flashinfer-jit-cache is not "
+              "installed) and no CUDA compiler (nvcc), so FlashInfer cannot load its attention kernels.\n    To start"]
+    c = by_name(doctor.run_checks(healthy(kernels=("fail", refuse), nvcc=None)))
+    assert c["FlashInfer kernels"].status == doctor.FAIL
+    assert "python -m tnd.flashinfer_toolchain prebuilt" in c["FlashInfer kernels"].fix
+    assert "prebuilt kernels" in c["nvcc"].fix and c["nvcc"].status == doctor.WARN
+    triton_only = ["auto-config: triton = no C compiler", "auto-config: flashinfer kernels = prebuilt where "
+                   "installed; nvcc /usr/local/cuda/bin/nvcc compiles the rest"]
+    c = by_name(doctor.run_checks(healthy(kernels=("warn", triton_only), cc=None, python_h=False)))
+    assert c["FlashInfer kernels"].status == doctor.PASS
+    assert c["C toolchain"].status == doctor.WARN and "Python.h" in c["C toolchain"].detail
+    assert doctor.exit_code(c.values()) == 0
+
+
+def _activate_fn(name):
+    """arch_covers as scripts/deb/tnd-abi-activate defines it in its embedded Python."""
+    src = (ROOT / "scripts/deb/tnd-abi-activate").read_text(encoding="utf-8")
+    m = re.search(rf"^def {name}\(.*?(?=^\S)", src, re.S | re.M)
+    assert m, f"{name} not found in tnd-abi-activate"
+    ns = {"re": re}
+    exec(m.group(0), ns)  # noqa: S102 - trusted repo source
+    return ns[name]
+
+
+def test_arch_rule_matches_the_install_time_selector():
+    """The doctor and tnd-abi-activate must agree on what a kernel image covers, or the doctor fails a GPU the
+    installed variant was selected for (or passes one it was not)."""
+    act = _activate_fn("arch_covers")
+    for tok in ["80", "86", "89", "90", "90a", "100", "100a", "100f", "103", "103a", "120", "120f"]:
+        for cap in [(8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0), (12, 1)]:
+            assert doctor.build_covers(tok, cap) == act(tok, cap), (tok, cap)
+
+
+def test_model_size_counts_only_on_the_disk_that_holds_the_weights():
+    hub = (640 * GIB, "safetensors index on the Hub")
+    two = [("HF_HOME", "/data/hf/hub", 2000 * GIB), ("QIX_CACHE_DIR", "/home/u/.cache/qix", 100 * GIB)]
+    c = by_name(doctor.run_checks(healthy(disks=two), "org/big", hub))
+    assert c["disk (HF_HOME)"].status == doctor.PASS and c["disk (QIX_CACHE_DIR)"].status == doctor.PASS
+    small = [("HF_HUB_CACHE", "/data/hub", 300 * GIB), ("QIX_CACHE_DIR", "/home/u/.cache/qix", 100 * GIB)]
+    c = by_name(doctor.run_checks(healthy(disks=small), "org/big", hub))
+    assert c["disk (HF_HUB_CACHE)"].status == doctor.FAIL and "640.0 GiB" in c["disk (HF_HUB_CACHE)"].detail
+    assert c["disk (QIX_CACHE_DIR)"].status == doctor.PASS
+    c = by_name(doctor.run_checks(healthy(disks=small), "org/big", hub, weights_cached=True))
+    assert c["disk (HF_HUB_CACHE)"].status == doctor.PASS        # already downloaded: no space needed
+    shared = [("HF_HOME, QIX_CACHE_DIR", "/a and /b", 300 * GIB)]
+    assert by_name(doctor.run_checks(healthy(disks=shared), "org/big", hub))["disk (HF_HOME, QIX_CACHE_DIR)"].status \
+        == doctor.FAIL
+
+
+def test_hub_cache_rows_and_cached_weights(tmp_path):
+    assert doctor.cache_dirs({"HF_HOME": "/h", "XDG_CACHE_HOME": "/x"}) == [("HF_HOME", "/h/hub"), ("QIX_CACHE_DIR", "/x/qix")]
+    assert doctor.cache_dirs({"HF_HOME": "/h", "HF_HUB_CACHE": "/w", "QIX_CACHE_DIR": "/q"}) == [
+        ("HF_HUB_CACHE", "/w"), ("QIX_CACHE_DIR", "/q")]
+    index = tmp_path / "index.json"
+    index.write_text(json.dumps({"weight_map": {"a": "m-1.safetensors", "b": "m-2.safetensors"}}))
+    have = {"model.safetensors.index.json": str(index), "m-1.safetensors": "/c/m-1"}
+
+    def lookup(repo, name):                                       # try_to_load_from_cache's shape
+        return have.get(name)
+
+    assert doctor.hub_weights_cached("org/m", lookup) is False
+    have["m-2.safetensors"] = "/c/m-2"
+    assert doctor.hub_weights_cached("org/m", lookup) is True
+
+
+def test_model_size_from_a_local_index_against_gpu_memory(tmp_path):
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": 400 * GIB}}))
+    size = doctor.local_weights_bytes(str(tmp_path))
+    assert size == (400 * GIB, "safetensors index")
+    c = by_name(doctor.run_checks(healthy(), str(tmp_path), size))   # 2 x 180 GiB < 400 GiB
+    assert c["model"].status == doctor.FAIL and "--dry-run" in c["model"].fix
+    hub = doctor.hub_weights_bytes("org/m", fetch=lambda repo: {"siblings": [
+        {"rfilename": "a.safetensors", "size": 10 * GIB}, {"rfilename": "README.md", "size": 5}]})
+    assert hub[0] == 10 * GIB
+    c = by_name(doctor.run_checks(healthy(), "org/m", hub))
+    assert c["model"].status == doctor.PASS
+
+
+def test_the_installed_entry_runs_with_numpy_torch_and_triton_unimportable():
+    """The doctor must work on a broken machine. This imports the module the console script and the CMake wrapper
+    run (`qix_doctor:main`, `-m qix_doctor`), so it fails if the doctor imports `tnd` (tnd/__init__.py loads numpy,
+    the engine and the Triton probe) anywhere but the engine check."""
+    code = (
+        "import sys\n"
+        "for m in ('numpy', 'torch', 'triton', 'flashinfer'): sys.modules[m] = None\n"
+        f"sys.path.insert(0, {str(ROOT / 'python')!r})\n"
+        "import qix_doctor\n"
+        "rc = qix_doctor.main(['--json'])\n"
+        "assert sys.modules['torch'] is None and sys.modules['numpy'] is None\n"
+        "sys.exit(rc)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert out.returncode in (0, 1), out.stderr
+    rows = json.loads(out.stdout)
+    assert {r["status"] for r in rows} <= {"PASS", "WARN", "FAIL"}
+    assert all(set(r) == {"name", "status", "detail", "fix"} for r in rows)
+
+
+def test_every_install_path_gives_the_command():
+    """pip (console script), CMake install (shell wrapper) and the sdist all carry qix-doctor."""
+    text = (ROOT / "pyproject.toml").read_text()
+    assert 'qix-doctor = "qix_doctor:main"' in text.split("[project.scripts]", 1)[1]
+    assert 'ENGINE_MODULES = ("qix_doctor",)' in (ROOT / "setup.py").read_text()
+    assert "python/qix_doctor.py DESTINATION ${PYTHON_SITE_PACKAGES}" in (ROOT / "CMakeLists.txt").read_text()
+    assert "include scripts/qix-doctor.in" in (ROOT / "MANIFEST.in").read_text()
+    assert "scripts/qix-doctor.in" in (ROOT / "CMakeLists.txt").read_text()
+    assert "-m qix_doctor" in (ROOT / "scripts/qix-doctor.in").read_text()

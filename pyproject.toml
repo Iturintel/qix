@@ -1,6 +1,6 @@
 # The `iturai-qix` engine wheel: the `tnd` package and its C++ modules.
 # setup.py drives CMake and copies the built .so files into tnd/ (see its docstring).
-# Plan: docs/python_engine/plans/plan-2026-11-28-engine-wheel.md.
+# Plan
 
 [build-system]
 requires = [
@@ -13,19 +13,18 @@ requires = [
 build-backend = "setuptools.build_meta"
 
 [project]
-# D46 §10 D3: the distribution is `iturai-qix` (final pending trademark, Q11);
-# the import name stays `tnd`.
+# The distribution is `iturai-qix`; the import name stays `tnd`.
 name = "iturai-qix"
 # `dependencies` is dynamic: setup.py `dependencies` writes the list, because a
 # CUDA wheel requires the exact torch its libtnd_paged_cuda.so was linked to and
 # a host-only wheel takes any torch.
 dynamic = ["version", "dependencies"]
-description = "TensorNativeDriver: a C++-first paged-attention inference engine"
+description = "qix: a quick inference engine. Tunes itself to your GPU, layer by layer."
 readme = "README.md"
 requires-python = ">=3.10"
 # Every third-party module the `from tnd import LLM` and `python -m tnd.serve`
 # paths import, found by installing the wheel into a fresh venv and running
-# them (plan-2026-11-28-engine-wheel.md §4, W5), not by guessing:
+# them, not by guessing
 #   numpy            tnd/engine.py at module scope; `import tnd.serve`
 #   torch            every model path (tnd/config.py, tnd/llm.py, ...)
 #   transformers     tnd/llm.py:34 at module scope (AutoConfig); model_loader.py,
@@ -53,6 +52,17 @@ requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 
+# Python commands pip puts in the environment's bin. The C++ launchers (tnd-serve,
+# tnd-node-router) are wheel scripts instead (setup.py StageLaunchers).
+#   qix-doctor  checks the machine (OS, driver, GPUs, torch, FlashInfer, nvcc,
+#               /dev/shm, disk, a model's size) and names the fix; python/qix_doctor.py,
+#               a top-level module so it runs without tnd/__init__.py
+# `qix` (python/tnd/cli.py): run, serve, plan, doctor and models, with model short names
+# (python/tnd/model_aliases.json). pip writes <venv>/bin/qix from this entry.
+[project.scripts]
+qix = "tnd.cli:main"
+qix-doctor = "qix_doctor:main"
+
 # Paths that import a package only when the feature is used, each behind an
 # ImportError that names the package:
 #   cuda     FlashInfer decode/prefill (tnd/_ep_runner.py, serve.py); floor from
@@ -61,8 +71,15 @@ license-files = ["LICENSE"]
 #   metrics  the Prometheus endpoint, tnd/observability/metrics_collector.py
 #   profiles a sampling profile, tnd/sampling_profiles.py:load_registry (PyYAML;
 #            transformers already installs it)
+
 [project.optional-dependencies]
 cuda = ["flashinfer-python>=0.6.13"]
 grammar = ["xgrammar"]
 metrics = ["prometheus_client"]
 profiles = ["pyyaml"]
+
+[project.urls]
+Homepage = "https://github.com/Iturintel/qix"
+Documentation = "https://iturintel.github.io/qix/"
+Source = "https://github.com/Iturintel/qix"
+Issues = "https://github.com/Iturintel/qix/issues"

@@ -37,6 +37,8 @@ nav:
   - Home: index.md
   - Get started:
       - Installation: installation.md
+      - Linux packages (apt, dnf): linux-packages.md
+      - Check a machine: doctor.md
       - Quickstart: quickstart.md
       - Build from source: build-from-source.md
   - Serve:

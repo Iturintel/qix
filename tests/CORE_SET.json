@@ -164,6 +164,21 @@
       ]
     },
     {
+      "name": "qix_settings",
+      "owns": [
+        "csrc/serve_auto/qix_settings.*",
+        "python/tnd/qix_settings.py"
+      ],
+      "binary": "tnd_serve_auto_tests",
+      "gtest": [
+        "QixSettings.FlagBeatsEnv",
+        "ServeAutoBinary.QixSettingsAndHfVariablesReachEveryRank"
+      ],
+      "pytest": [
+        "tests/test_qix_settings.py"
+      ]
+    },
+    {
       "name": "node_router_mesh",
       "owns": [
         "csrc/distributed/node_router*",
@@ -291,6 +306,19 @@
       "pytest": [
         "tests/test_v4_arena_offset_types.py",
         "tests/test_v4_served_key_cover.py"
+      ]
+    },
+    {
+      "name": "qix_cli",
+      "owns": [
+        "python/tnd/cli.py",
+        "python/tnd/model_aliases.json",
+        "scripts/qix.in"
+      ],
+      "binary": null,
+      "gtest": [],
+      "pytest": [
+        "tests/test_qix_cli.py"
       ]
     }
   ]

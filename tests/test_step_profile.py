@@ -975,7 +975,7 @@ if __name__ == "__main__":
 
 
 class ThreadCpuSumsTicksByThreadName(unittest.TestCase):
-    """`thread_cpu` reads /proc/self/task/<tid>/stat; run 20261124104741 was throttled in 73 % of CFS periods with no line saying
+    """`thread_cpu` reads /proc/self/task/<tid>/stat; was throttled in 73 % of CFS periods with no line saying
     which thread used the CPU."""
 
     @staticmethod

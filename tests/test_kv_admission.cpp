@@ -1170,7 +1170,7 @@ TEST(StaleStart, WaitingRequestStartIsRedone) {
 // 280), waits. Each step a new first request of S's slot arrives (S's 80
 // tokens of system prompt and header + 200 new: hit 80). Fair admission on:
 // O is older and both hits are under half the prompt, so O goes first. Off:
-// LPM puts every 80-hit ahead of O, the defect of run 20261122140255.
+// LPM puts every 80-hit ahead of O, the defect of.
 // F3.5: under the convoy, fair admission is priced by the GROUP's round period,
 // never by this rank's local gap (the ranks rendezvous, so a local gap prices one
 // rank's compute), and it stays off until the layout table turns it on.
@@ -1228,7 +1228,7 @@ TEST(FairAdmission, OlderFirstTurnIsNotPassedByLongerSharedHits) {
     }
 }
 
-// A closed loop whose sessions do not end inside the run (run 20261122230129,
+// A closed loop whose sessions do not end inside the run
 // gpt-oss, 120k-token sessions: 9 of 32 slots got no answer in 1,800 s). Zero
 // think time: each conversation's next turn is queued the step its reply
 // finishes. Pool 40 blocks, 8 conversations of 160 tokens growing 12 a turn,

@@ -1,10 +1,8 @@
 qix
 
-DRAFT. This tree has no LICENSE file yet, so this notice states no terms
-for qix's own code. It credits the third-party code that qix carries in
-its source tree or compiles into its binaries, each with its licence.
-The rows are taken from docs/delivery/third-party-inventory.json
-(2026-11-29). Counsel has not read that inventory.
+qix is licensed under the Apache License 2.0; see LICENSE. This notice
+credits the third-party code that qix carries in its source tree or
+compiles into its binaries, each with its licence.
 
 ===============================================================================
 1. Third-party code in this source tree
