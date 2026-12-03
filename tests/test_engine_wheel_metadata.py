@@ -57,7 +57,8 @@ def test_distribution_name_and_dynamic_version(pyproject):
 def test_dependencies_follow_the_build(setup_module):
     """A host-only wheel links no torch and takes any. A CUDA wheel carries
     libtnd_paged_cuda.so, which loads against one torch release, so it requires
-    that release and FlashInfer. Nothing is pinned from above."""
+    that release and FlashInfer. Only FlashInfer is capped from above: at the newest
+    release with prebuilt cu128 kernels (setup.py CUDA_DEPENDENCIES, 2026-12-03)."""
     host = setup_module.dependencies(cuda=False, torch=("2.8.0", "12.8"))
     assert "torch" in host and not any(d.startswith("flashinfer") for d in host)
     cuda = setup_module.dependencies(cuda=True, torch=("2.8.0", "12.8"))
@@ -66,7 +67,8 @@ def test_dependencies_follow_the_build(setup_module):
     # nvcc but no torch in the build environment: CMake fails that build, and
     # the metadata step before it must not invent a pin.
     assert setup_module.dependencies(cuda=True, torch=None) == host
-    assert not any("<" in d for d in host + cuda)
+    assert not any("<" in d for d in host)
+    assert [d for d in cuda if "<" in d] == ["flashinfer-python>=0.6.13,<0.6.18"]
     assert setup_module.abi_cmake_args(("2.8.0", "12.8")) == [
         "-DTND_ABI_TORCH_VERSION=2.8.0", "-DTND_ABI_CUDA=12.8", "-DTND_ABI_KEY=cu128-torch2.8",
     ]
