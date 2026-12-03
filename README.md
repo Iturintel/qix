@@ -1,8 +1,18 @@
 <p align="center">
-  <img alt="qix: Faster than vLLM. Simpler than Ollama. By IturAI." src="docs/assets/logo/qix-banner.png" width="100%">
+  <img alt="qix: Faster than vLLM. Simpler than Ollama. By IturAI." src="https://raw.githubusercontent.com/Iturintel/qix/main/docs/assets/logo/qix-banner.png" width="100%">
 </p>
 
-<p align="center"><a href="https://github.com/Iturintel/qix/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/Iturintel/qix/actions/workflows/ci.yml/badge.svg"></a></p>
+<p align="center">
+  <a href="https://pypi.org/project/iturai-qix/"><img alt="PyPI" src="https://img.shields.io/pypi/v/iturai-qix?label=pypi"></a>
+  <a href="https://pypi.org/project/iturai-qix/#files"><img alt="Python 3.10 | 3.12" src="https://img.shields.io/badge/python-3.10%20%7C%203.12-blue"></a>
+  <a href="https://pypistats.org/packages/iturai-qix"><img alt="downloads" src="https://img.shields.io/pypi/dm/iturai-qix"></a>
+  <a href="https://github.com/Iturintel/qix/releases"><img alt="release" src="https://img.shields.io/github/v/release/Iturintel/qix"></a>
+  <a href="https://github.com/Iturintel/qix/blob/main/LICENSE"><img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <a href="https://github.com/Iturintel/qix/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/Iturintel/qix/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://iturintel.github.io/qix/"><img alt="docs" src="https://github.com/Iturintel/qix/actions/workflows/pages.yml/badge.svg"></a>
+  <a href="https://github.com/Iturintel/qix#models-and-gpus"><img alt="GPUs: Ampere, Ada, Hopper, Blackwell" src="https://img.shields.io/badge/GPU-Ampere%20%7C%20Ada%20%7C%20Hopper%20%7C%20Blackwell-76B900?logo=nvidia&logoColor=white"></a>
+  <a href="https://github.com/Iturintel/qix#quickstart"><img alt="OpenAI-compatible API" src="https://img.shields.io/badge/API-OpenAI--compatible-412991"></a>
+</p>
 
 **qix** tunes itself to your GPU, layer by layer. One command, `qix-serve`, reads your GPUs and the checkpoint,
 then picks the parallel layout, sizes the KV cache, captures CUDA graphs and chooses each layer's kernels for that
@@ -13,7 +23,7 @@ HTTP API.
 
 [Benchmarks](#benchmarks) · [Install](#install) · [Quickstart](#quickstart) · [Models and GPUs](#models-and-gpus) · [How it works](#how-it-works) · [Documentation](#documentation) · [Contributing](#contributing)
 
-> **Status.** Early open-source release, licensed under the [Apache License 2.0](LICENSE). Each serving rule names
+> **Status.** Early open-source release, licensed under the [Apache License 2.0](https://github.com/Iturintel/qix/blob/main/LICENSE). Each serving rule names
 > the measurement behind it, or says `UNMEASURED`.
 
 
@@ -35,12 +45,12 @@ vLLM 0.30.0 and SGLang 0.5.23 ran on the same node, with the same prompts, in on
 
 <table>
   <tr>
-    <td width="50%"><img alt="Throughput per GPU at 120 concurrent requests: qix 225,921 tok/s/GPU, vLLM 156,642, SGLang 152,137" src="docs/assets/benchmarks/v4-flash-4xb300-c120-throughput.png"></td>
-    <td width="50%"><img alt="TPM per GPU, TTFT and ITL at 120 concurrent requests: qix 13.6M, vLLM 9.4M, SGLang 9.1M tokens/min/GPU" src="docs/assets/benchmarks/v4-flash-4xb300-c120-latency.png"></td>
+    <td width="50%"><img alt="Throughput per GPU at 120 concurrent requests: qix 225,921 tok/s/GPU, vLLM 156,642, SGLang 152,137" src="https://raw.githubusercontent.com/Iturintel/qix/main/docs/assets/benchmarks/v4-flash-4xb300-c120-throughput.png"></td>
+    <td width="50%"><img alt="TPM per GPU, TTFT and ITL at 120 concurrent requests: qix 13.6M, vLLM 9.4M, SGLang 9.1M tokens/min/GPU" src="https://raw.githubusercontent.com/Iturintel/qix/main/docs/assets/benchmarks/v4-flash-4xb300-c120-latency.png"></td>
   </tr>
 </table>
 
-More runs, and the two scripts to measure your own server: [benchmarks/](benchmarks/README.md).
+More runs, and the two scripts to measure your own server: [benchmarks/](https://github.com/Iturintel/qix/blob/main/benchmarks/README.md).
 
 ## Install
 
@@ -56,8 +66,8 @@ uv pip install iturai-qix          # or: pip install iturai-qix
 ```
 
 The wheel installs `qix-serve` and pulls the exact `torch` release it was built against. To build from source
-instead, see [docs/user/build-from-source.md](docs/user/build-from-source.md). The full install guide, with a
-table of common problems, is [docs/user/installation.md](docs/user/installation.md).
+instead, see [docs/user/build-from-source.md](https://github.com/Iturintel/qix/blob/main/docs/user/build-from-source.md). The full install guide, with a
+table of common problems, is [docs/user/installation.md](https://github.com/Iturintel/qix/blob/main/docs/user/installation.md).
 
 ## Quickstart
 
@@ -75,8 +85,8 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
 
 To plan for a node you do not have, add `--assume-node <family>x<count>`, for example `b300x8`. The families are
 `h100`, `h200`, `b200` and `b300`. The server has no authentication and no TLS. Keep it on a trusted network
-([docs/user/trusted-network.md](docs/user/trusted-network.md)). The quickstart with the start-up log explained is
-[docs/user/quickstart.md](docs/user/quickstart.md).
+([docs/user/trusted-network.md](https://github.com/Iturintel/qix/blob/main/docs/user/trusted-network.md)). The quickstart with the start-up log explained is
+[docs/user/quickstart.md](https://github.com/Iturintel/qix/blob/main/docs/user/quickstart.md).
 
 ## Models and GPUs
 
@@ -93,7 +103,7 @@ To plan for a node you do not have, add `--assume-node <family>x<count>`, for ex
 
 GPUs: Ampere (A100, A10), Ada (L4, L40S), Hopper (H100, H200), Blackwell (B200) and Blackwell Ultra (B300). An
 architecture outside the table, AWQ and NVFP4 are refused at start, with the reason. The list per architecture,
-and the layout `qix-serve` picks on each node, is in [docs/user/supported-models.md](docs/user/supported-models.md).
+and the layout `qix-serve` picks on each node, is in [docs/user/supported-models.md](https://github.com/Iturintel/qix/blob/main/docs/user/supported-models.md).
 
 ## How it works
 
@@ -109,28 +119,28 @@ flowchart LR
   serving profile (`csrc/serve_auto/profiles/`), sizes the KV pool from free memory, captures CUDA graphs and times
   kernel variants. It prints every value it chose on `auto-config:` lines.
 - Configuration: any engine flag overrides a derived value, and the log says so. See
-  [docs/user/configuration.md](docs/user/configuration.md).
+  [docs/user/configuration.md](https://github.com/Iturintel/qix/blob/main/docs/user/configuration.md).
 - Plugins: a shared library can supply admission, events, the model source and channel security through the
-  plugin ABI in `include/tnd/plugin/`. See [docs/user/plugins.md](docs/user/plugins.md).
+  plugin ABI in `include/tnd/plugin/`. See [docs/user/plugins.md](https://github.com/Iturintel/qix/blob/main/docs/user/plugins.md).
 
 ## Documentation
 
 | Page | Covers |
 | :--- | :--- |
-| [installation](docs/user/installation.md) · [build-from-source](docs/user/build-from-source.md) | What a machine needs; the CMake build |
-| [quickstart](docs/user/quickstart.md) | One GPU, one request, the start-up log |
-| [openai-server](docs/user/openai-server.md) | Routes, request fields, streaming |
-| [configuration](docs/user/configuration.md) · [supported-models](docs/user/supported-models.md) | Derived values and flags; architectures and GPUs |
-| [operations](docs/user/operations.md) · [metrics](docs/user/metrics.md) · [trusted-network](docs/user/trusted-network.md) | Readiness, shutdown, `/metrics`, what qix listens on |
-| [plugins](docs/user/plugins.md) · [not-included](docs/user/not-included.md) | The plugin ABI; what this repository leaves out |
+| [installation](https://github.com/Iturintel/qix/blob/main/docs/user/installation.md) · [build-from-source](https://github.com/Iturintel/qix/blob/main/docs/user/build-from-source.md) | What a machine needs; the CMake build |
+| [quickstart](https://github.com/Iturintel/qix/blob/main/docs/user/quickstart.md) | One GPU, one request, the start-up log |
+| [openai-server](https://github.com/Iturintel/qix/blob/main/docs/user/openai-server.md) | Routes, request fields, streaming |
+| [configuration](https://github.com/Iturintel/qix/blob/main/docs/user/configuration.md) · [supported-models](https://github.com/Iturintel/qix/blob/main/docs/user/supported-models.md) | Derived values and flags; architectures and GPUs |
+| [operations](https://github.com/Iturintel/qix/blob/main/docs/user/operations.md) · [metrics](https://github.com/Iturintel/qix/blob/main/docs/user/metrics.md) · [trusted-network](https://github.com/Iturintel/qix/blob/main/docs/user/trusted-network.md) | Readiness, shutdown, `/metrics`, what qix listens on |
+| [plugins](https://github.com/Iturintel/qix/blob/main/docs/user/plugins.md) · [not-included](https://github.com/Iturintel/qix/blob/main/docs/user/not-included.md) | The plugin ABI; what this repository leaves out |
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md): the build, the core tests (`python3 scripts/core_set.py local --changed`),
-the pull request, and the sign-off ([DCO](DCO)). The `ci` workflow runs the same core tests and a wheel build on
-every pull request. Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+Read [CONTRIBUTING.md](https://github.com/Iturintel/qix/blob/main/CONTRIBUTING.md): the build, the core tests (`python3 scripts/core_set.py local --changed`),
+the pull request, and the sign-off ([DCO](https://github.com/Iturintel/qix/blob/main/DCO)). The `ci` workflow runs the same core tests and a wheel build on
+every pull request. Conduct: [CODE_OF_CONDUCT.md](https://github.com/Iturintel/qix/blob/main/CODE_OF_CONDUCT.md).
 
 - **A bug.** Open an issue with the output of `qix-serve --dry-run --model <model>`, `nvidia-smi -L`, and the
   `auto-config:` lines and the error from the start-up log.
-- **A vulnerability.** Do not open an issue. Report it privately as [SECURITY.md](SECURITY.md) describes.
-- **Third-party code.** [NOTICE](NOTICE) lists the code built into qix and each component's licence.
+- **A vulnerability.** Do not open an issue. Report it privately as [SECURITY.md](https://github.com/Iturintel/qix/blob/main/SECURITY.md) describes.
+- **Third-party code.** [NOTICE](https://github.com/Iturintel/qix/blob/main/NOTICE) lists the code built into qix and each component's licence.
