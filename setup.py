@@ -100,8 +100,14 @@ PROFILE_DEST = "share/tnd/serving-profiles"
 # What every wheel requires besides torch (pyproject.toml explains each one).
 BASE_DEPENDENCIES = ("numpy", "transformers>=5.12", "huggingface_hub>=1.5", "safetensors")
 # Added to a CUDA wheel: the decode and prefill attention kernels. The floor is
-# the DEB's version (scripts/deb/postinst TND_PIN_FLASHINFER).
-CUDA_DEPENDENCIES = ("flashinfer-python>=0.6.13",)
+# the DEB's version (scripts/deb/postinst TND_PIN_FLASHINFER). The ceiling is the
+# newest release with prebuilt kernels for torch 2.8.0's CUDA 12.8, so a default
+# install gets them: on 2026-12-03 https://flashinfer.ai/whl/cu128 listed
+# flashinfer-jit-cache up to 0.6.17, with none for 0.6.18, 0.6.18.post1 or 0.7.6.
+# The uncapped wheel took 0.7.6 and left a node without nvcc with no FlashInfer
+# kernels. Raise it when
+# the cu128 index carries a newer jit-cache.
+CUDA_DEPENDENCIES = ("flashinfer-python>=0.6.13,<0.6.18",)
 
 
 def engine_packages(src: Path = ROOT / PYTHON_SRC) -> list[str]:
