@@ -370,7 +370,8 @@ def clamped_swiglu(gate_up: torch.Tensor, limit: float) -> torch.Tensor:
 def kernel_available(device: torch.device) -> bool:
     """True when the sm_90 grouped MXFP4 GEMM can run on `device`.
 
-    The op is built only in a `TND_ENABLE_FP8_SM90` build and its own `TORCH_CHECK` demands compute
+    The op is built only when CMake had `-DTND_ENABLE_FP8_GEMM=ON` (which turns on
+    `TND_ENABLE_FP8_SM90` when 90 is in the arch list), and its own `TORCH_CHECK` demands compute
     capability 9 exactly, so an sm_100 card is not a fallback.
     """
     if device.type != "cuda":
@@ -391,10 +392,17 @@ def grouped_experts(x_sorted: torch.Tensor, packed: torch.Tensor, scales_sm90: t
         return moe_gemm.grouped_gemm_w4a16_sm90(x_sorted, packed, scales_sm90, offsets, n)
     if not allow_oracle:
         if x_sorted.is_cuda:
+            major, minor = torch.cuda.get_device_capability(x_sorted.device)
+            if major != 9:
+                raise RuntimeError(
+                    "gpt-oss experts need torch.ops.tnd_paged.moe_grouped_gemm_w4a16_sm90, which runs "
+                    f"on compute capability 9 (H100 / H200) only; this GPU is sm_{major}{minor}.")
             raise RuntimeError(
                 "gpt-oss experts need torch.ops.tnd_paged.moe_grouped_gemm_w4a16_sm90, which this "
-                "build or this GPU does not have. It is compiled with TND_ENABLE_FP8_SM90 and runs on "
-                "compute capability 9 (H100 / H200) only.")
+                "build does not have. The 0.1.0 wheel lacks it: upgrade the wheel. From source, it "
+                "is compiled only with -DTND_ENABLE_FP8_GEMM=ON (off by default; it turns on "
+                "TND_ENABLE_FP8_SM90 when 90 is in the CUDA arch list): "
+                "CMAKE_ARGS=-DTND_ENABLE_FP8_GEMM=ON pip install --no-build-isolation .")
         raise RuntimeError("the torch expert oracle is for tests; pass allow_oracle=True")
     return oracle_experts(x_sorted, packed, scales_sm90, offsets, n)
 
@@ -692,9 +700,9 @@ class GptOssMxFp4Residency:
         if not missing and self.device.type == "cuda":
             allocated = torch.cuda.memory_allocated(self.device)
             reserved = torch.cuda.memory_reserved(self.device)
-            logger.info(
+            logger.info(  # the 12.29 GiB
                 "gpt-oss MXFP4 experts: %d layers resident; allocator holds %.2f GiB allocated, "
-                "%.2f GiB reserved (%.2f GiB freed but held; run 20261121201411 held 12.29 GiB "
+                "%.2f GiB reserved (%.2f GiB freed but held; one run held 12.29 GiB "
                 "before the repack moved to the host)", len(self.loaded), allocated / 2**30,
                 reserved / 2**30, (reserved - allocated) / 2**30)
         if missing:

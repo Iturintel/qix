@@ -281,7 +281,13 @@ def run_server(args) -> dict:
                     delta = ""
                     choices = obj.get("choices") or []
                     if choices:
-                        delta = (choices[0].get("delta") or {}).get("content") or ""
+                        # A thinking model's reasoning arrives as
+                        # `reasoning_content` (TND, SGLang; vLLM's newer name is
+                        # `reasoning`) before any `content`. It is generated
+                        # text too, so it counts, as in vLLM's bench client.
+                        d = choices[0].get("delta") or {}
+                        delta = (d.get("content") or d.get("reasoning_content")
+                                 or d.get("reasoning") or "")
                     if delta == "":
                         # Role-only / finish-reason / usage chunk; not visible text.
                         continue
@@ -547,7 +553,13 @@ def run_server_continuous(args) -> dict:
                     choices = obj.get("choices") or []
                     delta = ""
                     if choices:
-                        delta = (choices[0].get("delta") or {}).get("content") or ""
+                        # A thinking model's reasoning arrives as
+                        # `reasoning_content` (TND, SGLang; vLLM's newer name is
+                        # `reasoning`) before any `content`. It is generated
+                        # text too, so it counts, as in vLLM's bench client.
+                        d = choices[0].get("delta") or {}
+                        delta = (d.get("content") or d.get("reasoning_content")
+                                 or d.get("reasoning") or "")
                     if delta == "":
                         continue
                     if first_t is None:

@@ -654,7 +654,7 @@ def prefill_attention(
     """
     if sink is not None:
         raise NotImplementedError(
-            "prefill_attention: sink needs plan G3b (prefill sink correction), "
+            "prefill_attention: sink needs the prefill sink correction, which is "
             "not built. Neither flash_attn_varlen_func nor SDPA applies it.")
     if num_prefills == 0:
         return torch.empty_like(query)

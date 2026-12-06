@@ -152,7 +152,8 @@ struct ChatCompletionRequest {
     nlohmann::json messages_json;
     // Chat-template controls, kept raw so the renderer can refuse a wrong type:
     // the `chat_template_kwargs` object and the top-level `reasoning_effort`
-    // (null when absent). Only the DeepSeek-V4 renderer reads them.
+    // (null when absent). The DeepSeek-V4 renderer reads both; the Jinja
+    // renderer passes chat_template_kwargs to the template as variables.
     nlohmann::json chat_template_kwargs;
     nlohmann::json reasoning_effort;
     // A non-empty `tools` array was sent. The Jinja and newline-join renderers

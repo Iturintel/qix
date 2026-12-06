@@ -49,7 +49,7 @@ class PagedAttentionEngine:
                 f"  LD_LIBRARY_PATH={os.environ.get('LD_LIBRARY_PATH', '<unset>')}\n"
                 "If the .so is missing: rebuild with "
                 "`cmake -DTND_BUILD_TESTS=ON .. && make _paged_core` and put "
-                "the build dir on PYTHONPATH (see docs/INSTALL.md step 5).\n"
+                "the build dir on PYTHONPATH (see docs/user/build-from-source.md).\n"
                 "If the .so is present: the underlying loader error is in the "
                 "chained traceback below — common causes are an ABI mismatch "
                 "(extension built for a different Python), libtnd_paged_core.so "

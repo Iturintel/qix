@@ -204,7 +204,7 @@ public:
     // tokenizer's stop set. A failure leaves the server up; a request that
     // carries a grammar is then answered 400.
     if (!loop_->grammar_refusal().empty()) {
-      std::fprintf(stderr, "[tnd] structured output OFF: %s\n",
+      std::fprintf(stderr, TND_TAG_SERVE_REQUEST "[tnd] structured output OFF: %s\n",
                    loop_->grammar_refusal().c_str());
     } else {
       try {
@@ -212,13 +212,13 @@ public:
             model_dir + "/tokenizer.json", vocab_size, tok_->stop_token_ids());
         http_->set_grammar_compiler(grammar_compiler_.get());
         std::fprintf(stderr,
-                     "[tnd] structured output ON (response_format, structured_outputs): %s; "
+                     TND_TAG_SERVE_REQUEST "[tnd] structured output ON (response_format, structured_outputs): %s; "
                      "logits width %d; one compile at a time on the HTTP worker, 1 compile "
                      "thread and an uncapped grammar cache (both UNMEASURED); compile budget = "
                      "the request's X-Request-Deadline-Ms, none without it (UNMEASURED)\n",
                      grammar_compiler_->describe().c_str(), logits_vocab_size);
       } catch (const std::exception &e) {
-        std::fprintf(stderr, "[tnd] structured output OFF: %s\n", e.what());
+        std::fprintf(stderr, TND_TAG_SERVE_REQUEST "[tnd] structured output OFF: %s\n", e.what());
       }
     }
 
@@ -333,7 +333,7 @@ public:
     // The drain cap and where it comes from, once (stop_deadlines.h).
     if (loop_->drain_supported()) {
       std::fprintf(stderr,
-                   "[tnd] shutdown drain: on SIGTERM this rank finishes in-flight requests for "
+                   TND_TAG_SERVE_LOOP "[tnd] shutdown drain: on SIGTERM this rank finishes in-flight requests for "
                    "up to %.1f s = min(supervisor %.1f s, router %.1f s) - teardown margin "
                    "%.1f s (margin UNMEASURED)\n",
                    tnd::stop::kDrainGraceCapMs / 1000.0,
@@ -341,7 +341,7 @@ public:
                    tnd::stop::kRouterStopDeadlineMs / 1000.0,
                    tnd::stop::kTeardownMarginMs / 1000.0);
     } else {
-      std::fprintf(stderr, "[tnd] shutdown drain: off under the EP convoy (ranks leave "
+      std::fprintf(stderr, TND_TAG_SERVE_LOOP "[tnd] shutdown drain: off under the EP convoy (ranks leave "
                            "together); SIGTERM aborts in-flight requests\n");
     }
 
@@ -414,6 +414,32 @@ public:
   void set_sleep_remote(bool allow) {
     if (http_)
       http_->set_sleep_remote(allow);
+  }
+
+  // --reasoning-parser: how a Jinja chat reply's `<think>` block is split into
+  // reasoning_content and content (ChatTemplate::set_reasoning_split). "auto"
+  // reads the template; "think" always splits ("qwen3" and "deepseek_r1" are
+  // vLLM's names for the same split); "none" never does. Called before serve().
+  // Returns the start-up sentence; an unknown name raises ValueError.
+  std::string set_reasoning_parser(const std::string &name) {
+    ReasoningSplit mode;
+    if (name == "auto")
+      mode = ReasoningSplit::kAuto;
+    else if (name == "think" || name == "qwen3" || name == "deepseek_r1")
+      mode = ReasoningSplit::kThink;
+    else if (name == "none")
+      mode = ReasoningSplit::kNone;
+    else
+      throw py::value_error("--reasoning-parser must be auto, think, qwen3, deepseek_r1 or none, "
+                            "not '" + name + "'");
+    std::string why = tmpl_->set_reasoning_split(mode);
+    if (tmpl_->think_split() && http_ && http_->think_tags_special())
+      why += "; OFF here: the tokenizer marks <think> or </think> special";
+    // HttpServer's constructor logged the auto choice; this line replaces it.
+    std::fprintf(stderr, "[TND-ENGAGE][core] chat reasoning split (--reasoning-parser %s, "
+                         "replaces the INIT line): %s\n",
+                 name.c_str(), why.c_str());
+    return why;
   }
 
   void set_sleep_unavailable(const std::string &reason) {
@@ -676,6 +702,9 @@ PYBIND11_MODULE(_tnd_server, m) {
       .def("set_sleep_remote", &tnd::server::Server::set_sleep_remote, py::arg("allow"),
            "Let non-loopback peers use /sleep, /wake_up and /is_sleeping "
            "(tnd.serve --sleep-remote). Default: loopback peers only; others get 403.")
+      .def("set_reasoning_parser", &tnd::server::Server::set_reasoning_parser, py::arg("name"),
+           "--reasoning-parser: auto, think (qwen3, deepseek_r1) or none. Returns the "
+           "start-up sentence.")
       .def("set_sleep_unavailable", &tnd::server::Server::set_sleep_unavailable,
            py::arg("reason"), "POST /sleep answers 501 with this reason.")
       .def("stop", &tnd::server::Server::stop,

@@ -83,11 +83,13 @@ struct ModelFacts {
   bool config_read = false;  // false: config.json could not be read
 };
 
-// One line of the startup log: what was chosen, and the evidence for it.
+// One line of the startup log: what was chosen, and why.
 struct Decision {
   std::string key;
   std::string value;
   std::string reason;
+  // The run, date and numbers behind the reason. Logged only with TND_AUTOCONFIG_EVIDENCE=1.
+  std::string evidence = {};
 };
 
 // The configuration one profile resolved for one node.
@@ -109,13 +111,14 @@ struct ServingPlan {
   std::map<std::string, std::string> env;
   std::vector<Decision> decisions;
   std::optional<std::string> refusal;
+  std::string refusal_evidence;  // the refusing rule's evidence, as Decision::evidence
 
   int gpus_used() const { return layout == "single" ? 1 : group_size * groups; }
   bool needs_group_launch() const {
     return (layout == "ep" || layout == "replicas") && gpus_used() > 1;
   }
-  void decide(std::string key, std::string value, std::string reason) {
-    decisions.push_back({std::move(key), std::move(value), std::move(reason)});
+  void decide(std::string key, std::string value, std::string reason, std::string evidence = {}) {
+    decisions.push_back({std::move(key), std::move(value), std::move(reason), std::move(evidence)});
   }
 };
 

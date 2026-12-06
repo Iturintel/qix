@@ -85,7 +85,7 @@ def test_a_value_neither_0_nor_1_stops_the_start():
 def test_the_granted_line_names_its_measurement():
     # the line names the run and what is unmeasured, not an opt-in
     assert "opt-in" not in ASYNC_SPEC_GRANTED_LINE
-    assert "2026-11-26" in ASYNC_SPEC_GRANTED_LINE and "UNMEASURED" in ASYNC_SPEC_GRANTED_LINE
+    assert "1x RTX PRO 6000" in ASYNC_SPEC_GRANTED_LINE and "UNMEASURED" in ASYNC_SPEC_GRANTED_LINE
 
 
 def test_async_loop_off_is_reported():

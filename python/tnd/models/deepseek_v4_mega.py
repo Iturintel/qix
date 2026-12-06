@@ -306,7 +306,7 @@ class MegaLayer:
 #: 1.13-1.19x at EP4 on 4x B200 (§7f). No EP8 run with the mega flags in every cell exists (§7f,
 #: "Not run"), nor any other size, so those keep TND's FFN until one is measured.
 AUTO_MEASURED_EP_WORLDS = (1, 2, 4)
-_MEGA_PLAN = "docs/models/plans/plan-2026-10-29-deepgemm-mega-kernels.md"
+_MEGA_PLAN = ""  # "; <plan path>" after the measured list, in this repository's own builds
 
 
 def auto_skip_reason(stack) -> str | None:
@@ -333,7 +333,7 @@ def auto_skip_reason(stack) -> str | None:
             return f"expert parallelism across {len(set(hosts))} hosts (Mega MoE needs one NVLink domain)"
         if world not in AUTO_MEASURED_EP_WORLDS:
             measured = ", ".join(f"EP{w}" for w in AUTO_MEASURED_EP_WORLDS if w > 1)
-            return (f"EP{world} with MegaMoE is unmeasured (measured: one GPU, {measured} on one host; "
+            return (f"EP{world} with MegaMoE is unmeasured (measured: one GPU, {measured} on one host"
                     f"{_MEGA_PLAN}); TND_V4_FFN=mega forces it")
     se0 = getattr(moe0, "experts_stacked", None)
     if se0 is None or not getattr(se0, "trtllm_layout", False):

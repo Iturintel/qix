@@ -167,6 +167,8 @@ public:
   // outlives this server's accept loop. nullptr (the default) answers every
   // request that carries a grammar with 400; a request with none is unchanged.
   void set_grammar_compiler(GrammarCompilerService *c) { grammar_compiler_ = c; }
+  // `<think>` or `</think>` is a special token: the Jinja reasoning split is off.
+  bool think_tags_special() const { return think_tags_special_; }
 
 private:
   // Structured output, on the HTTP worker thread: refuse what this server
@@ -197,6 +199,10 @@ private:
   // `content` and `analysis` as `reasoning_content` (harmony_view). Set once, at construction,
   // from the vocabulary: `<|channel|>` is one token only in a Harmony tokenizer.
   bool harmony_ = false;
+  // `<think>` or `</think>` is a special token of this tokenizer: the Jinja
+  // reasoning split (think_reply_view) is then off, as a decode that skips
+  // special tokens drops the tags it reads.
+  bool think_tags_special_ = false;
   // The model's tool format, chosen once at construction from the
   // chat template's source and the tokenizer (detect_tool_format). kNone: a
   // request with active tools is answered 400.

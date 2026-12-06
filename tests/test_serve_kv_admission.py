@@ -168,7 +168,6 @@ def test_ep_rows_carry_the_admission_switches_off_and_one_gpu_carries_none():
         assert name in LAYOUT_ENV_RULES, f"{name} has no row"
         assert env[name] == "0", name
         assert out[name].value == "0" and not out[name].operator, name
-        assert "F8.3" in out[name].reason, name
         line = next(s for s in lines if s.startswith(f"auto-config: {name} ="))
         assert line.startswith(f"auto-config: {name} = 0 (")
         assert line.endswith("b200, deepseek_v4)")
@@ -202,7 +201,6 @@ def test_b300_ep_rows_turn_the_fit_cap_and_stay_set_on():
     out = {d.name: d for d in apply_layout_env(ep, env, gpu="b300", model="deepseek_v4",
                                                log=lambda _s: None)}
     assert env["TND_KV_FIT_CAP"] == "1" and env["TND_KV_STAY_SET"] == "1"
-    assert "20261128221602" in out["TND_KV_FIT_CAP"].reason
     assert env["TND_LPM_SCHEDULING"] == "0" and env["TND_LPM_HOLD"] == "0"
     env = {}
     apply_layout_env(ep, env, gpu="b200", model="deepseek_v4", log=lambda _s: None)

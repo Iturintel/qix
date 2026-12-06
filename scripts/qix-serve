@@ -2,6 +2,9 @@
 # qix-serve: the public name of tnd-serve. It runs the same binary with the same flags, so every option, log line
 # and exit code is tnd-serve's. Written by the export (oss/public-qix-serve); installed beside tnd-serve.
 here=$(dirname "$0")
+# `qix-serve --help` prints this name, not the binary's (tnd_serve_main.cpp reads and then unsets it).
+TND_SERVE_INVOKED_AS=qix-serve
+export TND_SERVE_INVOKED_AS
 if [ -x "$here/tnd-serve" ]; then
     exec "$here/tnd-serve" "$@"
 fi

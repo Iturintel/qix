@@ -306,7 +306,7 @@ def attach_tp_group(model, group) -> int:
     if not callable(hook):
         raise RuntimeError(
             f"{type(model).__name__} has no attach_tp_group hook — the TP "
-            "forward wiring (plan T3) is not on this build. The rig refuses "
+            "forward wiring is not on this build. The rig refuses "
             "to run a model that cannot receive the group."
         )
     hook(group)

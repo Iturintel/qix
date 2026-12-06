@@ -53,8 +53,11 @@ short:
 python3 -m venv .build-venv && source .build-venv/bin/activate
 pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cu128 --extra-index-url https://pypi.org/simple
 pip install "cmake>=3.24,<4" ninja "pybind11>=2.12" "setuptools>=69" wheel numpy
-pip wheel . --no-deps --no-build-isolation -w wheels/
+CMAKE_ARGS="-DTND_ENABLE_FP8_GEMM=ON" pip wheel . --no-deps --no-build-isolation -w wheels/
 ```
+
+`CMAKE_ARGS="-DTND_ENABLE_FP8_GEMM=ON"` builds the gpt-oss expert kernel for H100 and H200, as the
+released wheel does ([build-from-source.md](build-from-source.md#build-a-wheel-with-pip-cmake_args)).
 
 The two pairs we built and served with:
 
@@ -72,12 +75,12 @@ What the wheel needs and brings:
 
 | | |
 |---|---|
-| Machine | Linux on x86_64 with glibc 2.28 or newer (the wheel's tag is `manylinux_2_28_x86_64`), an NVIDIA GPU, its driver, and a CUDA toolkit with nvcc, or FlashInfer's prebuilt kernels: `flashinfer-jit-cache` at the installed `flashinfer-python` version, from https://flashinfer.ai/whl/cu128 (the Linux packages install it). The wheel keeps `flashinfer-python` below 0.6.18, the newest release with prebuilt cu128 kernels (0.6.17 on 2026-12-03), so pip installs 0.6.17. On a machine without nvcc, add the kernels: `uv pip install "flashinfer-jit-cache==0.6.17" --index-url https://flashinfer.ai/whl/cu128` |
+| Machine | Linux on x86_64 with glibc 2.28 or newer (the wheel's tag is `manylinux_2_28_x86_64`), an NVIDIA GPU, its driver, and a CUDA toolkit with nvcc, or FlashInfer's prebuilt kernels: `flashinfer-jit-cache` at the installed `flashinfer-python` version, from https://flashinfer.ai/whl/cu128 (the Linux packages install it). The wheel keeps `flashinfer-python` below 0.6.18, the newest release with prebuilt cu128 kernels (0.6.17 on 2026-12-03), so pip installs 0.6.17. On a machine without nvcc, add the kernels: `uv pip install "flashinfer-jit-cache==0.6.17" --index-url https://flashinfer.ai/whl/cu128`. FlashInfer 0.7 is not supported yet: PyPI `iturai-qix` 0.1.0 has no cap and installs it, so pin `"flashinfer-python>=0.6.13,<0.6.18"` beside it until 0.1.1 |
 | Python | 3.10 or 3.12: one wheel file per version |
 | `torch` | `2.8.0`, installed with the wheel. The CUDA library in the wheel loads only against the `torch` release it was built with |
 | Other packages installed with it | `flashinfer-python`, `transformers`, `huggingface_hub`, `safetensors`, `numpy` |
 | GPUs it has code for | compute capability 8.0, 8.9, 9.0, 10.0 and 10.3: A100, L40S, H100 and H200, B200, B300 |
-| Size | 22.5 MB per wheel |
+| Size | 22.5 MB per wheel for 0.1.0; later wheels also carry the FP8 and gpt-oss Hopper kernels and are larger |
 
 If another `torch` is installed over the wheel's, `tnd` stops at import and names both versions
 and the fix (`pip install torch==2.8.0`). It does not fall back to a slower path.
@@ -206,7 +209,9 @@ source prints a `Skipped:` line at configure time:
 | the TensorRT plugin library | `plugins/` | no: not built | `CMakeLists.txt:2368-2379` |
 
 A tree that still holds those sources builds and installs them. [not-included.md](not-included.md)
-lists the parts that are not in the open tree.
+lists the parts that are not in the open tree. The `tnd-server` unit in this table belongs to the
+licensed package. The open edition's service is `qix`, which the Linux packages install
+([linux-packages.md](linux-packages.md)).
 
 You can also run without installing: see "Run from the build tree" on
 [build-from-source.md](build-from-source.md).

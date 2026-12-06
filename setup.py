@@ -40,10 +40,12 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import sysconfig
+from collections.abc import Mapping
 from pathlib import Path
 
 from setuptools import Extension, find_packages, setup
@@ -106,8 +108,19 @@ BASE_DEPENDENCIES = ("numpy", "transformers>=5.12", "huggingface_hub>=1.5", "saf
 # flashinfer-jit-cache up to 0.6.17, with none for 0.6.18, 0.6.18.post1 or 0.7.6.
 # The uncapped wheel took 0.7.6 and left a node without nvcc with no FlashInfer
 # kernels. Raise it when
-# the cu128 index carries a newer jit-cache.
+# the cu128 index carries a newer jit-cache, and only below 0.7 until a GPU run
+# measures 0.7.
+# pyproject.toml's `cuda` extra and qix_doctor.py repeat this range.
 CUDA_DEPENDENCIES = ("flashinfer-python>=0.6.13,<0.6.18",)
+# Added to a CUDA wheel built against a CUDA 12 torch: NVIDIA's assembler, ptxas.
+# torch 2.8.0 pins Triton 3.4.0, whose bundled ptxas 12.8 rejects sm_103a (B300),
+# so the first Triton kernel failed and the server exited (iturai-qix
+# 0.1.0 from PyPI on 1x B300, 2026-12-06). 12.9 is the first CUDA 12 release
+# whose ptxas knows sm_103a, and the last CUDA 12 minor; tnd/triton_toolchain.py
+# finds it in the environment without help. scripts/deb/tnd-cuda-env
+# --ensure-ptxas installs the same release for the DEB. No CUDA 13 torch needs
+# it: Triton 3.6 and later ship a ptxas that targets sm_103a.
+PTXAS_DEPENDENCY = {"12": "nvidia-cuda-nvcc-cu12==12.9.*"}
 
 
 def engine_packages(src: Path = ROOT / PYTHON_SRC) -> list[str]:
@@ -199,6 +212,16 @@ def cuda_compiler() -> str | None:
 def build_parallel_level() -> str:
     """CMAKE_BUILD_PARALLEL_LEVEL from the environment, else the machine's core count."""
     return os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL") or str(os.cpu_count() or 1)
+
+
+def extra_cmake_args(environ: Mapping[str, str] = os.environ) -> list[str]:
+    """Extra configure flags from CMAKE_ARGS (the name scikit-build and conda use), split like a shell.
+
+    They go last, so a flag here overrides setup.py's own. The release wheel passes
+    `-DTND_ENABLE_FP8_GEMM=ON` this way (oss/public-release.yml): without it the
+    gpt-oss expert GEMM (moe_grouped_gemm_w4a16_sm90) is not compiled.
+    """
+    return shlex.split(environ.get("CMAKE_ARGS", ""))
 
 
 def cmake_targets(cuda: bool, has_server: bool) -> list[str]:
@@ -299,10 +322,14 @@ def dependencies(cuda: bool, torch: tuple[str, str] | None) -> list[str]:
 
     A CUDA wheel carries libtnd_paged_cuda.so, which loads only against the
     torch release it was linked to, so that wheel requires exactly that release
-    and FlashInfer. A host-only wheel links no torch and takes any.
+    and FlashInfer. When that torch is a CUDA 12 build, the wheel also requires
+    a ptxas that knows the B300 (PTXAS_DEPENDENCY). A host-only wheel links no
+    torch and takes any.
     """
     if cuda and torch:
-        return sorted([*BASE_DEPENDENCIES, f"torch=={torch[0]}", *CUDA_DEPENDENCIES])
+        ptxas = PTXAS_DEPENDENCY.get((torch[1] or "").split(".")[0])
+        return sorted([*BASE_DEPENDENCIES, f"torch=={torch[0]}", *CUDA_DEPENDENCIES,
+                       *([ptxas] if ptxas else [])])
     return sorted([*BASE_DEPENDENCIES, "torch"])
 
 
@@ -395,6 +422,7 @@ class CMakeBuild(build_ext):
                 args.append(f"-DCMAKE_PREFIX_PATH={torch_prefix}")
         else:
             args.append("-DTND_DISABLE_CUDA=ON")
+        args += extra_cmake_args()
         subprocess.run(args, check=True)
 
         help_out = subprocess.run(

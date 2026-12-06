@@ -49,15 +49,15 @@
  ],
  "deepseek-ai/DeepSeek-V4-Flash @ h100x1": [
   "profile deepseek-v4-flash",
-  "auto-config: refused -- DeepSeek-V4-Flash has no working layout on Hopper (NVIDIA H100 80GB HBM3) yet: one GPU cannot hold it, and the EP route faults on Hopper (EP=8 indexer refusal, 2026-09-25; scal"
+  "auto-config: refused -- DeepSeek-V4-Flash has no working layout on Hopper (NVIDIA H100 80GB HBM3) yet: one GPU cannot hold it, and the EP route faults on Hopper. Pass the layout flags yourself to try "
  ],
  "deepseek-ai/DeepSeek-V4-Flash @ h100x4": [
   "profile deepseek-v4-flash",
-  "auto-config: refused -- DeepSeek-V4-Flash has no working layout on Hopper (NVIDIA H100 80GB HBM3) yet: one GPU cannot hold it, and the EP route faults on Hopper (EP=8 indexer refusal, 2026-09-25; scal"
+  "auto-config: refused -- DeepSeek-V4-Flash has no working layout on Hopper (NVIDIA H100 80GB HBM3) yet: one GPU cannot hold it, and the EP route faults on Hopper. Pass the layout flags yourself to try "
  ],
  "deepseek-ai/DeepSeek-V4-Flash @ h200x1": [
   "profile deepseek-v4-flash",
-  "auto-config: refused -- DeepSeek-V4-Flash has no working layout on Hopper (NVIDIA H200) yet: one GPU cannot hold it, and the EP route faults on Hopper (EP=8 indexer refusal, 2026-09-25; scaled_grouped"
+  "auto-config: refused -- DeepSeek-V4-Flash has no working layout on Hopper (NVIDIA H200) yet: one GPU cannot hold it, and the EP route faults on Hopper. Pass the layout flags yourself to try anyway."
  ],
  "deepseek-ai/DeepSeek-V4.1-Flash @ b200x4": [
   "profile deepseek-v41-flash",

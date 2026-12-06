@@ -1,5 +1,5 @@
 {
- "generator": "prompt_size from python/tnd/ep_router.py @ 2cb67e64",
+ "generator": "prompt_size from python/tnd/ep_router.py",
  "prompts": "300 rendered SWE-bench prompts, sha256 ad79f29a7fb172cfaa0c65d27619761a5a80e43171285b66da3a7456265157f1",
  "cases": [
   {

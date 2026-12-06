@@ -132,7 +132,7 @@ class ServeModel(unittest.TestCase):
 
     def test_speculative_verify_rows_are_refused(self):
         x = torch.zeros(3, dtype=torch.long)
-        with self.assertRaisesRegex(NotImplementedError, "DSpark plan D2"):
+        with self.assertRaisesRegex(NotImplementedError, r"\(DSpark drafting\) are not built"):
             self.model(x, torch.arange(3), kv_cache=types.SimpleNamespace(num_blocks=8, block_size=BS),
                        spec_verify_mask=torch.ones(1, dtype=torch.bool), num_verify=1)
 

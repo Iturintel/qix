@@ -191,7 +191,7 @@ TEST(ServeAutoV4Flash, SixB200LeaveTwoGpusIdleAndSaySo) {
 }
 
 // Since 2026-11-25 V4-Flash on 2+ B300 runs as EP groups of at most 4 ranks, like B200: on one
-// 4x B300, EP4 beat 4 replicas on 6 of 7 kit cells with the fixes of PR #1036 (tree ac5bcc6f9).
+// 4x B300, EP4 beat 4 replicas on 6 of 7 benchmark workloads with the fixes of PR #1036.
 TEST(ServeAutoV4Flash, FourB300RunOneEp4Group) {
   const auto plan = plan_for(kB300, 4);
   EXPECT_EQ(plan.layout, "ep");
@@ -214,35 +214,27 @@ TEST(ServeAutoV4Flash, OneB300IsSingleEightB300AreTwoEp4Groups) {
 }
 
 // The B300 rule's reason is what the engine logs as its justification at every start, so a figure
-// in it is a claim the project is making. It must name the measurement behind the flip (its date
-// and its cells), say that only 4x B300 is measured, and never offer the figures
-// withdrawn on 2026-11-14 ("16,806 total tok/s/GPU", from one benchmark run) as evidence.
+// in it is a claim the project is making. It must say what the flip measured and that only 4x B300
+// is measured, and neither it nor its evidence may offer the figures withdrawn on 2026-11-14
+// ("16,806 total tok/s/GPU", from one benchmark run). The runs behind it (date, cells) are its
+// evidence, logged only with TND_AUTOCONFIG_EVIDENCE=1.
 TEST(ServeAutoV4Flash, B300ReasonCitesTheFlipMeasurementAndNoWithdrawnFigure) {
   const auto plan = plan_for(kB300, 4); // find() returns a pointer into the plan: keep it alive
   const auto *d = find(plan, "layout");
   ASSERT_NE(d, nullptr);
   const std::string &r = d->reason;
-  // Named by its date and its cell count, not by a document path or a commit id: the profiles ship,
-  // and the open-source export carries no internal identifier (official-oss-integration scrub).
-  EXPECT_NE(r.find("2026-11-24"), std::string::npos);
-  EXPECT_NE(r.find("6 of 7 kit cells"), std::string::npos);
+  EXPECT_NE(r.find("6 of 7 benchmark workloads"), std::string::npos);
   EXPECT_NE(r.find("Only 4x B300 is measured"), std::string::npos);
-  for (const char *withdrawn : {"16,806", "39115492614"}) EXPECT_EQ(r.find(withdrawn), std::string::npos) << withdrawn;
+  for (const std::string *text : {&d->reason, &d->evidence})
+    for (const char *withdrawn : {"16,806", "39115492614"})
+      EXPECT_EQ(text->find(withdrawn), std::string::npos) << withdrawn;
 }
 
-TEST(ServeAutoV4Flash, B300ReasonCitesAnEvidenceSourceThatExists) {
-  const auto plan = plan_for(kB300, 4); // find() returns a pointer into the plan: keep it alive
-  const auto *d = find(plan, "layout");
-  ASSERT_NE(d, nullptr);
-  // The replicas contract baseline, which IS in the result store: cited by its figure, not its run id.
-  EXPECT_NE(d->reason.find("9,734 total tok/s/GPU at c64"), std::string::npos);
-  // And the earlier replicas-versus-EP comparison the flip replaced, by its run date.
-  EXPECT_NE(d->reason.find("2026-11-05"), std::string::npos);
-}
 
 // The dense and MoE profiles' replicas reasons quoted the same withdrawn figure as the B300 rule
-// above (16,806 total tok/s/GPU) as live evidence. `tnd-serve` logs the reason at
-// every start, so both must cite the 2026-11-05 run instead.
+// above (16,806 total tok/s/GPU) as live evidence. Both must cite the 2026-11-05
+// run instead, in their evidence: `tnd-serve` logs the reason at every start, and the evidence only
+// with TND_AUTOCONFIG_EVIDENCE=1.
 TEST(ServeAutoProfiles, ReplicasReasonsDoNotCiteWithdrawnEvidence) {
   const auto moe = resolve_plan(profiles(), node(kH100, 2), facts(kGptOss20B, "openai/gpt-oss-20b"));
   const auto dense = resolve_plan(profiles(), node(kH100, 2), facts(kQwen7B, "Qwen/Qwen2.5-7B"));
@@ -252,9 +244,12 @@ TEST(ServeAutoProfiles, ReplicasReasonsDoNotCiteWithdrawnEvidence) {
     ASSERT_EQ(plan->layout, "replicas") << plan->profile;
     const auto *d = find(*plan, "layout");
     ASSERT_NE(d, nullptr) << plan->profile;
-    EXPECT_EQ(d->reason.find("16,806"), std::string::npos) << plan->profile;
-    EXPECT_EQ(d->reason.find("39115492614"), std::string::npos) << plan->profile;
-    EXPECT_NE(d->reason.find("2026-11-05"), std::string::npos) << plan->profile;
+    for (const std::string *text : {&d->reason, &d->evidence}) {
+      EXPECT_EQ(text->find("16,806"), std::string::npos) << plan->profile;
+      EXPECT_EQ(text->find("39115492614"), std::string::npos) << plan->profile;
+    }
+    // Another model's run is evidence, not the reason.
+    EXPECT_EQ(d->reason.find("DeepSeek-V4-Flash"), std::string::npos) << plan->profile;
   }
 }
 
@@ -263,6 +258,8 @@ TEST(ServeAutoV4Flash, HopperIsRefusedWithAReason) {
   ASSERT_TRUE(plan.refusal.has_value());
   EXPECT_NE(plan.refusal->find("Hopper"), std::string::npos);
   EXPECT_NE(plan.refusal->find("NVIDIA H200"), std::string::npos);
+  // The dated faults behind it are the rule's evidence, not the refusal text.
+  EXPECT_EQ(plan.refusal->find("2026-"), std::string::npos);
 }
 
 TEST(ServeAutoV4Flash, NoGpuIsRefused) {
@@ -317,6 +314,12 @@ TEST(ServeAutoProfileFile, UnknownKeysAndMissingEvidenceAreErrors) {
                      {"rules", {{{"layout", "single"}, {"reason", "measured"}}}}};
   EXPECT_NO_THROW(ServingProfile::from_json(base, "t"));
   json bad = base;
+  bad["evidence"] = "the run";
+  bad["rules"][0]["evidence"] = "the run";
+  EXPECT_NO_THROW(ServingProfile::from_json(bad, "t"));  // "evidence" is optional text
+  bad["rules"][0]["evidence"] = 1;
+  EXPECT_THROW(ServingProfile::from_json(bad, "t"), std::runtime_error);
+  bad = base;
   bad["rulez"] = json::array();
   EXPECT_THROW(ServingProfile::from_json(bad, "t"), std::runtime_error);
   bad = base;
@@ -722,6 +725,18 @@ TEST(ServeAutoArgv, RankCommandsForTwoEpGroups) {
   EXPECT_EQ(flag_value(router.argv, "--on-dead"), std::optional<std::string>("fail"));
   EXPECT_EQ(flag_value(router.argv, "--port"), std::optional<std::string>("8000"));
   EXPECT_EQ(flag_value(router.argv, "--route-key"), std::optional<std::string>("session"));
+}
+
+// The route-key line is logged at every multi-GPU start: one public sentence per layout. The run
+// behind it is its evidence, logged only with TND_AUTOCONFIG_EVIDENCE=1.
+TEST(ServeAutoLaunch, RouteKeyReasonsCarryNoRunEvidence) {
+  for (const char *layout : {"ep", "replicas"}) {
+    const Decision d = route_key_decision(layout, nullptr);
+    EXPECT_EQ(d.value, "session") << layout;
+    for (const char *run : {"2026-", "B300", "c128", "pending"})
+      EXPECT_EQ(d.reason.find(run), std::string::npos) << layout << ": " << run;
+  }
+  EXPECT_EQ(route_key_decision("ep", "load").value, "load");
 }
 
 // A restart that reuses the log folder keeps the earlier life: on 4x B300 (2026-11-24) the
@@ -1182,6 +1197,130 @@ TEST_F(ServeAutoBinary, AnOperatorLayoutKeepsTheProfilesOneGpuSettings) {
   out = text("serve.out");
   EXPECT_EQ(out.find("--gpu-memory-utilization"), std::string::npos) << out;
   EXPECT_NE(out.find("TND_SERVE_LAYOUT=ep "), std::string::npos) << out;
+}
+
+// on 2x RTX PRO 6000, `qix-serve --layout replicas --group-size 1 --groups 2 --model
+// Qwen/Qwen3-30B-A3B` exec'd ONE process: the replicas branch of the operator plan dropped --groups,
+// so it planned 1 copy and needs_group_launch() was false. The auto-chosen replicas layout and
+// `--layout ep --group-size 2` started two processes behind tnd-node-router. Each case below is a
+// dry run on an assumed 2-GPU node; every one must print two one-GPU processes and the router.
+namespace {
+
+struct Launch {
+  std::vector<std::string> procs;  // the rank or copy command lines, in slot order
+  std::string router;              // the router's command line, empty when none was printed
+};
+
+Launch launch_lines(const std::string &out) {
+  Launch l;
+  std::istringstream in(out);
+  for (std::string line; std::getline(in, line);) {
+    if (line.find("TND_SERVE_SLOT=") != std::string::npos) l.procs.push_back(line);
+    else if (line.find("router.sh --upstreams ") != std::string::npos) l.router = line;
+  }
+  return l;
+}
+
+}  // namespace
+
+TEST_F(ServeAutoBinary, AnyTwoGpuLayoutStartsTwoProcessesBehindTheRouter) {
+  const fs::path moe = dir_ / "qwen3_30b_a3b", dense = dir_ / "qwen25_7b";
+  fs::create_directories(moe);
+  fs::create_directories(dense);
+  std::ofstream(moe / "config.json") << kQwen3_30B.dump();
+  std::ofstream(dense / "config.json") << kQwen7B.dump();
+  struct Case {
+    const char *what;
+    std::vector<std::string> flags;  // tnd-serve flags before `--`
+    fs::path model;
+    const char *layout;
+  };
+  const Case cases[] = {
+      {"explicit replicas, MoE, --group-size 1 --groups 2",
+       {"--layout", "replicas", "--group-size", "1", "--groups", "2"}, moe, "replicas"},
+      {"explicit replicas, MoE, copies as --group-size", {"--layout", "replicas", "--group-size", "2"}, moe,
+       "replicas"},
+      {"explicit replicas, MoE, copies as --groups alone", {"--layout", "replicas", "--groups", "2"}, moe,
+       "replicas"},
+      {"explicit replicas, dense", {"--layout", "replicas", "--group-size", "1", "--groups", "2"}, dense,
+       "replicas"},
+      {"explicit ep, MoE", {"--layout", "ep", "--group-size", "2"}, moe, "ep"},
+      {"auto, MoE", {}, moe, "replicas"},
+      {"auto, dense", {}, dense, "replicas"},
+  };
+  for (const auto &c : cases) {
+    std::vector<std::string> args = {"--dry-run", "--assume-node", "b200x2"};
+    args.insert(args.end(), c.flags.begin(), c.flags.end());
+    args.insert(args.end(), {"--", "--model", c.model.string()});
+    start(args, "");
+    EXPECT_EQ(wait_exit(30), kExitOk) << c.what;
+    const std::string out = text("serve.out");
+    const Launch l = launch_lines(out);
+    ASSERT_EQ(l.procs.size(), 2u) << c.what << "\n" << out;
+    for (size_t i = 0; i < l.procs.size(); ++i) {
+      const std::string &p = l.procs[i];
+      EXPECT_EQ(p.rfind("CUDA_VISIBLE_DEVICES=" + std::to_string(i) + " ", 0), 0u) << c.what << "\n" << p;
+      EXPECT_NE(p.find("TND_SERVE_SLOT=" + std::to_string(i) + " "), std::string::npos) << c.what << "\n" << p;
+      EXPECT_NE(p.find(std::string("TND_SERVE_LAYOUT=") + c.layout + " "), std::string::npos) << c.what << "\n" << p;
+      EXPECT_NE(p.find("TND_SERVE_RANKS=2 "), std::string::npos) << c.what << "\n" << p;
+      EXPECT_NE(p.find("--port " + std::to_string(18000 + i)), std::string::npos) << c.what << "\n" << p;
+    }
+    EXPECT_NE(l.router.find("--upstreams http://127.0.0.1:18000,http://127.0.0.1:18001 "), std::string::npos)
+        << c.what << "\n" << out;
+    EXPECT_NE(l.router.find(std::string("--on-dead ") + (std::string(c.layout) == "ep" ? "fail" : "reroute")),
+              std::string::npos)
+        << c.what << "\n" << out;
+    EXPECT_EQ(out.find("TND_SERVE_LAYOUT=single"), std::string::npos) << c.what << "\n" << out;
+  }
+}
+
+// Replicas copies are one GPU each: --group-size 2 --groups 2 asks for two 2-GPU copies, which no
+// launch starts. It is refused, never silently planned as 2 or 4 one-GPU copies.
+TEST_F(ServeAutoBinary, ReplicasWithBothGroupSizeAndGroupsAboveOneIsRefused) {
+  const fs::path moe = dir_ / "qwen3_30b_a3b";
+  fs::create_directories(moe);
+  std::ofstream(moe / "config.json") << kQwen3_30B.dump();
+  start({"--dry-run", "--assume-node", "b200x4", "--layout", "replicas", "--group-size", "2", "--groups", "2",
+         "--", "--model", moe.string()},
+        "");
+  EXPECT_EQ(wait_exit(30), kExitBadArgs);
+  const std::string out = text("serve.out");
+  EXPECT_NE(out.find("FATAL: --layout replicas starts one-GPU copies"), std::string::npos) << out;
+  EXPECT_TRUE(launch_lines(out).procs.empty()) << out;
+}
+
+// The resolver half of replicas with --groups N is N copies, for a MoE and a dense model.
+TEST(ServeAutoOperatorLayout, ReplicasCountsGroupsAsCopies) {
+  for (const json *cfg : {&kQwen3_30B, &kQwen7B}) {
+    const ServingPlan p = resolve_operator_layout(profiles(), node(kOther, 2), facts(*cfg, "m"), "replicas", 1, 2);
+    EXPECT_EQ(p.layout, "replicas");
+    EXPECT_EQ(p.group_size, 2);
+    EXPECT_EQ(p.groups, 1);
+    EXPECT_TRUE(p.needs_group_launch());
+    ASSERT_NE(find(p, "layout"), nullptr);
+    EXPECT_EQ(find(p, "layout")->reason, "set by --layout: 2 one-GPU copies");
+  }
+  // --group-size N alone, as before.
+  EXPECT_EQ(resolve_operator_layout(profiles(), node(kB200, 4), facts(kQwen7B, "m"), "replicas", 4, 1).group_size, 4);
+  // ep keeps its groups.
+  const ServingPlan ep = resolve_operator_layout(profiles(), node(kB200, 4), facts(kQwen3_30B, "m"), "ep", 2, 2);
+  EXPECT_EQ(ep.group_size, 2);
+  EXPECT_EQ(ep.groups, 2);
+  EXPECT_EQ(ep.gpus_used(), 4);
+}
+
+// `qix-serve --help` printed "usage: tnd-serve ...": the public alias runs this binary, so the
+// usage line takes the name from TND_SERVE_INVOKED_AS (the alias sets it), else from argv[0].
+TEST_F(ServeAutoBinary, HelpNamesTheCommandTheOperatorTyped) {
+  start({"--help"}, "");
+  EXPECT_EQ(wait_exit(10), kExitOk);
+  EXPECT_EQ(text("serve.out").rfind("usage: " + fs::path(TND_SERVE_BIN).filename().string() + " ", 0), 0u)
+      << text("serve.out");
+  ::setenv("TND_SERVE_INVOKED_AS", "qix-serve", 1);
+  start({"--help"}, "");
+  ::unsetenv("TND_SERVE_INVOKED_AS");
+  EXPECT_EQ(wait_exit(10), kExitOk);
+  EXPECT_EQ(text("serve.out").rfind("usage: qix-serve ", 0), 0u) << text("serve.out");
 }
 
 TEST_F(ServeAutoBinary, OperatorLayoutExecsTheRankAsGiven) {

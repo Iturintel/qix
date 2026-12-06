@@ -337,7 +337,7 @@ class V41ServeModel(nn.Module):
         (`V41PagedRunner.forward`)."""
         if spec_verify_mask is not None or num_verify:
             raise NotImplementedError(
-                "speculative verify rows on DeepSeek-V4.1 are DSpark plan D2, "
+                "speculative verify rows on DeepSeek-V4.1 (DSpark drafting) are "
                 "not built yet; serve V4.1 "
                 "without --mtp-speculative and without n-gram speculation")
         if kv_cache is None:

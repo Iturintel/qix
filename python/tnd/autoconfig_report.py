@@ -50,6 +50,9 @@ PLACEMENT = frozenset({
     # `rank_commands` / `exec_single`: which layout the process serves in, how many processes
     # share its router, and the GPU family the launcher probed (`tnd.layout_config`).
     "TND_SERVE_LAYOUT", "TND_SERVE_RANKS", "TND_SERVE_GPU_FAMILY",
+    # Adds each reason's evidence to the auto-config lines and changes no setting
+    # (`tnd.layout_config.EVIDENCE_ENV`).
+    "TND_AUTOCONFIG_EVIDENCE",
 })
 
 #: Flags that say what to serve and where, never how fast. Not overrides.

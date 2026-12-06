@@ -15,9 +15,10 @@ Terms used on this page:
 - **Rank 0**: the first rank of a tensor-parallel or expert-parallel group. The other ranks of the
   group connect to it.
 - **Port family**: the ports one group of ranks uses, counted from that group's `MASTER_PORT`.
-- **Packaged build**: an install made from a qix `.deb` package, with its systemd units and launch
-  scripts. That packaging is not in the open source tree. A passage marked "packaged build only"
-  does not apply to a build from source or to a `pip` install.
+- **Packaged build**: an install made from the licensed `.deb` package (`tensor-native-driver`), with its `tnd-server`
+  systemd units and launch scripts. That packaging is not in the open source tree. A passage marked
+  "packaged build only" does not apply to a build from source, to a `pip` install, or to the open
+  `qix` apt and dnf packages and their `qix` service ([linux-packages.md](linux-packages.md)).
 
 ## The short version
 

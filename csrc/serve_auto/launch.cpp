@@ -45,13 +45,12 @@ Decision route_key_decision(const std::string &layout, const char *env_value) {
   if (layout == "ep")
     return {"route-key", "session",
             "a conversation returns to the rank that holds its prefix and is never re-pinned "
-            "inside its lockstep group (on 4x B300 EP4, 2026-11-23, 11 such "
-            "re-pins re-computed 160,653 tokens)"};
+            "inside its lockstep group",
+    };
   return {"route-key", "session",
           "a conversation returns to the copy that holds its prefix; a new one goes to the least "
-          "loaded live copy when its top-two HRW copies are busier (8803a4c27: 119/130/131/132 of "
-          "512 requests per copy in q_nc4 c128 before); pending measurement: 4x B300 arm "
-          "tnd_rep4_fix"};
+          "loaded live copy when its top-two HRW copies are busier",
+  };
 }
 
 namespace {

@@ -71,7 +71,6 @@ class FlagTest(unittest.TestCase):
                 stack = self._ep_stack(world)
                 why = mg.auto_skip_reason(stack)
                 self.assertIn(f"EP{world} with MegaMoE is unmeasured", why)
-                self.assertIn("plan-2026-10-29-deepgemm-mega-kernels", why)
                 self.assertEqual(mg.convert_stack(stack, "auto"), 0, f"EP{world} keeps TND's FFN")
         # across hosts the stronger reason (no shared NVLink domain) still comes first
         with mock.patch.object(mg, "ep_hosts", return_value=["h0"] * 4 + ["h1"] * 4):

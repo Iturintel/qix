@@ -1843,10 +1843,11 @@ std::string align_state(int32_t hold) {
 ConvoyAlignChoice convoy_align_choice(int32_t world, const std::string &master_addr,
                                       int32_t tp_world, const char *override_env) {
   ConvoyAlignChoice c;
+  // The convoy aligned-prefill A/B, §7.2.
   const std::string measured =
       "measured on 4x B200 EP4, DeepSeek-V4-Flash agent sessions: N=8 vs off, "
       "mean ITL -9.4%, TPM/GPU +10.1%, TTFT p50 +0.04 s "
-      "(convoy aligned-prefill A/B §7.2; one run, shortened prompts)";
+      "(convoy aligned-prefill A/B; one run, shortened prompts)";
   if (world < 2) {
     c.reason = "one rank: no peer to read new turns with, a hold only delays them";
   } else if (tp_world > 1) {
@@ -1889,12 +1890,13 @@ ConvoyAlignChoice convoy_align_choice(int32_t world, const std::string &master_a
 ConvoyPrefillCapChoice convoy_prefill_cap_choice(int32_t world,
                                                  const char *override_env) {
   ConvoyPrefillCapChoice c;
+  // Node A/B on 4x B300 EP4, 2026-11-24: -17.6 % is q_mt4, -4.5 % is lg4 c128.
   const std::string rule =
       world < 2
           ? std::string("off: one rank, no peer waits on its prompt")
-          : "off -- measured on 4x B300, DeepSeek-V4-Flash, EP4 (node A/B 2026-11-24): a cap "
-            "derived from the step-time fit against none cost q_mt4 -17.6 % and lg4 c128 "
-            "-4.5 % out tok/s at the same ITL p50 (node A/B, 4x B300 EP4, 2026-11-24); "
+          : "off -- measured on 4x B300, DeepSeek-V4-Flash, EP4: a cap derived from the "
+            "step-time fit against none cost -17.6 % and -4.5 % out tok/s on two agent "
+            "workloads at the same ITL p50; "
             "TND_EP_CONVOY_PREFILL_CAP=N caps each prompt row at N tokens per step, for an "
             "A/B only";
   if (override_env != nullptr && override_env[0] != '\0') {

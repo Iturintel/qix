@@ -13,9 +13,10 @@ Terms used on this page:
 - **Supervisor**: `qix-serve` itself, when it starts several ranks and the router and waits on them
   (`csrc/serve_auto/launch.cpp`).
 - **EP convoy**: the expert-parallel mode, where several ranks run each step together.
-- **Packaged build**: an install made from a qix `.deb` package, with its systemd units. That
-  packaging is not in the open source tree. A passage marked "packaged build only" does not apply
-  to a build from source or to a `pip` install.
+- **Packaged build**: an install made from the licensed `.deb` package (`tensor-native-driver`), with its `tnd-server`
+  systemd units. That packaging is not in the open source tree. A passage marked "packaged build
+  only" does not apply to a build from source, to a `pip` install, or to the open `qix` apt and dnf
+  packages and their `qix` service ([linux-packages.md](linux-packages.md)).
 
 ## Readiness
 

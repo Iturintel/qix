@@ -69,10 +69,36 @@ def test_dependencies_follow_the_build(setup_module):
     assert setup_module.dependencies(cuda=True, torch=None) == host
     assert not any("<" in d for d in host)
     assert [d for d in cuda if "<" in d] == ["flashinfer-python>=0.6.13,<0.6.18"]
+    # A CUDA 12 torch brings Triton 3.4.0, whose ptxas 12.8 rejects the B300
+    #, so that wheel requires the 12.9 assembler. No other build does.
+    assert "nvidia-cuda-nvcc-cu12==12.9.*" in cuda
+    assert not any(d.startswith("nvidia-cuda-nvcc") for d in host)
+    cu13 = setup_module.dependencies(cuda=True, torch=("2.11.0", "13.0"))
+    assert "torch==2.11.0" in cu13 and not any(d.startswith("nvidia-cuda-nvcc") for d in cu13)
+    no_cuda = setup_module.dependencies(cuda=True, torch=("2.8.0", ""))
+    assert not any(d.startswith("nvidia-cuda-nvcc") for d in no_cuda)
     assert setup_module.abi_cmake_args(("2.8.0", "12.8")) == [
         "-DTND_ABI_TORCH_VERSION=2.8.0", "-DTND_ABI_CUDA=12.8", "-DTND_ABI_KEY=cu128-torch2.8",
     ]
     assert setup_module.abi_cmake_args(None) == []
+
+
+def test_cuda_extra_matches_the_wheel(pyproject, setup_module):
+    """`pip install iturai-qix[cuda]` asks for the same FlashInfer range a CUDA
+    wheel requires (setup.py CUDA_DEPENDENCIES), so the two cannot drift."""
+    extra = pyproject["project"]["optional-dependencies"]["cuda"]
+    assert extra == list(setup_module.CUDA_DEPENDENCIES)
+
+
+def test_flashinfer_ceiling_stays_below_0_7(setup_module):
+    """0.7 has not been measured on a GPU: the ceiling may rise
+    with the cu128 index, but only below 0.7."""
+    from packaging.specifiers import SpecifierSet
+
+    (dep,) = [d for d in setup_module.CUDA_DEPENDENCIES if d.startswith("flashinfer-python")]
+    spec = SpecifierSet(dep[len("flashinfer-python"):])
+    assert "0.6.13" in spec
+    assert not any(v in spec for v in ("0.7.0", "0.7.6", "0.8.0", "1.0.0"))
 
 
 def test_build_backend_is_setuptools(pyproject):
@@ -122,6 +148,19 @@ def test_cmake_targets(setup_module):
     assert setup_module.cmake_targets(cuda=True, has_server=True) == [
         "_paged_core", "tnd-serve", "tnd-node-router", "_tnd_server", "_paged_cuda", "tnd_paged_cuda",
     ]
+
+
+def test_extra_cmake_args_come_from_cmake_args(setup_module):
+    """CMAKE_ARGS is split like a shell, so a quoted value with a space stays one flag.
+    The release wheel turns on the gpt-oss expert GEMM this way (oss/public-release.yml)."""
+    assert setup_module.extra_cmake_args({}) == []
+    assert setup_module.extra_cmake_args({"CMAKE_ARGS": "  "}) == []
+    assert setup_module.extra_cmake_args({"CMAKE_ARGS": "-DTND_ENABLE_FP8_GEMM=ON"}) == [
+        "-DTND_ENABLE_FP8_GEMM=ON",
+    ]
+    assert setup_module.extra_cmake_args(
+        {"CMAKE_ARGS": "-DTND_ENABLE_FP8_GEMM=ON '-DCMAKE_CUDA_FLAGS=-O3 -lineinfo'"}
+    ) == ["-DTND_ENABLE_FP8_GEMM=ON", "-DCMAKE_CUDA_FLAGS=-O3 -lineinfo"]
 
 
 def test_wheel_carries_the_launchers_and_profiles(setup_module):
@@ -227,8 +266,10 @@ def test_dependencies_cover_the_llm_import_path(pyproject, setup_module):
                  setup_module.dependencies(cuda=True, torch=("2.8.0", "12.8"))):
         names = {d.split(";")[0].split("<")[0].split(">")[0].split("=")[0].strip() for d in deps}
         assert {"numpy", "torch", "transformers", "huggingface_hub", "safetensors"} <= names
+    # Only the cuda extra carries a ceiling: FlashInfer's, the same as the wheel's
+    # (test_cuda_extra_matches_the_wheel).
     extras = pyproject["project"]["optional-dependencies"]
-    assert not any("<" in d for v in extras.values() for d in v), extras
+    assert not any("<" in d for k, v in extras.items() if k != "cuda" for d in v), extras
 
 
 def test_sdist_carries_what_cmake_reads(setup_module, tmp_path):

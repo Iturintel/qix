@@ -66,7 +66,7 @@ class _CRequestCtx(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(_CRequestCtx) == SIZE, "tnd_request_ctx is 96 bytes (D39 §3.2)"
+assert ctypes.sizeof(_CRequestCtx) == SIZE, "tnd_request_ctx is 96 bytes"  # D39 §3.2
 
 
 class RequestCtx:

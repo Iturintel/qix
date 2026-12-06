@@ -348,6 +348,8 @@ class CutlassTagAndFp8Sm90ContractTest(unittest.TestCase):
         # (flag, 4.x tag, toolkit, archs) -> buildable
         cases = (
             ("ON", "v4.5.0", "12.8", "80;89;90;100", "ON"),
+            # The public release wheel (oss/public-release.yml): CUDA 12.9, WHEEL_CUDA_ARCHS.
+            ("ON", "v4.5.0", "12.9", "80;89;90;100;103", "ON"),
             ("ON", "v4.5.0", "13.0", "90", "ON"),
             ("ON", "v4.5.0", "12.0", "90a", "ON"),
             # The row H1 flipped: a v3 tag cannot compile the shared header.
@@ -392,6 +394,8 @@ class CutlassTagAndFp8Sm90ContractTest(unittest.TestCase):
         # correctly on both sm_100 and sm_103. `100a` needed 12.8; `f` needs 12.9.
         cases = (
             ("ON", "v4.5.0", "12.9", "80;90;100", "ON"),
+            # The public release wheel (oss/public-release.yml): CUDA 12.9, WHEEL_CUDA_ARCHS.
+            ("ON", "v4.5.0", "12.9", "80;89;90;100;103", "ON"),
             ("ON", "v4.5.0", "13.0", "100a", "ON"),
             # A B300-only build asks for Blackwell just as much as a B200 one.
             ("ON", "v4.5.0", "13.0", "103", "ON"),

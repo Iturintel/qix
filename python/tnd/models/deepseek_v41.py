@@ -44,7 +44,7 @@ __all__ = [
 
 MODEL_TYPE = "deepseek_v41"
 ARCHITECTURE = "DeepseekV41ForCausalLM"
-PLAN = "docs/models/plans/plan-2026-10-11-v41-flash-model-port.md"
+PLAN = ""  # the port's plan; this repository's own builds name it in the refusal
 # TND_V41_SERVE=1 serves V4.1 through tnd.models.deepseek_v41_serve instead of
 # refusing it (V4.1 serving, Phase B).
 SERVE_ENV = "TND_V41_SERVE"
@@ -423,7 +423,8 @@ def format_refusal(cfg: V41Config) -> str:
     ]
     for i, (what, why) in enumerate(missing_capabilities(cfg), 1):
         lines.append(f"  {i}. {what} -- {why}")
-    lines.append(f"Plan: {PLAN}")
+    if PLAN:
+        lines.append(f"Plan: {PLAN}")
     return "\n".join(lines)
 
 

@@ -158,7 +158,8 @@ Rules are tried in order, and the first whose `when` holds decides
 | `layout` | `single` (one process), `replicas` (one whole copy per GPU, behind `tnd-node-router`), or `ep` (expert-parallel groups) |
 | `max_group` | with `ep`: the widest group; the group is the widest width up to this that divides the expert count |
 | `refuse` | no layout: `qix-serve` logs the text and exits with code `2` |
-| `reason` | the evidence for the rule, printed in the `layout` line |
+| `reason` | why the rule holds, one sentence printed in the `layout` line |
+| `evidence` | optional, beside any `reason` or `refuse`: the runs and numbers behind it, printed after the text only when `TND_AUTOCONFIG_EVIDENCE=1` |
 | `args` | `tnd.serve` flags the rule adds. A flag you pass yourself wins, and the log prints an `override` line. |
 | `env` | environment variables the rule sets for the rank |
 | `decisions` | more `key = value -- reason` lines to log |
@@ -290,8 +291,8 @@ usage: qix-serve [--dry-run [--assume-node <family>x<count>]] [--layout single|e
 | `--dry-run` | Print the plan and the commands; start nothing |
 | `--assume-node <family>x<count>` | With `--dry-run` only: plan for another node, for example `b200x4`. Families: `b300`, `b200`, `h200`, `h100`. No GPU is probed. |
 | `--layout single\|ep\|replicas` | Skip the profile's layout and use this one |
-| `--group-size N` | With `--layout`: ranks per EP group, or the number of copies |
-| `--groups N` | With `--layout ep`: number of groups (default 1) |
+| `--group-size N` | With `--layout`: ranks per EP group, or the number of copies (`replicas`) |
+| `--groups N` | With `--layout ep`: number of groups (default 1). With `--layout replicas`: the number of copies, like `--group-size`; each copy is one GPU, so `--group-size` and `--groups` cannot both be above 1 |
 | `--profile-dir DIR` | Where the serving profiles are |
 | `--rank-python PATH` | Start ranks as `PATH -m tnd.serve` |
 | `--cache-dir DIR` | The parent of the start-up, FlashInfer, Triton and CUDA-home caches (default `$QIX_CACHE_DIR`; see above) |
@@ -347,6 +348,7 @@ users meet:
 | `--quantization` | Weight quantization of the linear layers: `fp8_e4m3fn`, `w4a16` or `int8_w8a8`. Lossy. |
 | `--gpu-memory-utilization`, `--num-gpu-blocks`, `--max-num-seqs`, `--max-num-batched-tokens`, `--max-blocks-per-seq`, `--block-size` | Override a value auto-config derives |
 | `--tensor-parallel-size`, `--expert-parallel-size` | Set the layout yourself (see above) |
+| `--reasoning-parser auto\|think\|qwen3\|deepseek_r1\|none` | How `/v1/chat/completions` splits a reply's `<think>...</think>` block into `reasoning_content` and `content` ([openai-server.md](openai-server.md#reasoning-text)). `auto` (default): split when the chat template holds `</think>`. `think` (`qwen3` and `deepseek_r1` are vLLM's names for it): always. `none`: never. DeepSeek-V4 and gpt-oss keep their own split. |
 | `--sleep-remote` | Let peers that are not loopback call `/sleep`, `/wake_up` and `/is_sleeping` ([operations.md](operations.md#sleep-and-wake)). Default off. |
 | `--plugin-config` | The plugin configuration file ([plugins.md](plugins.md)). Default none. |
 

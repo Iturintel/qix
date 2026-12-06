@@ -82,7 +82,7 @@ its full token limit. [trusted-network.md](trusted-network.md) lists this.
 | Field | Meaning |
 |---|---|
 | `messages` | Array of messages. `content` is a string, or an array of parts of which only `{"type":"text"}` parts are read and joined. The generic parser drops image and audio parts (`csrc/server/openai_schema.cpp:20-34`). The DeepSeek-V4 renderer refuses any non-text part with a `400` (`csrc/server/dsv4_chat.cpp:133-135`). An assistant message may carry `tool_calls`; a `tool` message may carry `tool_call_id` and `name` (`csrc/server/openai_schema.cpp:281-311`, `:441-445`). |
-| `chat_template_kwargs` | Passed to the DeepSeek-V4 renderer (thinking controls). The other renderers do not read it. |
+| `chat_template_kwargs` | An object. The DeepSeek-V4 renderer reads its thinking controls. For a Jinja chat template, each key becomes a template variable, as vLLM passes these to `apply_chat_template`: `{"enable_thinking": false}` turns off Qwen3's thinking. A value that is not an object, or a key the server sets itself (`messages`, `tools`, `add_generation_prompt`, `bos_token`, `eos_token`), gets `400` (`ChatTemplate::render`, `csrc/server/chat_template.cpp`). |
 | `reasoning_effort` | Read by the DeepSeek-V4 renderer only. |
 | `tools`, `tool_choice`, `parallel_tool_calls` | See "Tool calls and structured output" below. |
 
@@ -224,12 +224,29 @@ For gpt-oss (Harmony format) and for DeepSeek-V4 in thinking mode, the server sp
 reasoning from its answer. The reasoning goes in `message.reasoning_content` (non-streaming) or
 `delta.reasoning_content` (streaming); the answer stays in `content`.
 
+The same split applies to a Jinja chat template whose source holds `</think>` (Qwen3, QwQ,
+DeepSeek-R1): the reply's `<think>...</think>` block goes to `reasoning_content` and the rest to
+`content` (`think_reply_view`, `csrc/server/chat_template.cpp`). The `tnd.serve` flag
+`--reasoning-parser` overrides the choice: `think` (or vLLM's names `qwen3`, `deepseek_r1`) always
+splits, `none` never does ([configuration.md](configuration.md)). Details:
+
+- Whitespace around the reasoning and before the answer is dropped, so the empty
+  `<think>\n\n</think>\n\n` block that `/no_think` produces gives no `reasoning_content`.
+- A reply that does not start with `<think>` (Qwen3 with `enable_thinking: false`) is all
+  `content`, unchanged.
+- A reply cut by `max_tokens` before `</think>` is all reasoning, and `content` is empty, as for
+  DeepSeek-V4. vLLM's Qwen3 parser returns such a reply as `content`.
+- A request with `response_format`, `structured_outputs` or a forced `tool_choice` is not split:
+  the grammar shapes the reply from its first token, and the reply stays in `content`.
+- If the tokenizer marks `<think>` or `</think>` as special tokens, the split is off and a start-up
+  line says so.
+
 ## Status codes
 
 | Code | When | Body |
 |---|---|---|
 | `200` | Served | The response above |
-| `400` | Malformed JSON, a bad `X-Request-Deadline-Ms`, a bad `priority`, a message the chat renderer refuses, a tool or structured-output request the server cannot serve, or a bad `level` on `/sleep` | `{"error":{"message":...,"type":"invalid_request_error"}}` |
+| `400` | Malformed JSON, a bad `X-Request-Deadline-Ms`, a bad `priority`, a message the chat renderer refuses, a `chat_template_kwargs` that is not an object or sets a reserved key, a tool or structured-output request the server cannot serve, or a bad `level` on `/sleep` | `{"error":{"message":...,"type":"invalid_request_error"}}` |
 | `403` | A sleep route called by a peer that is not loopback, without `--sleep-remote` | `{"error":{...,"type":"forbidden"}}` |
 | `409`, `500`, `501` | `/sleep` or `/wake_up` could not do it; see [operations.md](operations.md#sleep-and-wake) | `{"status":..., "error":{...}}` |
 | `499` | The client closed the connection; the request is cancelled and its KV blocks freed | none |

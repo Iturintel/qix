@@ -639,6 +639,30 @@ def _ep_world_on() -> bool:
     return int(ep_world_size()) > 1
 
 
+# --reasoning-parser values. "qwen3" and "deepseek_r1" are vLLM's names for the
+# same `<think>...</think>` split as "think".
+REASONING_PARSER_CHOICES = ("auto", "think", "qwen3", "deepseek_r1", "none")
+
+
+def apply_reasoning_parser(server, name: str, log=None) -> Optional[str]:
+    """`--reasoning-parser`: how the C++ chat route splits a reply's `<think>` block into
+    `reasoning_content` and `content`. "auto" (the default) leaves the server's own choice:
+    split when the chat template holds `</think>`. Returns the server's sentence, or None
+    when nothing was set. An older `_tnd_server` with no setter keeps its split, and only
+    an explicit choice is reported as not applied."""
+    log = log or logger
+    if not hasattr(server, "set_reasoning_parser"):
+        if name != "auto":
+            log.warning("--reasoning-parser %s: this _tnd_server build has no reasoning "
+                        "split setter; the flag is not applied", name)
+        return None
+    if name == "auto":
+        return None
+    why = server.set_reasoning_parser(name)
+    log.info("chat reasoning split: %s", why)
+    return why
+
+
 def attach_sleep_handler(server, runner, *, tp_size: int, ep: bool, remote: bool = False,
                          log=None) -> Optional[str]:
     """POST /sleep and /wake_up (`tnd.sleep_mode`): register the runner's GPU
@@ -1218,11 +1242,12 @@ ASYNC_SPEC_BAD_VALUE_ERROR = (
 ASYNC_SPEC_OVERRIDE_LINE = (
     "[TND-MTP-LOOP] [tnd] TND_ASYNC_SPEC=0: operator override, MTP runs on the synchronous loop "
     "(the default is the async loop)")
-#: The log line of the default, granted. The numbers are plan-2026-11-26 §2.5.
+#: The log line of the default, granted. The numbers are plan-2026-11-26 §2.5 (the run of
+#: 2026-11-26); its known open item is D1.
 ASYNC_SPEC_GRANTED_LINE = (
-    "[TND-MTP-LOOP] [tnd] async serve loop runs MTP (default; a V4-architecture checkpoint on 1x RTX PRO 6000 "
-    "2026-11-26: 5,159.6 gen tok/s against 4,551.8 sync, replies equal; "
-    "preemption under it: one served pass; known open: D1; V4-Flash UNMEASURED; "
+    "[TND-MTP-LOOP] [tnd] async serve loop runs MTP (default; a V4-architecture checkpoint on 1x RTX PRO 6000: "
+    "5,159.6 gen tok/s against 4,551.8 sync, replies equal; "
+    "preemption under it: one served pass; V4-Flash UNMEASURED; "
     "TND_ASYNC_SPEC=0 for the sync loop)")
 
 
@@ -2072,6 +2097,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--host", default="127.0.0.1", help="Bind host.")
     p.add_argument("--port", type=int, default=8000, help="Bind port.")
+    p.add_argument(
+        "--reasoning-parser", dest="reasoning_parser", default="auto",
+        choices=list(REASONING_PARSER_CHOICES),
+        help="How /v1/chat/completions splits a reply's <think>...</think> block into "
+             "reasoning_content and content. 'auto' (default): split when the chat "
+             "template holds </think> (Qwen3, QwQ, DeepSeek-R1). 'think' (vLLM's 'qwen3' "
+             "and 'deepseek_r1' are the same split): always. 'none': never. DeepSeek-V4 "
+             "and gpt-oss keep their own splits.",
+    )
     p.add_argument(
         "--sleep-remote", dest="sleep_remote", action="store_true", default=False,
         help="Let peers that are not loopback use POST /sleep, POST /wake_up and "
@@ -4221,8 +4255,8 @@ def auto_kv_cache_dtype(hf, *, cc: str, pool_tokens: int, kv_bytes_per_token: in
         f"not the row cap, limits resident sequences; e4m3 stores {kv_bytes_per_token // 2} "
         f"B/token and the same bytes hold ~{2 * pool_tokens} tokens. Evidence: vLLM issue 66590 "
         f"(Qwen3-8B, 1x H100, c256, +32 % tok/s) and vLLM's TurboQuant blog (Qwen3-30B-A3B, "
-        f"2x H100, bf16 speed at 2x capacity); UNMEASURED in TND (plan-2026-11-15 section 9, "
-        f"F6). Scales stay 1.0 unless --calibrate-kv")
+        f"2x H100, bf16 speed at 2x capacity); UNMEASURED in TND. "  # plan-2026-11-15 section 9, F6
+        f"Scales stay 1.0 unless --calibrate-kv")
 
 
 def _fp8_paged_prefill_verdict(hf, args) -> Optional[str]:
@@ -6518,6 +6552,7 @@ def _serve_tnd(args) -> None:
         **generation_defaults,
         **_async_spec_kw,
     )
+    apply_reasoning_parser(server, getattr(args, "reasoning_parser", "auto"))
 
     # The C++ graph planner (tnd.graph_family): every batch the server assembles
     # carries its plan. Older _tnd_server builds have no setter: no plans, and
@@ -6909,11 +6944,13 @@ def publish_kv_host_tier(tier, env, arm: str = "start", costs=None) -> None:
 #: on turns 2+, against 300.1 and 99.9 % with the start arm).
 HOST_TIER_DEFAULT_FAMILIES: tuple = ("v4",)
 
-#: The reason `default_kv_host_tier` logs for a "v4" cache that gets the tier.
+#: The reason `default_kv_host_tier` logs for a "v4" cache that gets the tier. Behind it: the
+#: 2026-11-17 1x B200 negative had 1.25 GiB staging = 17 % of an 821,120-token pool; the c512
+#: run on B300 is still to come.
 _V4_HOST_TIER_DEFAULT_WHY = (
     "DeepSeek-V4, spills gated by expected value: GPU staging ~1 % of the pool, nothing "
-    "pinned before the first spill; the 2026-11-17 1x B200 negative had 1.25 GiB staging "
-    "= 17 % of an 821,120-token pool; on-by-default is UNMEASURED on B300 until the c512 run")
+    "pinned before the first spill; an earlier staging design took 17 % of the pool on one "
+    "B200; on-by-default is UNMEASURED on B300")
 
 
 def host_tier_cache_family(kv_cache) -> str:

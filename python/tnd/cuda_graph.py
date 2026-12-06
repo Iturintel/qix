@@ -121,8 +121,8 @@ def decode_graph_buckets(top: int, convoy: bool, env=None,
     elif convoy:
         base = _CONVOY_BUCKETS
         why = ("EP convoy: T_group rounds every rank up to the bucket of the widest rank, so one "
-               "row past a power of two doubled every rank's step (4x B300 EP4 lg4 c128, "
-               "2026-11-24: 33 rows on one rank -> 64 on all, 12.43 vs 11.10 ms/step); steps "
+               "row past a power of two doubled every rank's step (4x B300 EP4: "
+               "33 rows on one rank -> 64 on all, 12.43 vs 11.10 ms/step); steps "
                "of 8 from 16, SGLang's capture list at --cuda-graph-max-bs 128")
     else:
         base = _DEFAULT_BUCKETS
