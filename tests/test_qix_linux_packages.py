@@ -129,3 +129,37 @@ def test_settings_file_is_never_overwritten_and_service_never_autostarts():
     # Every systemctl command the script runs (the install hint it prints is not a command).
     run = re.findall(r"^\s*systemctl ([\w-]+)", post, re.M)
     assert run == ["daemon-reload", "try-restart"], run  # try-restart touches only a service already running
+
+
+INDEX_PAGE = "".join(
+    f'<a href="flashinfer_jit_cache-{v}%2Bcu128-cp39-abi3-manylinux_2_28_x86_64.whl">'
+    f"flashinfer_jit_cache-{v}+cu128-cp39-abi3-manylinux_2_28_x86_64.whl</a>\n"
+    for v in ("0.6.13", "0.6.17", "0.6.18.post1", "0.7.0", "0.7.6", "0.10.1", "1.0.0")
+)
+
+
+def test_bundle_never_takes_flashinfer_0_7(tmp_path):
+    """build-bundle.sh's fallback takes the newest kernel cache on the index, but never 0.7 or later
+    (no GPU run has measured 0.7). jit-cache-version.py is the one place that decides."""
+    page = tmp_path / "index.html"
+    page.write_text(INDEX_PAGE)
+    pick = str(PKG / "jit-cache-version.py")
+    newest = subprocess.run(["python3", "-I", pick, "newest", page.as_uri()], check=True, capture_output=True,
+                            text=True).stdout.strip()
+    assert newest == "0.6.18.post1"
+    page.write_text(INDEX_PAGE.replace("0.6.", "9.9."))  # nothing below 0.7 left
+    assert subprocess.run(["python3", "-I", pick, "newest", page.as_uri()], check=True, capture_output=True,
+                          text=True).stdout.strip() == ""
+    for version, ok in (("0.6.17", True), ("0.6.18.post1", True), ("0.7.0", False), ("0.7.6", False),
+                        ("0.10.1", False), ("1.0.0", False)):
+        assert (subprocess.run(["python3", "-I", pick, "allowed", version]).returncode == 0) is ok, version
+
+
+def test_build_bundle_asks_the_ceiling_on_every_path():
+    """The wheel's own version and the fallback both go through jit-cache-version.py, and a 0.7 that cannot be
+    replaced stops the build instead of shipping."""
+    text = (PKG / "build-bundle.sh").read_text()
+    assert text.count('"$pick" allowed "$fi_version"') == 2
+    assert '"$pick" newest "$flashinfer_index/flashinfer-jit-cache/"' in text
+    assert "FlashInfer 0.7 is not supported yet" in text
+    assert "flashinfer_jit_cache-(" not in text  # no second copy of the index parser

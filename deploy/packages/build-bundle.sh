@@ -7,7 +7,8 @@
 # WHEEL is a CUDA wheel of qix (iturai_qix-<version>-cp312-cp312-manylinux_2_28_x86_64.whl). The script writes:
 #   PREFIX/python/   a standalone CPython from python-build-standalone, installed by `uv python install`
 #   PREFIX/venv/     a venv on that Python, holding the exact torch the wheel requires, then the wheel itself, then
-#                    FlashInfer's prebuilt JIT kernels (flashinfer-jit-cache) at the installed flashinfer-python version
+#                    FlashInfer's prebuilt JIT kernels (flashinfer-jit-cache) at the installed flashinfer-python version,
+#                    never 0.7 or later (jit-cache-version.py)
 #   PREFIX/BUNDLE    one KEY=value line each for the Python, torch, FlashInfer, kernel cache and qix versions
 #
 # The bundle is too big for one package: split-bundle.py then divides it into the qix package and the runtime
@@ -148,23 +149,22 @@ echo "build-bundle: 5/6 FlashInfer's prebuilt kernels (flashinfer-jit-cache) fro
 # With them FlashInfer loads its kernels instead of compiling them with nvcc at warm-up, so the packages run with
 # the NVIDIA driver only. The kernel cache must be the same version as flashinfer-python.
 fi_version=$("$vpy" -I -c 'import importlib.metadata as m; print(m.version("flashinfer-python"))' 2>/dev/null || true)
+# jit-cache-version.py holds the ceiling: no FlashInfer 0.7 or later goes in a bundle until a GPU run measures it
+#. A wheel without the cap (PyPI iturai-qix 0.1.0)
+# installs 0.7.x; that version is treated like one with no kernel cache, so the fallback below replaces it.
+pick="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/jit-cache-version.py"
 jit_cache=none
 if [ -z "$fi_version" ]; then
     echo "build-bundle:     the wheel installed no flashinfer-python; no kernel cache"
-elif uv pip install --python "$vpy" --no-cache --no-deps --index-url "$flashinfer_index" \
+elif "$vpy" -I "$pick" allowed "$fi_version" \
+    && uv pip install --python "$vpy" --no-cache --no-deps --index-url "$flashinfer_index" \
         "flashinfer-jit-cache==$fi_version"; then
     jit_cache=$fi_version
 else
     # The index often trails flashinfer-python (2026-12-03: PyPI has 0.7.6, the cu128 index stops at 0.6.17). Take
-    # the newest final release the index has, install flashinfer-python at that version too, and keep the pair only
-    # if every requirement in the venv still holds (the wheel asks for flashinfer-python>=0.6.13).
-    alt=$("$vpy" -I - "$flashinfer_index/flashinfer-jit-cache/" <<'EOF' || true
-import re, sys, urllib.request
-page = urllib.request.urlopen(sys.argv[1], timeout=60).read().decode()
-found = set(re.findall(r"flashinfer_jit_cache-(\d+(?:\.\d+)*(?:\.post\d+)?)\+cu\d+-", page))
-print(max(found, key=lambda v: [int(x) for x in re.findall(r"\d+", v)]) if found else "")
-EOF
-)
+    # the newest final release below 0.7 the index has, install flashinfer-python at that version too, and keep the
+    # pair only if every requirement in the venv still holds (a current wheel asks for flashinfer-python>=0.6.13,<0.6.18).
+    alt=$("$vpy" -I "$pick" newest "$flashinfer_index/flashinfer-jit-cache/" || true)
     if [ -n "$alt" ] \
         && uv pip install --python "$vpy" --no-cache "flashinfer-python==$alt" \
         && uv pip install --python "$vpy" --no-cache --no-deps --index-url "$flashinfer_index" \
@@ -173,6 +173,8 @@ EOF
         echo "build-bundle:     no kernel cache for flashinfer-python $fi_version; using $alt for both"
         jit_cache=$alt
         fi_version=$alt
+    elif ! "$vpy" -I "$pick" allowed "$fi_version"; then
+        die "the wheel installed flashinfer-python $fi_version and the index has no kernel cache below 0.7 to replace it; FlashInfer 0.7 is not supported yet. Build from a wheel that caps it (iturai-qix 0.1.1 or newer)"
     else
         echo "build-bundle:     WARNING: no flashinfer-jit-cache matches flashinfer-python $fi_version." >&2
         echo "build-bundle:     The packages will need a CUDA toolkit with nvcc on the machine that runs qix." >&2

@@ -910,7 +910,7 @@ def v4_window_declared(*, has_mtp: bool = False) -> tuple[str, str]:
     from tnd.kv_spec import FP8_PAGE, NATIVE
     if has_mtp:
         return NATIVE, ("MTP block built: the fp8 window stands down "
-                        "(plan-2026-10-17 §8.1, B200 gate not run)")
+                        "(B200 gate not run)")
     return FP8_PAGE, ""
 
 

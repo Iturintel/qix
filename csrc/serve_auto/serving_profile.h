@@ -10,6 +10,10 @@
 //
 //   {
 //     "name": "deepseek-v4-flash",
+//     "description": "text",           for the reader; never logged
+//     "evidence": "text",              optional, here and beside every "reason" or "refuse": the
+//                                      runs, dates and numbers behind it. Logged after the reason
+//                                      only with TND_AUTOCONFIG_EVIDENCE=1.
 //     "match": {                       all present conditions must hold
 //       "model_type_prefix": ["deepseek_v4"],      any; or ...
 //       "architecture_contains": ["V4"],           ... any architecture contains one
@@ -100,6 +104,7 @@ class ServingProfile {
     std::string layout;
     int max_group = 0;
     std::string reason;
+    std::string evidence;
     std::vector<std::pair<std::string, std::string>> args;
     std::vector<std::pair<std::string, std::string>> env;
     std::vector<Decision> decisions;
@@ -136,6 +141,8 @@ ServingPlan resolve_plan(const std::vector<ServingProfile> &profiles, const Node
                          const ModelFacts &facts);
 
 // The plan for an operator's `--layout` (single | ep | replicas, `group_size`, `groups`).
+// For replicas the copy count is `group_size * groups`: every copy is one GPU, so `--group-size 2`
+// and `--group-size 1 --groups 2` are both two copies (tnd-serve refuses both above 1).
 //
 // The layout is the operator's. The per-process settings (a rule's `args`, `env` and
 // `decisions`) come from the model's profile, from the rule written for one process of that

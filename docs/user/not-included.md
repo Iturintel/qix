@@ -27,9 +27,14 @@ runs its built-in behaviour.
   engines' processes.
 - **The licensed `.deb` package and its systemd units.** The package scripts, the `tnd-server` units
   and the launch scripts they run. Pages that describe them mark the passage "packaged build only".
-  The open `qix` package for apt and dnf is a different package, built from `deploy/packages/`
-  ([linux-packages.md](linux-packages.md)).
 
 Code for some of these parts still sits in this tree at this commit. It leaves the open tree
 before the first open release. While a part is in the tree, the CMake build still builds and
 installs it; [installation.md](installation.md) lists the install rules that depend on such a part.
+
+## Packages and the system service
+
+The open edition does ship Linux packages and a system service. The `qix` `.deb` and `.rpm` files
+install with apt and dnf, and the `qix` package adds the `qix` systemd service. They are built from
+`deploy/packages/` and attached to each release ([linux-packages.md](linux-packages.md)). They are
+not the licensed package in the list above, and no file they install is a file the licensed package installs.

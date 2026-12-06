@@ -1,23 +1,35 @@
 {
   "name": "dense-one-gpu",
-  "description": "Dense Llama, Mistral, Qwen2 and Qwen3 decoders (Qwen3 added 2026-11-15: the Qwen2 entry is matched as a substring, which Qwen3ForCausalLM does not contain, so Qwen3 dense had no profile) whose weights fit one GPU with room for KV: one process on one GPU, one whole copy per GPU on 2 or 4 or more, behind the node router. Nothing is sharded, so there is nothing for tensor parallelism to win. Written for the 1-, 2- and 4-GPU nodes of the Hopper plan (H2, 2026-11-13); the replicas rule is UNMEASURED for dense models until H3 runs it. A model that does not fit gets one process and the operator's layout flags, never tensor parallelism.",
+  "description": "Dense Llama, Mistral, Qwen2 and Qwen3 decoders whose weights fit one GPU with room for KV: one process on one GPU, one whole copy per GPU on 2 or 4 or more, behind the node router. Nothing is sharded, so there is nothing for tensor parallelism to win. Written for 1-, 2- and 4-GPU nodes; the replicas rule is UNMEASURED for dense models. A model that does not fit gets one process and the operator's layout flags, never tensor parallelism.",
   "match": {
-    "architecture_contains": ["LlamaForCausalLM", "MistralForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM"]
+    "architecture_contains": [
+      "LlamaForCausalLM",
+      "MistralForCausalLM",
+      "Qwen2ForCausalLM",
+      "Qwen3ForCausalLM"
+    ]
   },
   "refuse_without_gpu": "no GPU is visible to this process",
   "rules": [
     {
-      "when": {"gpus": 1},
+      "when": {
+        "gpus": 1
+      },
       "layout": "single",
       "reason": "one GPU: nothing to spread across"
     },
     {
-      "when": {"gpus_min": 2, "weights_max_gpu_share": 0.6},
+      "when": {
+        "gpus_min": 2,
+        "weights_max_gpu_share": 0.6
+      },
       "layout": "replicas",
-      "reason": "the estimated weights are at most 60% of one {gpu_name}, so each of the {gpus} GPUs holds a whole copy with the other 23% of the card or more for KV (0.89 memory share minus 0.06 headroom, the engine's defaults on 80 GB). Nothing is sharded, so replicas add no communication. UNMEASURED for dense models: the plan's H3 measures 1, 2 and 4 GPUs. Nearest evidence: DeepSeek-V4-Flash on one 4x B300, replicas beat the EP convoy at every cell (out tok/s c64/c128/c256: 1,975.2/2,272.4/2,490.7 vs 1,888.7/2,023.6/2,183.4; one run each, 2026-11-05). No run compares replicas with tensor parallelism for this model family."
+      "reason": "the estimated weights are at most 60% of one {gpu_name}, so each of the {gpus} GPUs holds a whole copy with the other 23% of the card or more for KV (0.89 memory share minus 0.06 headroom, the engine's defaults on 80 GB). Nothing is sharded, so replicas add no communication. UNMEASURED for dense models. No run compares replicas with tensor parallelism for this model family."
     },
     {
-      "when": {"gpus_min": 2},
+      "when": {
+        "gpus_min": 2
+      },
       "layout": "single",
       "reason": "the weights are not known to fit one {gpu_name} with KV room (over 60% of its memory, or config.json lacks the fields the estimate needs); one process. Tensor parallelism is not chosen here; pass --layout and its flags to try it"
     }

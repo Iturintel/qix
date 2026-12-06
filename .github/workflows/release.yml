@@ -11,8 +11,9 @@
 # cannot publish.
 #
 # The wheel recipe is the one the private repository measured (cp310 + cp312, manylinux_2_28, CUDA 12.9 toolkit,
-# torch 2.8.0, about 22.5 MB per wheel). torch and the CUDA runtime are not bundled: torch's own wheel and its
-# nvidia-* dependencies supply them.
+# torch 2.8.0; 22.5 MB per wheel for 0.1.0, which had no FP8 GEMM kernels, and the check step below fails a wheel
+# over 100 MB). torch, the CUDA runtime and cuBLASLt are not bundled: torch's own wheel and its nvidia-*
+# dependencies supply them.
 #
 # Written by oss/prepare_public.py from the private repository (oss/public-release.yml).
 name: release
@@ -34,6 +35,12 @@ env:
   WHEEL_TORCH_INDEX: "https://download.pytorch.org/whl/cu128"
   # The GPU families the release supports: Ampere (80), Ada (89), Hopper (90), Blackwell (100, 103).
   WHEEL_CUDA_ARCHS: "80;89;90;100;103"
+  # Extra CMake flags; setup.py appends CMAKE_ARGS to its configure. TND_ENABLE_FP8_GEMM is OFF by default,
+  # and without it no FP8 TMA kernel is compiled: not the Hopper FP8 GEMM, not the Blackwell one, and not the
+  # gpt-oss expert GEMM (moe_grouped_gemm_w4a16_sm90), so 0.1.0 could not serve gpt-oss on an H100 or H200.
+  # TND_ENABLE_FP8_SM90 and TND_ENABLE_FP8_SM100 default ON and follow it, each only when its arch (90, 100/103)
+  # is listed above; both compile against CUTLASS 4.x, a second checkout beside the v3.5.1 that CUDA 12.9 picks.
+  WHEEL_CMAKE_ARGS: "-DTND_ENABLE_FP8_GEMM=ON"
 
 jobs:
   wheels:
@@ -64,7 +71,7 @@ jobs:
 
       - name: Build in manylinux_2_28
         run: |
-          docker run --rm -e WHEEL_TORCH -e WHEEL_TORCH_INDEX -e WHEEL_CUDA_ARCHS -v "$PWD":/src \
+          docker run --rm -e WHEEL_TORCH -e WHEEL_TORCH_INDEX -e WHEEL_CUDA_ARCHS -e WHEEL_CMAKE_ARGS -v "$PWD":/src \
             quay.io/pypa/manylinux_2_28_x86_64 bash -c '
           set -euo pipefail
           dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
@@ -74,7 +81,7 @@ jobs:
                  CUDAHOSTCXX=/opt/rh/gcc-toolset-12/root/usr/bin/g++
           curl -sSf https://sh.rustup.rs | sh -s -- -y >/dev/null 2>&1
           git config --global --add safe.directory /src
-          export CUDAARCHS="$WHEEL_CUDA_ARCHS" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
+          export CUDAARCHS="$WHEEL_CUDA_ARCHS" CMAKE_ARGS="$WHEEL_CMAKE_ARGS" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
           mkdir -p /src/dist
           for TAG in cp310-cp310 cp312-cp312; do
             PY=/opt/python/$TAG/bin/python
@@ -87,6 +94,7 @@ jobs:
               --exclude libtorch.so --exclude libtorch_cpu.so --exclude libtorch_cuda.so \
               --exclude libc10.so --exclude libc10_cuda.so \
               --exclude libcudart.so.12 --exclude libnvrtc.so.12 --exclude libnccl.so.2 --exclude libcuda.so.1 \
+              --exclude libcublasLt.so.12 \
               /src/raw/iturai_qix-*.whl
           done
           rm -rf /src/raw
@@ -115,6 +123,25 @@ jobs:
               || { echo "::error::$W does not declare the qix console script"; exit 1; }
             unzip -p "$W" '*.dist-info/METADATA' | grep -qx "Requires-Dist: torch==$WHEEL_TORCH" \
               || { echo "::error::$W does not require torch==$WHEEL_TORCH"; exit 1; }
+            # The gpt-oss expert GEMM must be in the library whenever Hopper (90/90a) is in the arch list: without
+            # it tnd/models/gpt_oss.py refuses to serve gpt-oss on an H100 or H200, and nothing else fails.
+            # nm sees the C++ impl, strings the op name; both are compiled out by one #ifdef. The output is
+            # collected first and tested with `case`: `grep -q` in a pipe under pipefail reports a match as a
+            # failure (SIGPIPE).
+            case ";$WHEEL_CUDA_ARCHS;" in
+              *";90;"*|*";90a;"*)
+                SO="$(mktemp)"
+                unzip -p "$W" tnd/libtnd_paged_cuda.so > "$SO"
+                SYMS="$(nm -DC "$SO" 2>/dev/null || true)$(objdump -T "$SO" 2>/dev/null || true)$(strings -a "$SO" 2>/dev/null || true)"
+                rm -f "$SO"
+                [ -n "$SYMS" ] || { echo "::error::no nm/objdump/strings output for $W tnd/libtnd_paged_cuda.so"; exit 1; }
+                case "$SYMS" in
+                  *moe_grouped_gemm_w4a16_sm90*) echo "$W: carries moe_grouped_gemm_w4a16_sm90" ;;
+                  *) echo "::error::$W tnd/libtnd_paged_cuda.so has no moe_grouped_gemm_w4a16_sm90: gpt-oss cannot run on Hopper."
+                     echo "::error::It is built only with -DTND_ENABLE_FP8_GEMM=ON (WHEEL_CMAKE_ARGS), CUDA >= 12.0 and 90 in WHEEL_CUDA_ARCHS; look for \"TND_ENABLE_FP8_SM90\" in the configure output."
+                     exit 1 ;;
+                esac ;;
+            esac
             BYTES=$(stat -c %s "$W")
             [ "$BYTES" -le 100000000 ] || { echo "::error::$W is $BYTES bytes, over PyPI's 100 MB default limit"; exit 1; }
             echo "$W: $BYTES bytes"

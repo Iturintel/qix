@@ -1920,6 +1920,7 @@ if(TND_BUILD_TESTS)
         tests/test_server_detok.cpp
         tests/test_server_chat_template.cpp
         tests/test_server_dsv4_chat.cpp
+        tests/test_server_think_split.cpp
         tests/test_server_loop_stub.cpp
         tests/test_server_engine_metrics_page.cpp
         tests/test_server_window_stats.cpp

@@ -15,6 +15,7 @@ from __future__ import annotations
 import sys
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import torch
@@ -22,6 +23,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from tnd.kernels import moe_gemm                                      # noqa: E402
+from tnd.models import gpt_oss                                       # noqa: E402
 from tnd.models.deepseek_v4_quant import dequant_mxfp4                # noqa: E402
 from tnd.models.gpt_oss import (                                      # noqa: E402
     EXPERT_SUFFIXES, SWIGLU_ALPHA, GptOssMoE, GptOssMxFp4Experts, GptOssMxFp4Residency,
@@ -219,6 +221,19 @@ class GptOssRouterAndActivationTest(unittest.TestCase):
         with self.assertRaises(ValueError):                     # wrong hidden size
             moe.experts(torch.randn(2, HIDDEN + 1), torch.zeros(2, TOP_K, dtype=torch.int64),
                         torch.ones(2, TOP_K), allow_oracle=True)
+
+    def test_a_gpu_without_the_kernel_names_the_fix_that_applies_to_it(self):
+        """an H100 needs a build with -DTND_ENABLE_FP8_GEMM=ON; any other GPU never runs it."""
+        x = unittest.mock.MagicMock(is_cuda=True, device=torch.device("cuda", 0))
+        for cap, want, not_want in (((9, 0), "-DTND_ENABLE_FP8_GEMM=ON", "this GPU is"),
+                                    ((8, 0), "this GPU is sm_80", "CMAKE_ARGS"),
+                                    ((10, 0), "this GPU is sm_100", "CMAKE_ARGS")):
+            with unittest.mock.patch.object(gpt_oss, "kernel_available", return_value=False), \
+                 unittest.mock.patch.object(torch.cuda, "get_device_capability", return_value=cap):
+                with self.assertRaises(RuntimeError) as raised:
+                    gpt_oss.grouped_experts(x, None, None, None, 0, allow_oracle=False)
+            self.assertIn(want, str(raised.exception))
+            self.assertNotIn(not_want, str(raised.exception))
 
     def test_the_sm90_kernel_is_absent_here_so_the_oracle_is_what_ran(self):
         """Pins why this suite is CPU-honest: the op is not in a CPU build."""

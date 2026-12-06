@@ -218,3 +218,25 @@ def test_every_install_path_gives_the_command():
     assert "include scripts/qix-doctor.in" in (ROOT / "MANIFEST.in").read_text()
     assert "scripts/qix-doctor.in" in (ROOT / "CMakeLists.txt").read_text()
     assert "-m qix_doctor" in (ROOT / "scripts/qix-doctor.in").read_text()
+
+
+def test_flashinfer_hint_prints_the_wheels_range_and_0_7_is_a_warning():
+    """The install hint is the wheel's own range (setup.py CUDA_DEPENDENCIES) and says 0.7 is not supported yet;
+    an installed 0.7 is a WARN (no GPU run has measured it). The DEB's 0.6.18 passes."""
+    import re
+    from pathlib import Path
+
+    setup = (Path(__file__).resolve().parents[1] / "setup.py").read_text()
+    wheel = re.search(r'CUDA_DEPENDENCIES = \("flashinfer-python>=([\d.]+),<([\d.]+)",\)', setup)
+    assert wheel and (doctor.FLASHINFER_FLOOR, doctor.FLASHINFER_CEILING) == wheel.groups()
+    missing = by_name(doctor.run_checks(healthy(packages={"torch": "2.8.0+cu128"})))["FlashInfer"]
+    assert missing.status == doctor.FAIL
+    assert missing.fix.startswith('pip install "flashinfer-python>=0.6.13,<0.6.18"')
+    assert "0.7 is not supported yet" in missing.fix
+    old = by_name(doctor.run_checks(healthy(packages={"torch": "2.8.0+cu128", "flashinfer-python": "0.6.8"})))
+    assert old["FlashInfer"].status == doctor.FAIL and old["FlashInfer"].fix == missing.fix
+    new = by_name(doctor.run_checks(healthy(packages={"torch": "2.8.0+cu128", "flashinfer-python": "0.7.6"})))
+    assert new["FlashInfer"].status == doctor.WARN and "not supported yet" in new["FlashInfer"].detail
+    assert new["FlashInfer"].fix == missing.fix
+    deb = by_name(doctor.run_checks(healthy(packages={"torch": "2.8.0+cu128", "flashinfer-python": "0.6.18"})))
+    assert deb["FlashInfer"].status == doctor.PASS

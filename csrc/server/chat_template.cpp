@@ -1,5 +1,6 @@
 #include "csrc/server/chat_template.h"
 
+#include <algorithm>
 #include <utility>
 
 #include <minja/chat-template.hpp>
@@ -10,6 +11,87 @@
 namespace tnd {
 namespace server {
 
+namespace {
+
+const std::string kThinkOpen = "<think>";
+const std::string kThinkClose = "</think>";
+
+// Variables the renderer sets itself; chat_template_kwargs may not replace them.
+const char* const kReservedTemplateVars[] = {"messages", "tools", "add_generation_prompt",
+                                             "bos_token", "eos_token"};
+
+bool is_space(char c) {
+    return c == ' ' || c == '\n' || c == '\t' || c == '\r';
+}
+
+void trim_left(std::string& s) {
+    size_t i = 0;
+    while (i < s.size() && is_space(s[i])) ++i;
+    s.erase(0, i);
+}
+
+void trim_right(std::string& s) {
+    size_t n = s.size();
+    while (n > 0 && is_space(s[n - 1])) --n;
+    s.resize(n);
+}
+
+// The length of the longest suffix of s[from..) that is a proper prefix of
+// `marker`.
+size_t partial_suffix(const std::string& s, size_t from, const std::string& marker) {
+    const size_t max = std::min(s.size() - from, marker.size() - 1);
+    for (size_t n = max; n > 0; --n)
+        if (s.compare(s.size() - n, n, marker, 0, n) == 0) return n;
+    return 0;
+}
+
+// The generation prompt left a `<think>` block open: the prompt ends in
+// "<think>" and whitespace.
+bool prompt_opens_think(const std::string& prompt) {
+    size_t n = prompt.size();
+    while (n > 0 && is_space(prompt[n - 1])) --n;
+    return n >= kThinkOpen.size() &&
+           prompt.compare(n - kThinkOpen.size(), kThinkOpen.size(), kThinkOpen) == 0;
+}
+
+}  // namespace
+
+ThinkReplyView think_reply_view(const std::string& text, bool final, ThinkStart start) {
+    ThinkReplyView v;
+    size_t from = 0;
+    if (start == ThinkStart::kInReply) {
+        // Leading whitespace may come before `<think>` (vLLM's Qwen3 parser
+        // finds the tag anywhere; this one only after whitespace).
+        size_t i = 0;
+        while (i < text.size() && is_space(text[i])) ++i;
+        const size_t rest = text.size() - i;
+        if (text.compare(i, kThinkOpen.size(), kThinkOpen) == 0) {
+            from = i + kThinkOpen.size();
+        } else if (!final && rest < kThinkOpen.size() &&
+                   kThinkOpen.compare(0, rest, text, i, rest) == 0) {
+            return v;  // may still grow into `<think>`
+        } else {
+            v.content = text;  // no reasoning block: the reply is the answer
+            return v;
+        }
+    }
+    const size_t p = text.find(kThinkClose, from);
+    if (p == std::string::npos) {
+        // Mid-stream, a trailing proper prefix of </think> may still grow into
+        // the marker, so it is held back. In the final view no byte follows,
+        // so the tail is reasoning text and is kept.
+        const size_t hold = final ? 0 : partial_suffix(text, from, kThinkClose);
+        v.reasoning = text.substr(from, text.size() - hold - from);
+    } else {
+        v.reasoning = text.substr(from, p - from);
+        v.content = text.substr(p + kThinkClose.size());
+        trim_left(v.content);
+    }
+    trim_left(v.reasoning);
+    trim_right(v.reasoning);
+    return v;
+}
+
 ChatTemplate::ChatTemplate(std::string source, std::string bos_token,
                            std::string eos_token)
     : source_(std::move(source)),
@@ -19,6 +101,32 @@ ChatTemplate::ChatTemplate(std::string source, std::string bos_token,
         tmpl_ = std::make_unique<minja::chat_template>(
             source_, std::move(bos_token), std::move(eos_token));
     }
+    set_reasoning_split(ReasoningSplit::kAuto);
+}
+
+std::string ChatTemplate::set_reasoning_split(ReasoningSplit mode) {
+    if (format_ == Format::kDeepseekV4) {
+        think_split_ = false;
+        return "DeepSeek-V4 format: thinking follows the request's own controls";
+    }
+    if (format_ == Format::kNewlineJoin) {
+        think_split_ = false;
+        return "no chat template: replies are not split";
+    }
+    switch (mode) {
+        case ReasoningSplit::kThink:
+            think_split_ = true;
+            return "--reasoning-parser: <think>...</think> -> reasoning_content";
+        case ReasoningSplit::kNone:
+            think_split_ = false;
+            return "--reasoning-parser none: replies are not split";
+        case ReasoningSplit::kAuto:
+            break;
+    }
+    think_split_ = source_.find(kThinkClose) != std::string::npos;
+    return think_split_
+               ? "the chat template holds </think>: <think>...</think> -> reasoning_content"
+               : "the chat template holds no </think>: replies are not split";
 }
 
 ChatTemplate ChatTemplate::deepseek_v4() {
@@ -55,7 +163,8 @@ std::string ChatTemplate::apply(const std::vector<ChatMessage>& messages,
 
 std::string ChatTemplate::apply(const std::vector<ChatMessage>& messages,
                                 const nlohmann::ordered_json& tools,
-                                bool add_generation_prompt) const {
+                                bool add_generation_prompt,
+                                const nlohmann::ordered_json& extra_context) const {
     // Fallback: no template source — join message contents with trailing
     // newlines. {user:"a"},{assistant:"b"} => "a\nb\n".
     if (empty_) {
@@ -85,6 +194,7 @@ std::string ChatTemplate::apply(const std::vector<ChatMessage>& messages,
     minja::chat_template_inputs inputs;
     inputs.messages = std::move(arr);
     inputs.add_generation_prompt = add_generation_prompt;
+    inputs.extra_context = extra_context;
 
     // No tool field anywhere: the call this function always made.
     if (!tool_path) return tmpl_->apply(inputs);
@@ -105,12 +215,29 @@ std::string ChatTemplate::apply(const std::vector<ChatMessage>& messages,
 RenderedChat ChatTemplate::render(const ChatCompletionRequest& req) const {
     RenderedChat out;
     if (format_ != Format::kDeepseekV4) {
+        // chat_template_kwargs reach the template as variables (vLLM passes
+        // them to apply_chat_template), so Qwen3 reads enable_thinking.
+        nlohmann::ordered_json extra;
+        const nlohmann::json& kw = req.chat_template_kwargs;
+        if (!kw.is_null()) {
+            if (!kw.is_object()) throw ChatRequestError("chat_template_kwargs must be an object");
+            for (const char* k : kReservedTemplateVars)
+                if (kw.contains(k))
+                    throw ChatRequestError(std::string("chat_template_kwargs.") + k +
+                                           " is set by the server and cannot be sent");
+            if (!kw.empty() && !empty_) extra = nlohmann::ordered_json(kw);
+        }
         // Tools reach the template only when they are active: `tool_choice`
-        // "none" renders none. Without tools and tool messages this is the
-        // two-argument apply.
+        // "none" renders none. Without tools, tool messages and kwargs this is
+        // the two-argument apply.
         out.prompt = apply(req.messages,
                            req.tools_active() ? req.tools : nlohmann::ordered_json(),
-                           /*add_generation_prompt=*/true);
+                           /*add_generation_prompt=*/true, extra);
+        if (think_split_) {
+            out.reply_thinking = true;
+            out.think_start =
+                prompt_opens_think(out.prompt) ? ThinkStart::kOpened : ThinkStart::kInReply;
+        }
         return out;
     }
     const Dsv4Options opt = dsv4_options_from_request(req);

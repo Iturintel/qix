@@ -705,7 +705,7 @@ TEST(ConvoyCoordinator, AlignChoiceFollowsTheLayout) {
   const tnd::ConvoyAlignChoice ep4 = tnd::convoy_align_choice(4, "127.0.0.1", 1, nullptr);
   EXPECT_EQ(ep4.hold_max, 8);
   EXPECT_FALSE(ep4.overridden);
-  EXPECT_NE(ep4.reason.find("§7.2"), std::string::npos) << ep4.reason;
+  EXPECT_NE(ep4.reason.find("aligned-prefill A/B"), std::string::npos) << ep4.reason;
   EXPECT_NE(ep4.reason.find("one run, shortened prompts"), std::string::npos);
   EXPECT_EQ(ep4.reason.find("UNMEASURED"), std::string::npos) << ep4.reason;
 

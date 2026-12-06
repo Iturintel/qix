@@ -13,7 +13,7 @@ The checks:
   GPUs              every GPU's compute capability is one qix has kernels for
   Python            3.10 or newer
   torch             exactly the release abi.json names
-  FlashInfer        installed, at least the wheel's floor
+  FlashInfer        installed, at least the wheel's floor (WARN at 0.7 or later: not supported yet)
   nvcc              found (WARN only: FlashInfer may compile a kernel at first start)
   FlashInfer kernels  FAIL when the server would refuse to start: no prebuilt kernels and no nvcc
                     (asks tnd.flashinfer_toolchain.startup_check; skipped when this build has none)
@@ -70,8 +70,14 @@ DEB_PACKAGE = "tensor-native-driver"
 
 MIN_GLIBC = (2, 28)
 MIN_PYTHON = (3, 10)
-# setup.py CUDA_DEPENDENCIES: the floor a CUDA wheel requires.
+# setup.py CUDA_DEPENDENCIES: the range a CUDA wheel requires (tests/test_doctor.py checks they agree).
+# The ceiling is the newest release with prebuilt cu128 kernels. FlashInfer 0.7 has not been measured on a GPU
+#, so 0.7 or later is a WARN.
 FLASHINFER_FLOOR = "0.6.13"
+FLASHINFER_CEILING = "0.6.18"
+FLASHINFER_UNSUPPORTED = "0.7"
+FLASHINFER_INSTALL = (f'pip install "flashinfer-python>={FLASHINFER_FLOOR},<{FLASHINFER_CEILING}" '
+                      f"(FlashInfer {FLASHINFER_UNSUPPORTED} is not supported yet)")
 FLASHINFER_DISTS = ("flashinfer-python", "flashinfer")
 SHM_FLOOR = GIB
 DISK_FAIL = 5 * GIB
@@ -355,11 +361,12 @@ def check_flashinfer(f: Facts) -> Check:
     cuda_build = bool(f.abi) and (f.abi or {}).get("torch_version") != "none"
     if not have:
         status = FAIL if cuda_build else WARN
-        return Check(name, status, "flashinfer-python is not installed",
-                     f'pip install "flashinfer-python>={FLASHINFER_FLOOR}"')
+        return Check(name, status, "flashinfer-python is not installed", FLASHINFER_INSTALL)
     if version_tuple(have) < version_tuple(FLASHINFER_FLOOR):
-        return Check(name, FAIL, f"flashinfer {have} is older than {FLASHINFER_FLOOR}",
-                     f'pip install -U "flashinfer-python>={FLASHINFER_FLOOR}"')
+        return Check(name, FAIL, f"flashinfer {have} is older than {FLASHINFER_FLOOR}", FLASHINFER_INSTALL)
+    if version_tuple(have) >= version_tuple(FLASHINFER_UNSUPPORTED):
+        return Check(name, WARN, f"flashinfer {have}: {FLASHINFER_UNSUPPORTED} or later is not supported yet",
+                     FLASHINFER_INSTALL)
     jit = f.packages.get("flashinfer-jit-cache")
     return Check(name, PASS, f"flashinfer {have}" + (f", prebuilt kernels {jit}" if jit else ""))
 

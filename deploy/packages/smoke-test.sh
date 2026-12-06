@@ -17,7 +17,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
 mode=${1:-all}
-nfpm_image=${NFPM_IMAGE:-goreleaser/nfpm:v2.43.0}
+nfpm_image=${NFPM_IMAGE:-goreleaser/nfpm:v2.49.0}
 export QIX_VERSION=${QIX_VERSION:-0.0.0}
 export QIX_PRERELEASE=${QIX_PRERELEASE:-}
 

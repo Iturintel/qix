@@ -16,7 +16,8 @@
 //                       dry-runs a contract's TND arm this way before it buys a node.
 //   --layout L          single | ep | replicas: skip the profile's layout
 //   --group-size N      with --layout (ranks per EP group, or copies)
-//   --groups N          with --layout ep (default 1)
+//   --groups N          with --layout ep: EP groups (default 1); with --layout replicas: copies,
+//                       like --group-size (a copy is one GPU, so one of the two must be 1)
 //   --profile-dir DIR   serving profiles (default: $TND_SERVING_PROFILE_DIR,
 //                       else <prefix>/share/tnd/serving-profiles)
 //   --rank-python PATH  start ranks as `PATH -m tnd.serve` (tnd.serve passes
@@ -30,7 +31,8 @@
 // --model, --host, --port and --cache-dir when no flag gives them; QIX_ARGS adds flags before the
 // command line's. A flag always wins. HF_TOKEN and HF_HOME reach every process unchanged.
 //
-// Env: TND_SERVE_RANK_CMD (rank command, default `tnd-serve-launch --`),
+// Env: TND_SERVE_INVOKED_AS (the command name `--help` prints; the qix-serve alias sets it),
+// TND_SERVE_RANK_CMD (rank command, default `tnd-serve-launch --`),
 // TND_NODE_ROUTER, TND_SERVE_LOG_DIR (default /var/log/tnd, else /tmp),
 // TND_SERVE_RANK_PORT (default --port + 10000), TND_SERVE_MASTER_PORT (default
 // $MASTER_PORT, else 29500), TND_ROUTE_KEY (ep and replicas router: session, the
@@ -75,16 +77,31 @@ namespace {
 
 void say(const std::string &s) { std::fprintf(stderr, "[tnd-serve] %s\n", s.c_str()); }
 
-void usage() {
+// `name` is the command the operator typed: `qix-serve` runs this binary through an alias
+// (the qix-serve script) that sets TND_SERVE_INVOKED_AS, so its --help says qix-serve.
+void usage(const std::string &name) {
   std::fprintf(stderr,
-               "usage: tnd-serve [--dry-run [--assume-node <family>x<count>]] [--layout single|ep|replicas --group-size N "
+               "usage: %s [--dry-run [--assume-node <family>x<count>]] [--layout single|ep|replicas --group-size N "
                "[--groups N]] [--profile-dir DIR] [--rank-python PATH] [--plugin-config FILE] [--cache-dir DIR] [--] "
-               "<tnd.serve flags>\n");
+               "<tnd.serve flags>\n",
+               name.c_str());
 }
 
 std::string env_or(const char *name, const std::string &fallback = "") {
   const char *v = std::getenv(name);
   return (v && *v) ? std::string(v) : fallback;
+}
+
+// The text after `--` of one `auto-config:` line: the reason, then its evidence (the runs and
+// numbers behind it) only with TND_AUTOCONFIG_EVIDENCE=1 (python/tnd/layout_config.py reads the
+// same switch).
+std::string with_evidence(const std::string &reason, const std::string &evidence) {
+  if (evidence.empty() || env_or("TND_AUTOCONFIG_EVIDENCE", "0") == "0") return reason;
+  return reason + "; evidence: " + evidence;
+}
+
+void say_decision(const Decision &d) {
+  say("auto-config: " + d.key + " = " + d.value + " -- " + with_evidence(d.reason, d.evidence));
 }
 
 fs::path self_dir(const char *argv0) {
@@ -243,7 +260,8 @@ int main(int argc, char **argv) {
       break;
     }
     if (a == "-h" || a == "--help") {
-      usage();
+      const char *as = std::getenv("TND_SERVE_INVOKED_AS");
+      usage((as && *as) ? as : fs::path(argv[0]).filename().string());
       return kExitOk;
     }
     if (a == "--dry-run") dry_run = true;
@@ -256,6 +274,8 @@ int main(int argc, char **argv) {
     else if (a == "--plugin-config") plugin_config = value("--plugin-config");
     else fwd.push_back(a);
   }
+  // The alias's name is for --help only; the ranks and the router do not inherit it.
+  ::unsetenv("TND_SERVE_INVOKED_AS");
   // `python -m tnd.serve --plugin-config F` hands its argv over after `--`: take the flag
   // from there too. The ranks get the file through TND_PLUGIN_CONFIG, never the flag.
   for (size_t i = 0; i < fwd.size(); ++i) {
@@ -376,6 +396,15 @@ int main(int argc, char **argv) {
   }
 
   if (!layout.empty()) {
+    // A replicas copy is one GPU: the copy count is --group-size N, or --groups N with
+    // --group-size 1 (or none). Both above 1 asks for multi-GPU copies, which no launch starts.
+    if (layout == "replicas" && group_size > 1 && groups > 1) {
+      say("FATAL: --layout replicas starts one-GPU copies; give the copy count as --group-size N or "
+          "--groups N, not both above 1 (got --group-size " + std::to_string(group_size) + " --groups " +
+          std::to_string(groups) + ")");
+      return kExitBadArgs;
+    }
+    if (layout == "replicas" && group_size < 1 && groups > 1) group_size = 1;
     if (layout != "single" && group_size < 1) {
       say("FATAL: --layout " + layout + " needs --group-size");
       return kExitBadArgs;
@@ -445,9 +474,9 @@ int main(int argc, char **argv) {
         cfg.source + "; " + std::to_string(profiles.size()) + " profile(s) in " + dir + ")");
   }
   say("auto-config: node " + node.describe());
-  for (const auto &d : plan.decisions) say("auto-config: " + d.key + " = " + d.value + " -- " + d.reason);
+  for (const auto &d : plan.decisions) say_decision(d);
   if (plan.refusal) {
-    say("auto-config: refused -- " + *plan.refusal);
+    say("auto-config: refused -- " + with_evidence(*plan.refusal, plan.refusal_evidence));
     return kExitBadArgs;
   }
   // The public port binds loopback unless --host says otherwise.
@@ -493,7 +522,7 @@ int main(int argc, char **argv) {
     const std::string key_env = env_or("TND_ROUTE_KEY");
     const Decision rk = route_key_decision(spec.layout, key_env.empty() ? nullptr : key_env.c_str());
     spec.route_key = rk.value;
-    say("auto-config: " + rk.key + " = " + rk.value + " -- " + rk.reason);
+    say_decision(rk);
   }
 
   if (dry_run) {

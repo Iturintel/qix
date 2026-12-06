@@ -844,11 +844,12 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
           // (not operator settings).
           if (const char *so = std::getenv("TND_KV_STAY_SERVICE_ORDER"); so && so[0] == '0') {
             engine_.set_kv_stay_service_order(false);
-            std::fprintf(stderr, "[tnd] KV stay set service order OFF (TND_KV_STAY_SERVICE_ORDER=0)\n");
+            std::fprintf(stderr,
+                         TND_TAG_SCHED_ADMIT "[tnd] KV stay set service order OFF (TND_KV_STAY_SERVICE_ORDER=0)\n");
           }
           if (const char *pp = std::getenv("TND_KV_STAY_PIN_PASS"); pp && pp[0] == '0') {
             engine_.set_kv_stay_pin_pass(false);
-            std::fprintf(stderr, "[tnd] KV stay set pin pass OFF (TND_KV_STAY_PIN_PASS=0)\n");
+            std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] KV stay set pin pass OFF (TND_KV_STAY_PIN_PASS=0)\n");
           }
           if (rounds > 0.0)
             std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] KV stay set ENABLED (rotation: waits bounded at about %.1f rounds)%s\n",
@@ -1097,7 +1098,7 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
       for (const int32_t b : convoy_->config().graph_buckets)
         list += (list.empty() ? "" : ",") + std::to_string(b);
       const char *src = std::getenv("TND_EP_CONVOY_BUCKETS");
-      std::fprintf(stderr, "[tnd] EP convoy decode buckets: %s (%s)\n", list.c_str(),
+      std::fprintf(stderr, TND_TAG_SERVE_CONVOY "[tnd] EP convoy decode buckets: %s (%s)\n", list.c_str(),
                    src != nullptr && src[0] != '\0' ? "TND_EP_CONVOY_BUCKETS"
                                                     : "kConvoyGraphBuckets");
     }
@@ -1384,7 +1385,7 @@ void ServeLoop::refresh_queue_cap_(const char *why) {
   if (queue_cap_.exchange(cap, std::memory_order_relaxed) == cap)
     return;
   std::fprintf(stderr,
-               "[tnd] auto-config: queue cap = %lld waiting requests -- max(max_num_seqs %d, "
+               TND_TAG_SERVE_REQUEST "[tnd] auto-config: queue cap = %lld waiting requests -- max(max_num_seqs %d, "
                "(%lld GPU KV blocks + %lld host tier slots) / max_blocks_per_seq %d = %lld "
                "sessions at the per-sequence cap); a request that arrives at the cap gets HTTP "
                "503 with Retry-After (%s)\n",
@@ -2875,9 +2876,9 @@ const char *ServeLoop::spec_async_refusal() const {
   if (cfg_.num_spec_tokens != 1)
     return "the async loop under speculation runs K=1 only (the device fix-up is "
            "written for two groups)";
-  if (convoy_ != nullptr)
+  if (convoy_ != nullptr)  // plan-2026-11-15 §7 A3 leaves this path refused
     return "the async loop under speculation does not run under the EP convoy "
-           "(plan-2026-11-15 §7 A3 leaves the convoy's schedule_ahead_raw path refused)";
+           "(the convoy's schedule_ahead_raw path is refused)";
   if (cfg_.spec_trash_block < 0)
     return "the async loop under speculation needs the model's trash block id for "
            "the async verify rows' block-table column";

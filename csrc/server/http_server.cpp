@@ -438,6 +438,15 @@ struct IdentityCall {
 };
 using InferenceHandler =
     std::function<void(const httplib::Request &, httplib::Response &, IdentityCall &)>;
+
+// A thinking reply split into reasoning and answer: DeepSeek-V4's own view
+// (it also removes V4's BOS and EOS), else the Jinja `<think>` view.
+ThinkReplyView thinking_view(const std::string &text, bool final, bool dsv4, ThinkStart start) {
+  if (!dsv4)
+    return think_reply_view(text, final, start);
+  Dsv4ReplyView d = dsv4_reply_view(text, final);
+  return {std::move(d.reasoning), std::move(d.content)};
+}
 } // namespace
 
 #ifdef TND_TESTING
@@ -510,6 +519,18 @@ HttpServer::HttpServer(ServeLoop &loop, ChatTemplate &tmpl,
   if (harmony_)
     std::fprintf(stderr, "[TND-ENGAGE][core] harmony chat responses INIT: final -> content, "
                          "analysis -> reasoning_content\n");
+  // The Jinja `<think>` split reads the tags from text decoded with special
+  // tokens skipped (Qwen3, QwQ and DeepSeek-R1 do not mark them special). A
+  // tokenizer that marks them special would leave the split nothing to find,
+  // so it is off there.
+  for (const std::string &sp : tok_.special_token_texts())
+    if (sp == "<think>" || sp == "</think>")
+      think_tags_special_ = true;
+  if (tmpl_.think_split() && !harmony_)
+    std::fprintf(stderr, "[TND-ENGAGE][core] chat reasoning split %s: <think>...</think> -> "
+                         "reasoning_content, the rest -> content\n",
+                 think_tags_special_ ? "OFF (the tokenizer marks <think> or </think> special)"
+                                     : "INIT");
   // Tool calls: the format comes from what the checkpoint declares, never from
   // its name. One start-up line says what was chosen and why.
   const bool dsv4 = tmpl_.format() == ChatTemplate::Format::kDeepseekV4;
@@ -1214,9 +1235,12 @@ int HttpServer::prepare_and_bind() {
     std::shared_ptr<CollectingSink> collect_sink;
     int prompt_tokens = 0;
     std::string id, model;
-    // DeepSeek-V4 in thinking mode: the reply is "reasoning</think>answer",
-    // split by dsv4_reply_view below.
+    // A thinking reply: DeepSeek-V4 in thinking mode ("reasoning</think>answer",
+    // dsv4_reply_view) or a Jinja template with a `<think>` block
+    // (think_reply_view, from think_start). thinking_view picks the view.
     bool think_split = false;
+    const bool dsv4_view = tmpl_.format() == ChatTemplate::Format::kDeepseekV4;
+    ThinkStart think_start = ThinkStart::kOpened;
     try {
       const bool tools_active = cr.tools_active();
       const bool forced = tool_choice_forced(cr);
@@ -1234,15 +1258,24 @@ int HttpServer::prepare_and_bind() {
                         "application/json");
         return;
       }
-      think_split = rendered.reply_thinking;
+      // Harmony keeps its channel view; a Jinja split needs its tags in text.
+      // A grammar (response_format, structured_outputs, a forced tool choice)
+      // constrains the reply from its first token, so it holds no `<think>`
+      // block: the Jinja split is off and the JSON stays in `content`, as
+      // before the split existed. (DeepSeek-V4 thinking refuses a grammar in
+      // check_structured_output_request.)
+      think_split = rendered.reply_thinking && !harmony_ &&
+                    (dsv4_view || (!think_tags_special_ && !cr.grammar.active()));
+      think_start = rendered.think_start;
       TND_MAYBE_FAIL(FailStage::kTokenize);
       std::vector<int32_t> tokens = tok_.encode(rendered.prompt);
       ServerSamplingParams sp = cr.to_sampling_params();
       // harmony_view below needs the channel markers in the decoded text; it
       // removes them itself, so a chat reply never carries them. The V4
       // thinking split needs `</think>` whether or not the checkpoint marks it
-      // special; dsv4_reply_view removes BOS/EOS itself.
-      if (harmony_ || think_split)
+      // special; dsv4_reply_view removes BOS/EOS itself. The Jinja split reads
+      // tags that are not special, so it keeps the client's setting.
+      if (harmony_ || (think_split && dsv4_view))
         sp.skip_special_tokens = false;
       if (idc.max_tokens_cap != 0 && sp.max_new_tokens > 0 &&
           static_cast<uint32_t>(sp.max_new_tokens) > idc.max_tokens_cap) [[unlikely]]
@@ -1359,7 +1392,7 @@ int HttpServer::prepare_and_bind() {
         res.set_chunked_content_provider(
             "text/event-stream",
             [sink, id, model, rid, loop, prompt_tokens, id_release, hs, ts, think_split,
-             include_usage = cr.include_usage](
+             dsv4_view, think_start, include_usage = cr.include_usage](
                 size_t /*offset*/, httplib::DataSink &data_sink) -> bool {
               // PHASE 3b — runs later, on a worker thread, after the
               // callback returned. No try above reaches here, and
@@ -1396,14 +1429,15 @@ int HttpServer::prepare_and_bind() {
                     if (ts->forced) {
                       d = ts->forced->push(delta, /*final=*/false);
                     } else {
-                      // DeepSeek-V4 thinking: the reasoning is split off first
-                      // (dsv4_reply_view), and only the answer after
+                      // A thinking reply: the reasoning is split off first
+                      // (thinking_view), and only the answer after
                       // `</think>` reaches the parser; hs->sent_content counts
                       // the answer bytes fed to it.
                       std::string fresh = std::move(delta);
                       if (think_split) {
                         hs->text += fresh;
-                        Dsv4ReplyView v = dsv4_reply_view(hs->text);
+                        ThinkReplyView v =
+                            thinking_view(hs->text, /*final=*/false, dsv4_view, think_start);
                         chunk.reasoning =
                             v.reasoning.substr(std::min(hs->sent_reasoning, v.reasoning.size()));
                         hs->sent_reasoning = v.reasoning.size();
@@ -1427,7 +1461,8 @@ int HttpServer::prepare_and_bind() {
                     hs->text += delta;
                     HarmonyView v;
                     if (think_split) {
-                      Dsv4ReplyView d = dsv4_reply_view(hs->text);
+                      ThinkReplyView d =
+                          thinking_view(hs->text, /*final=*/false, dsv4_view, think_start);
                       v.reasoning = std::move(d.reasoning);
                       v.content = std::move(d.content);
                     } else {
@@ -1459,7 +1494,8 @@ int HttpServer::prepare_and_bind() {
                 // With tools, an answer tail goes to the tool parser's last push.
                 std::string answer_tail;
                 if (hs && think_split) {
-                  Dsv4ReplyView d = dsv4_reply_view(hs->text, /*final=*/true);
+                  ThinkReplyView d =
+                      thinking_view(hs->text, /*final=*/true, dsv4_view, think_start);
                   ChatCompletionChunk tail = ChatCompletionChunk::delta(id, model, "", 0);
                   tail.content = d.content.substr(std::min(hs->sent_content, d.content.size()));
                   tail.reasoning =
@@ -1579,10 +1615,10 @@ int HttpServer::prepare_and_bind() {
         return;
       }
       std::string reasoning;
-      // DeepSeek-V4 thinking: the reasoning ends at `</think>`; the tool
-      // parser below reads only the answer after it.
+      // A thinking reply: the reasoning ends at `</think>`; the tool parser
+      // below reads only the answer after it.
       if (think_split) {
-        Dsv4ReplyView v = dsv4_reply_view(text, /*final=*/true);
+        ThinkReplyView v = thinking_view(text, /*final=*/true, dsv4_view, think_start);
         text = std::move(v.content);
         reasoning = std::move(v.reasoning);
       }

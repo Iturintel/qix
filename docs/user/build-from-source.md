@@ -76,11 +76,67 @@ ones a user is most likely to touch:
 | `TND_FORCE_CUDA` | OFF | CUDA build without `libcuda.so.1` on the build machine |
 | `TND_REQUIRE_TORCH` | ON | Fail the configure when CUDA is on and torch is missing |
 | `TND_ENABLE_FP8` | ON | FP8 KV-cache kernels (needs CUDA 11.8 or newer) |
+| `TND_ENABLE_FP8_GEMM` | OFF | The FP8 GEMM kernels, and with them the Hopper and Blackwell FP8 kernels and the gpt-oss expert GEMM (see below) |
 | `TND_ENABLE_EP` | ON | The expert-parallel all-to-all (needs CUDA, torch and NCCL) |
 | `TND_ENABLE_TP` | OFF | The tensor-parallel group (needs CUDA, torch and NCCL) |
 
 Each option's help string in `CMakeLists.txt` says what it needs. None of them is a tuning knob:
 the engine picks its run-time settings itself (see [configuration.md](configuration.md)).
+
+### gpt-oss on Hopper needs `TND_ENABLE_FP8_GEMM=ON`
+
+gpt-oss (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`) runs its experts on
+`torch.ops.tnd_paged.moe_grouped_gemm_w4a16_sm90`, an sm_90a kernel for H100 and H200. It is
+compiled only when all of these hold:
+
+- `-DTND_ENABLE_FP8_GEMM=ON` (default OFF);
+- `TND_ENABLE_FP8_SM90` is ON (its default; it is forced OFF without `TND_ENABLE_FP8_GEMM`);
+- the CUDA toolkit is 12.0 or newer, and `90` or `90a` is in the architecture list.
+
+The configure log says which: `TND_ENABLE_FP8_SM90: ON (...)`, or a line saying why it is
+disabled. Without the kernel, loading gpt-oss on an H100 or H200 stops with
+`gpt-oss experts need torch.ops.tnd_paged.moe_grouped_gemm_w4a16_sm90`.
+
+The same option also builds the Blackwell FP8 kernel when `100` or `103` is in the list and the
+toolkit is 12.9 or newer. Both kernels compile against CUTLASS 4.x, which CMake fetches beside the
+CUTLASS it uses for the rest of the build.
+
+## Build a wheel with `pip` (`CMAKE_ARGS`)
+
+`pip install .` and `pip wheel .` run CMake through `setup.py`, which leaves every option in the
+table above at its default except `TND_BUILD_TESTS` (OFF) and, when it finds no `nvcc`,
+`TND_DISABLE_CUDA` (ON). Put extra CMake flags in the
+`CMAKE_ARGS` environment variable. It is split like a shell command line and added after `setup.py`'s own flags, so a flag
+there wins. The architecture list comes from `CUDAARCHS` (see above).
+
+The released wheel is built this way, for gpt-oss on Hopper:
+
+```bash
+CUDAARCHS="80;89;90;100;103" CMAKE_ARGS="-DTND_ENABLE_FP8_GEMM=ON" \
+  pip wheel . --no-deps --no-build-isolation -w wheels/
+```
+
+To check a built wheel for the gpt-oss kernel:
+
+```bash
+unzip -p wheels/iturai_qix-*.whl tnd/libtnd_paged_cuda.so > /tmp/libtnd_paged_cuda.so
+strings -a /tmp/libtnd_paged_cuda.so | grep -c moe_grouped_gemm_w4a16_sm90   # 0 means it is missing
+```
+
+Only the prebuilt wheels (Python 3.10 and 3.12) are built with this flag. `pip install` from the
+source distribution, or on another Python version, builds with the CMake defaults and has no
+gpt-oss kernel unless you set `CMAKE_ARGS` as above. An activated conda environment with its
+compiler packages also exports `CMAKE_ARGS` (an install prefix, find-root modes); `setup.py` passes
+those to CMake too, so add your flags to it (`CMAKE_ARGS="$CMAKE_ARGS -DTND_ENABLE_FP8_GEMM=ON"`)
+or unset it first.
+
+A build with `TND_ENABLE_FP8_GEMM=ON` also has the FP8 linear op, so `--quantization fp8_e4m3fn`
+quantizes the decoder projections to FP8 through cuBLASLt. Without it, that option logs a warning
+and runs at full precision. Automatic configuration never picks FP8.
+
+`setup.py` keeps one CMake build directory per Python version under `build/`, and CMake remembers
+a `-D` value there. Removing a flag from `CMAKE_ARGS` does not turn it off again: pass the
+opposite value (`-DTND_ENABLE_FP8_GEMM=OFF`) or delete `build/`.
 
 ## Run from the build tree
 

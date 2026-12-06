@@ -37,7 +37,11 @@ permissions:
 
 env:
   UV_VERSION: "0.10.4"
-  NFPM_VERSION: "2.43.0"
+  # SHA-256 of uv-x86_64-unknown-linux-gnu.tar.gz for UV_VERSION, from that release's .sha256 file. Change it with UV_VERSION.
+  UV_SHA256: "6b52a47358deea1c5e173278bf46b2b489747a59ae31f2a4362ed5c6c1c269f7"
+  NFPM_VERSION: "2.49.0"
+  # SHA-256 of nfpm_${NFPM_VERSION}_amd64.deb, from that release's checksums.txt. Change it with NFPM_VERSION.
+  NFPM_SHA256: "45650c5f6109685436fa6ba91958eb93e09a899bb0d65dd5b7c3c66020c056d2"
   # A GitHub release asset can be at most 2 GiB.
   ASSET_LIMIT_BYTES: "2147483648"
 
@@ -87,10 +91,18 @@ jobs:
       - name: Install uv and nfpm
         run: |
           set -euo pipefail
-          curl -LsSf "https://astral.sh/uv/$UV_VERSION/install.sh" | sh
+          curl -sSfL -o /tmp/uv.tar.gz \
+            "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
+          # A download that does not match the pinned hash stops the job before it is unpacked.
+          echo "$UV_SHA256  /tmp/uv.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/uv.tar.gz -C "$HOME/.local/bin" --strip-components=1 \
+            uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           curl -sSfL -o /tmp/nfpm.deb \
             "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_amd64.deb"
+          # A download that does not match the pinned hash stops the job before dpkg runs it as root.
+          echo "$NFPM_SHA256  /tmp/nfpm.deb" | sha256sum -c -
           sudo dpkg -i /tmp/nfpm.deb
 
       - name: Build the bundle at /opt/qix

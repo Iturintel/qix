@@ -180,10 +180,6 @@ def format_missing(config: "PretrainedConfig",
     for i, m in enumerate(missing, 1):
         lines.append(f"  {i}. {m.config_field} = {m.observed!r}")
         lines.append(f"     needs: {m.needs}")
-    lines += [
-        "",
-        "Plan: docs/plans/2026-09-01-deepseek-v4-flash-30m-tpm-8xb300.md",
-    ]
     return "\n".join(lines)
 
 

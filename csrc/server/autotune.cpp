@@ -203,7 +203,7 @@ TickResult AutoTune::tick(double now_s, const WindowSnapshot &cur, const AutoTun
         if (4 * diff > s.max_num_seqs) {
           out.lines.push_back(fmt(
               "auto-config: simulate (at start): max_num_seqs %d -> %d because ctx p90<=%s of a KV pool "
-              "of %s tokens feeds %llu rows%s (rule 4, D7; unvalidated)  [%s; applies at the next start]%s",
+              "of %s tokens feeds %llu rows%s (rule 4; unvalidated)  [%s; applies at the next start]%s",
               s.max_num_seqs, proposed, fmt_tokens(ctx_p90).c_str(), fmt_tokens(pool).c_str(),
               static_cast<unsigned long long>(raw),
               raw > static_cast<uint64_t>(ceiling)

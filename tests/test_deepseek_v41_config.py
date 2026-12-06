@@ -220,7 +220,7 @@ class TheRefusal(unittest.TestCase):
         # Since 2026-11-25 the list holds only what is not built (FP4 KV storage, DSpark), and
         # the message says how V4.1 is served: TND_V41_SERVE=1, which tnd-serve's profile sets.
         order = ["TND_V41_SERVE=1", "deepseek-v41-flash.json", "FP4", "DSpark",
-                 "plan-2026-10-11-v41-flash-model-port.md"]
+                 ]
         pos = [msg.find(s) for s in order]
         self.assertNotIn(-1, pos, msg)
         self.assertEqual(pos, sorted(pos), msg)

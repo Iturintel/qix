@@ -641,16 +641,15 @@ _MEASURED = ("0.6.13", "0.6.18")
 _CUBIN_RELEASES = ("0.6.13",)
 # Feature floors: (what keys it, major, minimum flashinfer-python, why).
 # "gpu" keys on a visible GPU's compute-capability major; "cuda" on torch's
-# CUDA major.
+# CUDA major. The evidence: docs/PERFORMANCE.md row v4-fi-sparse-decode (2026-10-17) for 0.6.15,
+# section 4.2 for 0.6.18.
 _FLOORS = (
     ("gpu", 10, "0.6.15",
      "V4 sparse MLA decode imports get_trtllm_gen_multi_ctas_kv_counter_bytes "
      "(flashinfer v0.6.15 utils.py:772; absent in 0.6.13 and 0.6.14); fallback "
-     "sparse_attn_2src is 2.88 vs 1.49 ms of decode attention at 64 rows "
-     "(docs/PERFORMANCE.md row v4-fi-sparse-decode, 2026-10-17)"),
+     "sparse_attn_2src is 2.88 vs 1.49 ms of decode attention at 64 rows"),
     ("gpu", 10, "0.6.18",
-     "V4 fused MXFP8 x MXFP4 MoE: 1.9k-token prefill 6,659 -> 13,000 tok/s on a B300 "
-     "(docs/sessions/2026-10-13-v4-long-prompt-integration.md section 4.2)"),
+     "V4 fused MXFP8 x MXFP4 MoE: 1.9k-token prefill 6,659 -> 13,000 tok/s on a B300"),
     ("cuda", 13, "0.6.18",
      "every CUDA-13 run TND measured used 0.6.18; 0.6.13 on CUDA 13 is UNMEASURED"),
 )

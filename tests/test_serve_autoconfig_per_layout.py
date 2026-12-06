@@ -173,11 +173,18 @@ def test_the_layout_table_follows_layout_gpu_and_operator():
     one = ServeLayout("single", 1, "")
     d = pick(rep, {}, gpu="b300", model="deepseek_v4")
     assert d["TND_EARLY_COLLECT"].value == "1"
-    assert "tnd_rep4_fix_ec" in d["TND_EARLY_COLLECT"].reason
+    assert "measured on 4x B300 replicas" in d["TND_EARLY_COLLECT"].reason
     b200 = pick(rep, {}, gpu="b200", model="deepseek_v4")["TND_EARLY_COLLECT"]
-    assert b200.value == "0" and "pending measurement: 4x B300 arm tnd_rep4_fix_ec" in b200.reason
+    assert b200.value == "0" and "off until measured" in b200.reason
     assert "convoy" in pick(ep, {})["TND_EARLY_COLLECT"].reason
-    assert "rg_fixec" in pick(one, {})["TND_EARLY_COLLECT"].reason
+    assert "off until measured on one GPU" in pick(one, {})["TND_EARLY_COLLECT"].reason
+    # The evidence trail is logged only with TND_AUTOCONFIG_EVIDENCE=1.
+    assert not any("evidence:" in x.reason or "pending measurement" in x.reason
+                   for x in pick(rep, {}, gpu="b200").values())
+    trail_rules = {"X": (EnvRule("1", "why", pending="the next arm", evidence="the run"),)}
+    assert pick(one, {}, rules=trail_rules)["X"].reason == "why"
+    why = pick(one, {"TND_AUTOCONFIG_EVIDENCE": "1"}, rules=trail_rules)["X"].reason
+    assert why.startswith("why; evidence: the run; pending measurement") and why.endswith(": the next arm")
     assert {x.value for x in pick(ep, {}).values() if x.name == "TND_KV_HOST_PIN_POLICY"} == {"start"}
     # An operator's value wins, is not overwritten, and says so.
     env = {"TND_EARLY_COLLECT": "1"}
@@ -210,7 +217,6 @@ def test_early_collect_is_on_for_b300_replicas_with_and_without_mtp():
     under = early({}, mtp=True)
     assert under.value == "1" and not under.operator
     assert "UNMEASURED on a GPU as a pair" in under.reason
-    assert "pending measurement: with MTP: 4x B300 replicas" in under.reason
     # the other layouts and GPUs keep their rows under MTP
     b200 = layout_env_decisions(rep, {}, gpu="b200", mtp=True)
     assert {d.value for d in b200 if d.name == "TND_EARLY_COLLECT"} == {"0"}

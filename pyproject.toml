@@ -45,8 +45,11 @@ requires-python = ">=3.10"
 #                    tnd/libtnd_paged_cuda.so (csrc/torch_bindings.cpp) loads
 #                    only against that release; tnd/abi.json records it and
 #                    tnd/_abi.py refuses another one. Also
-#                    `flashinfer-python>=0.6.13`: a GPU install without the
-#                    attention kernels has a broken decode path.
+#                    `flashinfer-python>=0.6.13,<0.6.18`: a GPU install without
+#                    the attention kernels has a broken decode path. The
+#                    ceiling is the newest release with prebuilt cu128 kernels
+#                    and stays below 0.7 until a GPU run measures 0.7
+#.
 # The list itself is setup.py BASE_DEPENDENCIES and CUDA_DEPENDENCIES.
 
 license = "Apache-2.0"
@@ -65,15 +68,17 @@ qix-doctor = "qix_doctor:main"
 
 # Paths that import a package only when the feature is used, each behind an
 # ImportError that names the package:
-#   cuda     FlashInfer decode/prefill (tnd/_ep_runner.py, serve.py); floor from
-#            scripts/deb/postinst TND_PIN_FLASHINFER (the DEB pins ==0.6.13)
+#   cuda     FlashInfer decode/prefill (tnd/_ep_runner.py, serve.py); exactly
+#            setup.py CUDA_DEPENDENCIES (tests/test_engine_wheel_metadata.py
+#            checks it). The DEB keeps its own exact pins in debian/postinst:
+#            0.6.18 on a CUDA 13 host, 0.6.13 on every other.
 #   grammar  structured output, tnd/llm.py:_ensure_grammar_compiler (xgrammar)
 #   metrics  the Prometheus endpoint, tnd/observability/metrics_collector.py
 #   profiles a sampling profile, tnd/sampling_profiles.py:load_registry (PyYAML;
 #            transformers already installs it)
 
 [project.optional-dependencies]
-cuda = ["flashinfer-python>=0.6.13"]
+cuda = ["flashinfer-python>=0.6.13,<0.6.18"]
 grammar = ["xgrammar"]
 metrics = ["prometheus_client"]
 profiles = ["pyyaml"]

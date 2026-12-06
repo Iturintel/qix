@@ -62,12 +62,13 @@ std::string scalar_text(const json &j, const std::string &where) {
 }
 
 Decision parse_decision(const json &j, const std::string &where) {
-  check_keys(j, where, {"key", "value", "reason", "when"});
+  check_keys(j, where, {"key", "value", "reason", "evidence", "when"});
   if (!j.contains("key") || !j.contains("value") || !j.contains("reason"))
     fail(where, "needs key, value and reason");
   Decision d{str(j["key"], where + ".key"), scalar_text(j["value"], where + ".value"),
              str(j["reason"], where + ".reason")};
   if (d.reason.empty()) fail(where, "reason must not be empty");
+  if (j.contains("evidence")) d.evidence = str(j["evidence"], where + ".evidence");
   return d;
 }
 
@@ -298,8 +299,9 @@ bool ServingProfile::holds(const When &w, const NodeProbe &node, const ModelFact
 }
 
 ServingProfile ServingProfile::from_json(const json &j, const std::string &origin) {
-  check_keys(j, origin, {"name", "description", "match", "refuse_without_gpu", "extra_checkpoint_quant",
-                         "rules", "notes"});
+  check_keys(j, origin, {"name", "description", "evidence", "match", "refuse_without_gpu",
+                         "extra_checkpoint_quant", "rules", "notes"});
+  if (const json *v = get(j, "evidence")) str(*v, origin + ".evidence");
   ServingProfile p;
   if (!j.contains("name")) fail(origin, "needs a name");
   p.name_ = str(j["name"], origin + ".name");
@@ -334,9 +336,11 @@ ServingProfile ServingProfile::from_json(const json &j, const std::string &origi
   for (size_t i = 0; i < j["rules"].size(); ++i) {
     const json &r = j["rules"][i];
     const std::string where = at + ".rules[" + std::to_string(i) + "]";
-    check_keys(r, where, {"when", "refuse", "layout", "max_group", "reason", "args", "env", "decisions"});
+    check_keys(r, where,
+               {"when", "refuse", "layout", "max_group", "reason", "evidence", "args", "env", "decisions"});
     Rule rule;
     if (const json *v = get(r, "when")) rule.when = parse_when(*v, where + ".when", false);
+    if (const json *v = get(r, "evidence")) rule.evidence = str(*v, where + ".evidence");
     if (const json *v = get(r, "refuse")) {
       rule.refuse = str(*v, where + ".refuse");
       if (r.contains("layout")) fail(where, "a rule either refuses or sets a layout, not both");
@@ -450,16 +454,18 @@ ServingPlan ServingProfile::resolve_layout(const NodeProbe &node, const ModelFac
                 "no rule of profile " + name_ + " matches " + node.describe() + "; one process");
   } else if (rule->refuse) {
     plan.refusal = fill(*rule->refuse, node);
+    plan.refusal_evidence = rule->evidence;
     return plan;
   } else {
     const std::string reason = fill(rule->reason, node);
     if (rule->layout == "single") {
-      plan.decide("layout", "single GPU", reason);
+      plan.decide("layout", "single GPU", reason, rule->evidence);
     } else if (rule->layout == "replicas") {
       plan.layout = "replicas";
       plan.group_size = n;
       plan.groups = 1;
-      plan.decide("layout", std::to_string(n) + " replicas, one per GPU, behind tnd-node-router", reason);
+      plan.decide("layout", std::to_string(n) + " replicas, one per GPU, behind tnd-node-router", reason,
+                  rule->evidence);
     } else {
       const int g = ep_group_size(n, facts.n_routed_experts, rule->max_group);
       if (g == 1) {
@@ -474,16 +480,18 @@ ServingPlan ServingProfile::resolve_layout(const NodeProbe &node, const ModelFac
         const int idle = n - g * plan.groups;
         std::string label = std::to_string(plan.groups) + " EP group(s) of " + std::to_string(g) + " ranks";
         if (idle) label += ", " + std::to_string(idle) + " GPU(s) idle";
-        plan.decide("layout", label + ", behind tnd-node-router --on-dead fail", reason);
+        plan.decide("layout", label + ", behind tnd-node-router --on-dead fail", reason, rule->evidence);
       }
     }
     for (const auto &[k, v] : rule->args) plan.args[k] = v;
     for (const auto &[k, v] : rule->env) plan.env[k] = v;
-    for (const auto &d : rule->decisions) plan.decide(d.key, fill(d.value, node), fill(d.reason, node));
+    for (const auto &d : rule->decisions)
+      plan.decide(d.key, fill(d.value, node), fill(d.reason, node), d.evidence);
   }
   for (const auto &note : notes_)
     if (holds(note.when, node, facts, &plan))
-      plan.decide(note.decision.key, fill(note.decision.value, node), fill(note.decision.reason, node));
+      plan.decide(note.decision.key, fill(note.decision.value, node), fill(note.decision.reason, node),
+                  note.decision.evidence);
   return plan;
 }
 
@@ -494,9 +502,15 @@ ServingPlan operator_plan(const std::string &profile, const std::string &layout,
   ServingPlan plan;
   plan.profile = profile;
   plan.layout = layout;
-  plan.group_size = layout == "single" ? 1 : group_size;
+  // A replicas copy is one GPU, so `--group-size 1 --groups N` and `--group-size N` both mean N
+  // copies. Before 2026-12-05 the replicas branch dropped --groups: `--layout replicas --group-size 1
+  // --groups 2` planned one copy, and tnd-serve exec'd a single process on a 2-GPU node.
+  plan.group_size = layout == "single" ? 1 : layout == "replicas" ? group_size * groups : group_size;
   plan.groups = layout == "ep" ? groups : 1;
-  plan.decide("layout", layout, "set by --layout");
+  plan.decide("layout", layout,
+              layout == "replicas" && plan.group_size > 1
+                  ? "set by --layout: " + std::to_string(plan.group_size) + " one-GPU copies"
+                  : std::string("set by --layout"));
   return plan;
 }
 
@@ -540,13 +554,14 @@ ServingPlan ServingProfile::resolve_for_layout(const NodeProbe &node, const Mode
     for (const auto &[k, v] : rule->args) plan.args[k] = v;
     for (const auto &[k, v] : rule->env) plan.env[k] = v;
     for (const auto &d : rule->decisions)
-      plan.decide(d.key, fill(d.value, view), fill(d.reason, view) + " (" + scope + ")");
+      plan.decide(d.key, fill(d.value, view), fill(d.reason, view) + " (" + scope + ")", d.evidence);
     if (rule->args.empty() && rule->env.empty() && rule->decisions.empty())
       plan.decide("per-process settings", "none", scope + " sets none");
   }
   for (const auto &note : notes_)
     if (holds(note.when, node, facts, &plan))
-      plan.decide(note.decision.key, fill(note.decision.value, node), fill(note.decision.reason, node));
+      plan.decide(note.decision.key, fill(note.decision.value, node), fill(note.decision.reason, node),
+                  note.decision.evidence);
   if (auto why = checkpoint_refusal(facts, extra_checkpoint_quant_)) plan.refusal = std::move(*why);
   return plan;
 }

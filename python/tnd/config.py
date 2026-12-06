@@ -1364,7 +1364,7 @@ def compute_auto_num_gpu_blocks(
             "engine defect, not a setting to raise: auto-config sizes the budget, "
             "so find what holds 'used'. A [TND-MEM] line whose 'reserved' far "
             "exceeds 'torch' is memory the allocator holds and cannot return "
-            "(gpt-oss run 20261121201411: 12.29 GiB from repacking experts on "
+            "(a gpt-oss run: 12.29 GiB from repacking experts on "
             "the GPU).",
             fits, floor, floor * block_size, budget / 2**30,
             total_bytes / 2**30, gpu_memory_utilization, used_bytes / 2**30,
