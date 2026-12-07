@@ -1,0 +1,19 @@
+# Settles /etc/qix/qix.env from the instance user-data and checks the machine, on every boot, before qix.service.
+# Installed by deploy/cloud-images/files/install.sh.
+[Unit]
+Description=qix: read the settings from user-data and check the machine
+Wants=network-online.target
+After=network-online.target docker.service cloud-init.service cloud-init-network.service cloud-config.service
+Requires=docker.service
+Before=qix.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/qix-firstboot configure
+ExecStart=/usr/local/sbin/qix-firstboot doctor
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

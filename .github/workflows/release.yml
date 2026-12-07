@@ -12,8 +12,9 @@
 #
 # The wheel recipe is the one the private repository measured (cp310 + cp312, manylinux_2_28, CUDA 12.9 toolkit,
 # torch 2.8.0; 22.5 MB per wheel for 0.1.0, which had no FP8 GEMM kernels, and the check step below fails a wheel
-# over 100 MB). torch, the CUDA runtime and cuBLASLt are not bundled: torch's own wheel and its nvidia-*
-# dependencies supply them.
+# over 100 MB), run for every CPython that torch 2.8.0 publishes a wheel for: 3.10, 3.11, 3.12 and 3.13. torch 2.8.0
+# has no 3.14 wheel, so there is no cp314 build. torch, the CUDA runtime and cuBLASLt are not bundled: torch's own
+# wheel and its nvidia-* dependencies supply them.
 #
 # Written by oss/prepare_public.py from the private repository (oss/public-release.yml).
 name: release
@@ -42,9 +43,13 @@ env:
   # is listed above; both compile against CUTLASS 4.x, a second checkout beside the v3.5.1 that CUDA 12.9 picks.
   WHEEL_CMAKE_ARGS: "-DTND_ENABLE_FP8_GEMM=ON"
 
+  # One wheel per CPython. Each must have a torch==$WHEEL_TORCH wheel on $WHEEL_TORCH_INDEX and on PyPI, and an
+  # /opt/python/<tag> in the manylinux_2_28 image. 3.14 is absent because torch 2.8.0 has no cp314 wheel.
+  WHEEL_PY_TAGS: "cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313"
+
 jobs:
   wheels:
-    name: CUDA wheels (manylinux_2_28, cp310 + cp312)
+    name: CUDA wheels (manylinux_2_28, cp310 to cp313)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -71,7 +76,7 @@ jobs:
 
       - name: Build in manylinux_2_28
         run: |
-          docker run --rm -e WHEEL_TORCH -e WHEEL_TORCH_INDEX -e WHEEL_CUDA_ARCHS -e WHEEL_CMAKE_ARGS -v "$PWD":/src \
+          docker run --rm -e WHEEL_TORCH -e WHEEL_TORCH_INDEX -e WHEEL_CUDA_ARCHS -e WHEEL_PY_TAGS -e WHEEL_CMAKE_ARGS -v "$PWD":/src \
             quay.io/pypa/manylinux_2_28_x86_64 bash -c '
           set -euo pipefail
           dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
@@ -83,7 +88,7 @@ jobs:
           git config --global --add safe.directory /src
           export CUDAARCHS="$WHEEL_CUDA_ARCHS" CMAKE_ARGS="$WHEEL_CMAKE_ARGS" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
           mkdir -p /src/dist
-          for TAG in cp310-cp310 cp312-cp312; do
+          for TAG in $WHEEL_PY_TAGS; do
             PY=/opt/python/$TAG/bin/python
             export PATH=/opt/python/$TAG/bin:/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
             $PY -m pip install -q "cmake>=3.24,<4" ninja "pybind11>=2.12" "setuptools>=77" wheel numpy
@@ -109,8 +114,19 @@ jobs:
       - name: Check each wheel
         run: |
           set -euo pipefail
+          # Exactly one wheel per tag in WHEEL_PY_TAGS: a missing Python fails here, not on a user's machine.
+          for TAG in $WHEEL_PY_TAGS; do
+            N=$(find dist -maxdepth 1 -name "iturai_qix-*-$TAG-manylinux_2_28_x86_64.whl" | wc -l)
+            [ "$N" -eq 1 ] || { echo "::error::expected one $TAG wheel in dist/, found $N"; exit 1; }
+          done
           for W in dist/iturai_qix-*manylinux_2_28*.whl; do
+            TAG=$(basename "$W" | cut -d- -f3-4)
+            case " $WHEEL_PY_TAGS " in *" $TAG "*) ;; *) echo "::error::$W has tag $TAG, not one of $WHEEL_PY_TAGS"; exit 1 ;; esac
             L="$(unzip -Z1 "$W")"
+            # The extension inside must be built for the same Python: cp311-cp311 holds _paged_core.cpython-311-*.so.
+            PYV="${TAG%%-*}"
+            CORE="tnd/_paged_core.cpython-${PYV#cp}-x86_64-linux-gnu.so"
+            grep -qxF -- "$CORE" <<<"$L" || { echo "::error::$W does not hold $CORE"; exit 1; }
             for want in .data/scripts/tnd-serve .data/scripts/qix-serve .data/scripts/tnd-serve-launch .data/data/share/tnd/serving-profiles/ \
                         tnd/libtnd_paged_cuda.so tnd/abi.json tnd/_paged_core.cpython- qix_doctor.py \
                         tnd/cli.py tnd/model_aliases.json; do

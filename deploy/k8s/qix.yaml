@@ -1,0 +1,166 @@
+# qix on Kubernetes without Helm: one server on one GPU node. The page for users is docs/user/kubernetes.md.
+#
+#   kubectl apply -f deploy/k8s/qix.yaml
+#   kubectl port-forward service/qix 8000:8000
+#
+# This is what the Helm chart in deploy/helm/qix renders with its default values and model
+# Qwen/Qwen2.5-7B-Instruct. To serve another model, change QIX_MODEL below. Make the PVC as large as
+# the model's weights plus about 10 Gi.
+#
+# The server has no authentication and no TLS. The Service is ClusterIP: only pods in the cluster and
+# `kubectl port-forward` reach it. Do not change it to NodePort or LoadBalancer without an
+# authenticating proxy in front.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qix-env
+  labels:
+    app.kubernetes.io/name: qix
+    app.kubernetes.io/instance: qix
+data:
+  # The settings every qix channel shares. Extra qix-serve flags go in QIX_ARGS, for example
+  # QIX_ARGS: "--max-num-seqs 64".
+  HF_HOME: "/cache/huggingface"
+  QIX_CACHE_DIR: "/cache/qix"
+  QIX_HOST: "0.0.0.0"
+  QIX_MODEL: "Qwen/Qwen2.5-7B-Instruct"
+  QIX_PORT: "8000"
+---
+# The cache: model weights and the qix start-up, plan and kernel caches. It outlives the pod, so a
+# restart does not download the model again.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: qix-cache
+  labels:
+    app.kubernetes.io/name: qix
+    app.kubernetes.io/instance: qix
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: "200Gi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qix
+  labels:
+    app.kubernetes.io/name: qix
+    app.kubernetes.io/instance: qix
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: qix
+    app.kubernetes.io/instance: qix
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qix
+  labels:
+    app.kubernetes.io/name: qix
+    app.kubernetes.io/instance: qix
+spec:
+  replicas: 1
+  # Recreate: the old pod frees its GPUs before the new one asks for them.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: qix
+      app.kubernetes.io/instance: qix
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: qix
+        app.kubernetes.io/instance: qix
+    spec:
+      # On a cluster that needs a RuntimeClass for the NVIDIA runtime, uncomment:
+      # runtimeClassName: nvidia
+      automountServiceAccountToken: false
+      # No QIX_PORT=tcp://..., QIX_SERVICE_HOST and the like from the Service named qix: they share the
+      # QIX_ prefix with the server's settings.
+      enableServiceLinks: false
+      # SIGTERM starts a drain of at most 10 s; tnd-serve waits 30 s for its ranks before SIGKILL.
+      terminationGracePeriodSeconds: 45
+      # The image runs as user qix (uid 1000). fsGroup makes the cache volume writable by it.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 1000
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: qix
+          image: "ghcr.io/iturintel/qix:0.1.0-cu12"
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: qix-env
+          # For a gated model, create the Secret
+          #   kubectl create secret generic hf-token --from-literal=HF_TOKEN=<token>
+          # and uncomment:
+          # env:
+          #   - name: HF_TOKEN
+          #     valueFrom:
+          #       secretKeyRef:
+          #         name: hf-token
+          #         key: HF_TOKEN
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          # The port opens only after the model is loaded: 10 s x 120 = 20 minutes for that.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # A TCP check, not /health, so a rank put to sleep (503) is not restarted.
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            limits:
+              nvidia.com/gpu: 1
+          securityContext:
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: cache
+              mountPath: /cache
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: cache
+          persistentVolumeClaim:
+            claimName: qix-cache
+        # /dev/shm for the processes of a multi-GPU layout. It counts against the pod's memory.
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: "16Gi"
+      # Many clusters taint GPU nodes with nvidia.com/gpu:NoSchedule.
+      tolerations:
+        - effect: NoSchedule
+          key: nvidia.com/gpu
+          operator: Exists

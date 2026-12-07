@@ -1048,8 +1048,11 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
   //
   // The pad rows must fit the batch on every step:
   //   * decode-only step: the pads fill the batch to T_group rows, a capture
-  //     bucket; the bucket list is capped at max_num_seqs (cuda_graph.py:131-134
-  //     mirror), so T_group <= max_num_seqs;
+  //     bucket; the bucket list always holds max_num_seqs and a decode-only
+  //     round's t_max is at most max_num_seqs, so T_group <= max_num_seqs. Under
+  //     speculation the list may reach convoy_bucket_cap (2 x max_num_seqs for
+  //     DeepSeek-V4's MTP pairs, E4); those buckets only round prefill-class
+  //     rounds, whose pads are prompt-shaped;
   //   * a step where any rank has a multi-token row: T_group is the widest
   //     rank's token count, above every bucket, and each rank short of it gets
   //     at least one prefill-shaped pad row ON TOP of its real rows. The batch
@@ -1060,7 +1063,8 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
   //     127 requests and kept 1 waiting for the whole cell (2026-11-24).
   if (tnd::convoy_env_present()) {
     convoy_ = std::make_unique<tnd::ConvoyCoordinator>(
-        tnd::convoy_config_from_env(cfg_.max_num_seqs));
+        tnd::convoy_config_from_env(cfg_.max_num_seqs, cfg_.max_num_tokens,
+                                    cfg_.num_spec_tokens));
     convoy_idle_ms_ = convoy_->config().idle_poll_ms;
     // D12 (review-2026-11-10-autoconfig-optimality §8.6; c256 on 2x B200:
     // 128 of 128 rows taken) and the 4x B300 c512 aborts above are one
@@ -1812,14 +1816,21 @@ void ServeLoop::fill_rows(RowSampling &rows) {
 
 tnd::ConvoyState ServeLoop::convoy_edge(const ScheduleResult &sched,
                                         int32_t &pad_target) {
-  // T_r = planned real rows (total scheduled tokens); n_prefill_rows_r keys
-  // the group graph gate (the num_prefills == 0 lift, plan §6.1).
+  // T_r = this rank's real tokens before convoy pads (shape.tokens below: the
+  // scheduled tokens, plus the dead positions under pad mode); n_prefill_rows_r
+  // keys the group graph gate (the num_prefills == 0 lift, plan §6.1).
   // n_multi_rows / has_single give the row shape a model that runs one
   // forward per multi-token row plus one for the 1-token rows (DeepSeek-V4)
   // needs to issue the same dispatches on every rank. With
   // TND_V4_CONTEXT_BATCH=1 the context rows count as one forward
-  // (ep_row_shape.h).
-  const EpRowShape shape = ep_row_shape(sched, convoy_merge_context_rows_);
+  // (ep_row_shape.h). Under pad mode (DeepSeek-V4 MTP) a padded row reports
+  // as the pair the assembler makes of it: T_r (shape.tokens) counts its dead
+  // position and the row is prefill-class. With pad mode off shape.tokens is
+  // sched.total_tokens and every field is as before.
+  const EpRowShape shape =
+      ep_row_shape(sched, convoy_merge_context_rows_, pad_decode_rows_);
+  // The T_r this rank sends; the [TND-CONVOY-STEP] line prints the same value.
+  const int32_t T_r = shape.tokens;
   // Wire v5: this rank's deepest context, the batch assembler's max_seq_len
   // over its real rows (num_computed + num_scheduled). Rank 0's coordinator
   // picks the graph planner family from the group's maximum.
@@ -1854,7 +1865,7 @@ tnd::ConvoyState ServeLoop::convoy_edge(const ScheduleResult &sched,
   // Wire v7: this rank's context forwards (ep_row_shape.h); rank 0 prices the
   // step's lockstep route from the group's largest.
   const tnd::ConvoyState cs = convoy_->rendezvous(
-      convoy_step_++, sched.total_tokens, n_prefill_rows, n_multi_rows,
+      convoy_step_++, T_r, n_prefill_rows, n_multi_rows,
       has_single, leaving, wants_admit, continues, max_ctx, prompt_rows,
       shape.n_context_rows);
   // F3.5: the group's round period, rendezvous to rendezvous, is the only
@@ -1922,7 +1933,7 @@ tnd::ConvoyState ServeLoop::convoy_edge(const ScheduleResult &sched,
         "group_single=%d group_prefill=%d group_idle=%d free_blocks=%d "
         "prompt_rows=%d group_prompt_rows=%d rendezvous_us=%.1f\n",
         convoy_->rank(), static_cast<long long>(convoy_step_ - 1),
-        sched.total_tokens, cs.T_group, n_prefill_rows, n_multi_rows,
+        T_r, cs.T_group, n_prefill_rows, n_multi_rows,
         cs.group_multi_rows, cs.group_has_single ? 1 : 0,
         cs.group_has_prefill ? 1 : 0, cs.group_idle ? 1 : 0,
         engine_.num_free_blocks(), prompt_rows, cs.group_prompt_rows,
@@ -1981,7 +1992,7 @@ tnd::ConvoyState ServeLoop::convoy_edge(const ScheduleResult &sched,
     // Test-only leg-D probe: decode pads are 1-token rows, so clamp the
     // extra against the rows a decode-shaped batch may hold (max_num_seqs;
     // the rows past it are for prefill-shaped pads only) instead of relying
-    // on the assembler's loud abort. real_tokens == sched.total_tokens here.
+    // on the assembler's loud abort. real_tokens == T_r here.
     const int32_t extra = std::min(convoy_force_pad_tokens_,
                                    cfg_.max_num_seqs - sched.num_scheduled);
     pad_target = cs.T_group + std::max(extra, 0);
@@ -1992,7 +2003,7 @@ tnd::ConvoyState ServeLoop::convoy_edge(const ScheduleResult &sched,
                  "[TND-CONVOY-FORCEPAD] rank=%d step=%lld T_r=%d T_group=%d "
                  "pad_target=%d\n",
                  convoy_->rank(), static_cast<long long>(convoy_step_ - 1),
-                 sched.total_tokens, cs.T_group, pad_target);
+                 T_r, cs.T_group, pad_target);
     std::fflush(stderr);
   }
   return cs;
@@ -2084,9 +2095,17 @@ int32_t ServeLoop::step_once() {
     // Pad this rank's batch to T_group with inert sentinel rows (slot -1, no
     // K/V write, outputs dropped at fan-out below). A pad-idle rank
     // (num_scheduled == 0) assembles an all-pad batch — LOCKSTEP-M requires
-    // every rank to run M = T_group*k every step.
-    engine_.assemble_padded_raw(*sched, batch_, pad_target,
-                                cs.group_has_prefill);
+    // every rank to run M = T_group*k every step. A throw here comes after a
+    // rendezvous that succeeded: every peer is launching this step, and its
+    // exchanges wait for this rank. assemble_failed_ runs the step as an idle
+    // rank when it can, then fails the convoy.
+    try {
+      engine_.assemble_padded_raw(*sched, batch_, convoy_assemble_target_(pad_target),
+                                  cs.group_has_prefill);
+    } catch (const std::exception &e) {
+      assemble_failed_(e, cs, pad_target);
+      return 0;
+    }
     stamp_ep_lockstep(cs, pad_target);
   } else {
     // --- legacy fused path (byte-identical when no coordinator is attached)
@@ -2267,16 +2286,21 @@ int32_t ServeLoop::step_once() {
     // each; they are not prefill work (the async path's rule, at launch).
     // Prompt tokens are the tokens past the decode region
     // (prefill_query_tokens): a verify row's drafts are decode-region tokens.
-    const int32_t obs_prefill =
-        (convoy_ != nullptr && batch_.ep_group_has_prefill == 0)
-            ? 0
-            : std::max(0, prefill_query_tokens(batch_));
-    if (obs_depth_work >= 0.0)
-      engine_.observe_prefill_step_at_depth(obs_prefill, batch_.num_decodes,
-                                            obs_depth_work, forward_ms);
-    else
-      engine_.observe_prefill_step(obs_prefill, batch_.num_decodes, forward_ms);
-    note_prefill_time_model_();
+    // Under pad mode, see sample_prompt_tokens_: -1 = no sample this step.
+    const int32_t obs_prefill = sample_prompt_tokens_(
+        *sched, convoy_ != nullptr && batch_.ep_group_has_prefill == 0);
+    if (obs_prefill < 0) {
+      prefill_samples_skipped_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      if (obs_depth_work >= 0.0)
+        engine_.observe_prefill_step_at_depth(obs_prefill, batch_.num_decodes,
+                                              obs_depth_work, forward_ms);
+      else
+        engine_.observe_prefill_step(obs_prefill, batch_.num_decodes, forward_ms);
+      sync_prefill_samples_.fetch_add(1, std::memory_order_relaxed);
+      sync_prefill_sample_tokens_.fetch_add(obs_prefill, std::memory_order_relaxed);
+      note_prefill_time_model_();
+    }
   }
   // Convoy wire v7: the step's time prices its lockstep route on rank 0. The
   // forward returns sampled ids to the host, so its wall covers the GPU work,
@@ -2836,10 +2860,20 @@ void ServeLoop::size_async_buffers() {
   // One output per batch row, the convoy's pad rows included.
   const size_t n = static_cast<size_t>(batch_rows_);
   const size_t width = static_cast<size_t>(cfg_.num_spec_tokens) + 1;
-  // The ragged speculative buffers hold request rows only: async speculation is
-  // refused under the EP convoy (spec_async_refusal), so no pad row reaches them,
-  // and the collect is told max_num_seqs x (K + 1). Empty otherwise.
-  const size_t ragged = async_ragged_ ? static_cast<size_t>(cfg_.max_num_seqs) : 0;
+  // The ragged speculative buffers hold one entry per collected row. Without
+  // the EP convoy a batch holds request rows only, at most max_num_seqs, and
+  // the collect is told max_num_seqs x (K + 1) tokens. Under the convoy the
+  // collect hands back the convoy's pad rows too (one output per batch row,
+  // pads included), so they hold a whole batch: up to max_num_seqs real rows
+  // plus the prompt-shaped pad rows, batch_rows_ in all (BatchAssembler::
+  // max_rows), each up to K + 1 tokens. Async speculation runs under the
+  // convoy since the last E3b piece of (DeepSeek-V4
+  // MTP with pad mode; python/tnd/serve.py _async_spec_refusals checks the model
+  // can). `off` holds one entry more than rows (the offsets' end).
+  // Empty without async_ragged_.
+  const size_t ragged =
+      !async_ragged_ ? 0
+                     : static_cast<size_t>(convoy_ != nullptr ? batch_rows_ : cfg_.max_num_seqs);
   for (AsyncSlot &a : aslots_) {
     a.out_req_ids.assign(n, 0);
     a.out_tokens.assign(n, 0);
@@ -2862,13 +2896,23 @@ void ServeLoop::size_async_buffers() {
   fold_toks_.assign(n, 0);
   fold_fins_.reset(new bool[n]());
   fold_acc_.assign(ragged, 0);
-  fold_off_.assign(ragged, 0);
+  // ModelOutput's contract: offsets hold num_requests + 1 entries
+  // (scheduler_core.h). The fold reads only the first m today.
+  fold_off_.assign(async_ragged_ ? ragged + 1 : 0, 0);
 }
 
 // The async loop under speculation. python/tnd/serve.py (async_spec_choice) sets async_spec when
 // none of its refusals applies, which is the default under MTP since
-// 2026-11-26 (accept on the device, K = 1, no EP convoy, ragged MTP off,
-// TND_ASYNC_SPEC not 0); the checks here are the ones this loop can make itself.
+// 2026-11-26 (accept on the device, K = 1, TND_ASYNC_SPEC not 0; under the EP
+// convoy only when the model runs the MTP convoy step with pad mode, since the
+// last E3b piece of); the checks here are the ones
+// this loop can make itself. The convoy is no longer one of them: under it the
+// async speculative buffers hold a convoy batch (size_async_buffers), the
+// collect order and the step-time sample read this rank's own prompt rows
+// (step_prompt_rows_, sample_prompt_tokens_), and a failed convoy assemble
+// fails the convoy (assemble_failed_). The pad flag is set after this check
+// (Server::set_pad_decode_rows), so the loop cannot read it here; Python ties
+// both to the same model predicate and the EP ranks agree the flag at load.
 const char *ServeLoop::spec_async_refusal() const {
   if (!cfg_.async_spec)
     return "speculative decoding is on and ServeConfig::async_spec is off "
@@ -2876,9 +2920,6 @@ const char *ServeLoop::spec_async_refusal() const {
   if (cfg_.num_spec_tokens != 1)
     return "the async loop under speculation runs K=1 only (the device fix-up is "
            "written for two groups)";
-  if (convoy_ != nullptr)  // plan-2026-11-15 §7 A3 leaves this path refused
-    return "the async loop under speculation does not run under the EP convoy "
-           "(the convoy's schedule_ahead_raw path is refused)";
   if (cfg_.spec_trash_block < 0)
     return "the async loop under speculation needs the model's trash block id for "
            "the async verify rows' block-table column";
@@ -3109,14 +3150,15 @@ void ServeLoop::stop_for_group_() {
     on_fatal_();
 }
 
-void ServeLoop::fail_convoy(const std::exception &e) {
+void ServeLoop::fail_convoy(const std::exception &e, const char *what, bool fault_reported) {
   std::fprintf(stderr,
-               TND_TAG_SERVE_FATAL "[tnd] FATAL: the EP convoy rendezvous failed: %s\n"
+               TND_TAG_SERVE_FATAL "[tnd] FATAL: %s: %s\n"
                TND_TAG_SERVE_FATAL "[tnd] refusing new requests, failing the in-flight ones, and "
                "shutting the server down.\n",
-               e.what());
+               what, e.what());
   convoy_done_ = true;  // no `leaving` round after a failed one
-  report_fault_();
+  if (!fault_reported)
+    report_fault_();
   fatal_.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -3125,6 +3167,87 @@ void ServeLoop::fail_convoy(const std::exception &e) {
   running_.store(false, std::memory_order_release);
   if (on_fatal_)
     on_fatal_();
+}
+
+void ServeLoop::assemble_failed_(const std::exception &e, const tnd::ConvoyState &cs,
+                                 int32_t pad_target) {
+  // Before the idle step, which can block (sync loop: its forward waits for
+  // the peers' exchanges): the assembler's error, the fault report, and
+  // acceptance closed. Nothing here stops the forward or the launch: fatal_,
+  // running_ and on_fatal_ (which wakes the owner's shutdown) wait for
+  // fail_convoy below.
+  std::fprintf(stderr,
+               TND_TAG_SERVE_FATAL "[tnd] FATAL: the convoy assemble threw after its rendezvous "
+               "(%s); this rank now runs the step as an idle rank, then stops\n",
+               e.what());
+  std::fflush(stderr);
+  report_fault_();
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    accepting_ = false;
+  }
+  const IdleStep idle =
+      cs.T_group > 0 ? run_idle_step_after_failure_(cs, pad_target) : IdleStep::kNotRun;
+  std::string what = std::string("the convoy assemble threw (") + e.what() + "); ";
+  if (idle == IdleStep::kRan)
+    what += "this rank ran the step as an idle rank (an all-pad batch at the agreed "
+            "T_group=" + std::to_string(pad_target) + ") and waited for it, so its "
+            "peers' exchanges of the step were made; it sends no further report, and "
+            "each peer stops at its next rendezvous";
+  else if (idle == IdleStep::kDrained)
+    what += "the idle step ran out of GPU memory and its exchanges were drained "
+            "(lockstep kept), so its peers' exchanges of the step were made; it sends "
+            "no further report, and each peer stops at its next rendezvous";
+  else
+    what += "this rank could not run the step, so its peers wait in the step's "
+            "exchanges until their transport gives up; the convoy does not end that wait";
+  fail_convoy(std::runtime_error(what), "the EP convoy step failed after its rendezvous",
+              /*fault_reported=*/true);
+}
+
+ServeLoop::IdleStep ServeLoop::run_idle_step_after_failure_(const tnd::ConvoyState &cs,
+                                                            int32_t pad_target) {
+  // The batch an idle rank of this round runs: no row of its own, pads to the
+  // agreed T_group in the round's shape. The model's forward makes an idle
+  // rank's exchanges, as on every all-pad convoy step.
+  const ScheduleResult none{};
+  try {
+    engine_.assemble_padded_raw(none, batch_, pad_target, cs.group_has_prefill);
+    stamp_ep_lockstep(cs, pad_target);
+    RowSampling rows;
+    fill_rows(rows);
+    const bool have_rows = batch_.num_reqs > 0 && batch_.req_ids != nullptr;
+    if (async_on_) {
+      // The free slot. Then wait for it: its collect waits on its event, which
+      // the stream records after step k-1's work, so step k-1 is done too.
+      // The forward's collect is per slot (the runner keys its pending steps
+      // by slot), so step k-1 stays uncollected; nothing is folded (no
+      // step_end_raw), and the outputs land in the free slot's own buffers,
+      // sized for a whole batch (size_async_buffers).
+      async_.launch(batch_, step_sp_, have_rows ? &rows : nullptr, next_slot_);
+      (void)call_async_collect(next_slot_);
+    } else {
+      const bool is_spec = cfg_.num_spec_tokens > 0;
+      forward_(batch_, step_sp_, /*output_token_ids=*/nullptr, have_rows ? &rows : nullptr,
+               out_req_ids_.data(), out_tokens_.data(), out_finished_.get(),
+               is_spec ? accepted_counts_.data() : nullptr,
+               is_spec ? new_token_ids_.data() : nullptr,
+               is_spec ? new_token_offsets_.data() : nullptr);
+    }
+    return IdleStep::kRan;
+  } catch (const ForwardOutOfMemory &e) {
+    std::fprintf(stderr,
+                 TND_TAG_SERVE_FATAL "[tnd] the idle step after a failed convoy assemble ran "
+                 "out of GPU memory: %s\n",
+                 e.what());
+    return e.lockstep_kept ? IdleStep::kDrained : IdleStep::kNotRun;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr,
+                 TND_TAG_SERVE_FATAL "[tnd] the idle step after a failed convoy assemble did "
+                 "not run either: %s\n",
+                 e.what());
+    return IdleStep::kNotRun;
+  }
 }
 
 void ServeLoop::note_prompt_cache(const ScheduleResult &s) {
@@ -3416,8 +3539,17 @@ int32_t ServeLoop::step_once_async() {
       return 0;
     }
     convoy_step_has_no_prompt = !cs.group_has_prefill;
-    engine_.assemble_ahead_padded_raw(
-        s, batch_, cs.T_group > 0 ? pad_target : 0, cs.group_has_prefill);
+    // After the rendezvous, as in the synchronous convoy step: on a throw,
+    // assemble_failed_ runs the step as an idle rank when it can, then fails
+    // the convoy.
+    try {
+      engine_.assemble_ahead_padded_raw(
+          s, batch_, cs.T_group > 0 ? convoy_assemble_target_(pad_target) : 0,
+          cs.group_has_prefill);
+    } catch (const std::exception &e) {
+      assemble_failed_(e, cs, pad_target);
+      return 0;
+    }
     if (cs.T_group > 0) {
       stamp_ep_lockstep(cs, pad_target);
       launch_now = true;
@@ -3433,8 +3565,11 @@ int32_t ServeLoop::step_once_async() {
   first_step_done_ = true;
   const int32_t launched = sched.num_scheduled;
   const int32_t slot = next_slot_;
-  // Everything that reads step k's schedule or its rows' requests runs here,
-  // before the early fold below. That fold of step k-1 can retire a request
+  // Everything that reads step k's rows' requests runs here, before the
+  // early fold below. (The step-time sample after the fold reads only step k's
+  // ScheduleResult and batch_; the fold reads the scheduler's result but does
+  // not write it, and does not assemble.) That fold of
+  // step k-1 can retire a request
   // step k carries (EOS or a stop string) and erase its ReqState; fill_rows
   // would then throw and fail_forward would stop the server. The row still
   // runs, as on the decode path: the engine keeps it FINISHING until step k's
@@ -3443,7 +3578,7 @@ int32_t ServeLoop::step_once_async() {
   if (launch_now) {
     AsyncSlot &a = aslots_[slot];
     a.no_emit.clear();
-    a.decode = batch_.num_prefills == 0;
+    a.decode = step_prompt_rows_(sched) == 0;
     for (int32_t k = 0; k < sched.num_scheduled; ++k) {
       if (!sched.emits_token[k])
         a.no_emit.insert(sched.req_ids[k]);
@@ -3471,8 +3606,11 @@ int32_t ServeLoop::step_once_async() {
   // after it has queued part of step k: the GPU goes from k-1 to k without
   // waiting for the host, and k starts with that part as its lead. k-1's tokens
   // still go out when k-1's GPU work ends, as long as the launcher reaches its
-  // collect point before then. Not under the EP convoy (the ranks' collect
-  // order is part of the lockstep and is left as it is). Under MTP too: the
+  // collect point before then. Not under the EP convoy: there it would run
+  // inside the launch, between the enqueues of the step's exchanges, which no
+  // rank's peers agree on; it was left off when the async loop reached the
+  // convoy. The collect order OUTSIDE the launch (behind or ahead, below) is
+  // per rank and not part of the lockstep. Under MTP too: the
   // collect run from inside the launch marks no rollback itself, so a slot a
   // finished request gave back, and the new owner seeded in this launch, is
   // never marked for the dead row (mark_surviving_cuts_).
@@ -3484,7 +3622,22 @@ int32_t ServeLoop::step_once_async() {
   // runs beside that tail. A decode step in flight (10-20 ms) ends before the
   // collect point: its tokens waited ~20 ms for it and c32 lost 12.2 % on one
   // B200, so it is collected behind.
-  const bool behind = launch_now && batch_.num_prefills > 0 && inflight_;
+  //
+  // WHICH ROWS ARE PROMPT ROWS (step_prompt_rows_). With pad mode off this is
+  // the batch's prefill rows, the convoy's prompt-shaped pad rows included,
+  // as before. Under the convoy with pad mode on (DeepSeek-V4 MTP), every
+  // decode row is a pair and prefill-class, so every round with a real row
+  // pads prompt-shaped: a rank holding pairs at exactly T_group gets no pad
+  // row and a narrower rank gets one. Counting pads, the narrower rank would
+  // collect behind on every decode round and the wider one ahead. So under
+  // pad mode only this rank's real prompt rows count; a pairs-only round is a
+  // decode step on every rank, as a pairs-only step is on one GPU. The collect
+  // order may still differ between ranks when one rank holds a real prompt
+  // row and another does not, as it does with pad mode off: the collect waits
+  // on step k-1's event and folds this rank's own scheduler, it enqueues no
+  // exchange (tnd.model_runner forward_collect), and every rank has folded
+  // step k-1 before its next rendezvous either way.
+  const bool behind = launch_now && step_prompt_rows_(sched) > 0 && inflight_;
   const bool early = behind && early_collect_ && convoy_ == nullptr &&
                      !aslots_[inflight_slot_].decode;
   if (behind && !early) {
@@ -3501,11 +3654,11 @@ int32_t ServeLoop::step_once_async() {
     // decode row count alone would count them as prefill. Under the convoy
     // the batch is padded to T_group, so this is the group's width -- what the
     // step's time follows. A group step with no prompt has pad rows of one
-    // token each; they are not prefill work.
+    // token each; they are not prefill work. Under pad mode a pairs-only round
+    // pads prompt-shaped too, so a rank that cannot tell which round it is
+    // gives no sample (-1, sample_prompt_tokens_).
     a.obs_decode_rows = batch_.num_decodes;
-    a.obs_prefill_tokens = convoy_step_has_no_prompt
-                               ? 0
-                               : std::max(0, prefill_query_tokens(batch_));
+    a.obs_prefill_tokens = sample_prompt_tokens_(sched, convoy_step_has_no_prompt);
     // Depth work: this rank's rows; -1 (depth-free fit only) under the convoy,
     // as in step_once.
     a.obs_depth_work = (observe_prefill_steps_ && convoy_ == nullptr)
@@ -3513,8 +3666,9 @@ int32_t ServeLoop::step_once_async() {
                            : -1.0;
     a.launch_ns = now_ns();
     // /metrics spec counters: the rows the collect will fold (fold_spec_accepts_).
-    // Async speculation runs without the convoy, so the batch holds at most
-    // max_num_seqs rows, the buffers' size. A copy into buffers sized at start.
+    // The buffers hold every row of a batch (size_async_buffers: max_num_seqs
+    // without the convoy, batch_rows_ with it, pad rows included), so the clamp
+    // below never drops a row. A copy into buffers sized at start.
     a.spec_rows = 0;
     if (async_ragged_ && batch_.spec_k != nullptr && batch_.req_ids != nullptr) {
       const int32_t rows = std::min<int32_t>(batch_.num_reqs,
@@ -3576,6 +3730,51 @@ int32_t ServeLoop::step_once_async() {
   return launched;
 }
 
+int32_t ServeLoop::step_prompt_rows_(const ScheduleResult &s) const {
+  if (!convoy_pads_pairs_())
+    return batch_.num_prefills;
+  int32_t rows = 0;
+  for (int32_t k = 0; k < s.num_scheduled; ++k)
+    rows += s.is_prefill[k] ? 1 : 0;
+  return rows;
+}
+
+int32_t ServeLoop::sample_prompt_tokens_(const ScheduleResult &s,
+                                         bool group_no_prompt) const {
+  // The padded width: every prompt-shaped token the batch holds, the convoy's
+  // pad rows included. Under the convoy the step lasts as long as the group's
+  // widest rank, so on a round where some rank prefills this stands for it.
+  const int32_t padded_width =
+      group_no_prompt ? 0 : std::max(0, prefill_query_tokens(batch_));
+  if (!convoy_pads_pairs_())
+    return padded_width;
+  // Pad mode under the convoy: every round with a real row is prefill-shaped,
+  // so the padded width alone would count a pairs-only round's pads as prompt
+  // work.
+  if (step_prompt_rows_(s) > 0)
+    return padded_width;  // this rank prefills: the round really is a prompt round
+  if (batch_.num_reqs <= s.num_scheduled)
+    return 0;  // no prompt row and no convoy pad: this rank's batch is its own
+               // pairs, exactly T_group wide, whether or not a peer prefills;
+               // it ran no prompt-shaped token
+  // No prompt row of its own, but convoy pads: a peer is wider. Two wire
+  // fields prove a peer holds a real prompt row (with pad mode every pair
+  // reports as a multi-token CONTEXT row, first position past 0, and never as a
+  // 1-token row): a 1-token row anywhere (group_has_single, a one-token
+  // admission), or a multi-token row that is not a context row on some rank
+  // (group_multi_rows > group_context_rows: both are maxima over the ranks and
+  // a rank's context rows never exceed its multi rows, so the gap means some
+  // rank has a row of 2+ tokens starting at position 0, a fresh prompt).
+  if (batch_.ep_group_has_single != 0 ||
+      batch_.ep_group_multi_rows > batch_.ep_group_context_rows)
+    return padded_width;
+  // Otherwise this rank cannot tell a peer's prompt round (a later chunk or a
+  // resumed prompt starts past 0 and reports like a pair; a fresh prompt is
+  // hidden when a peer's pair count is the larger maximum) from a pairs-only
+  // round of a wider peer. No sample (-1): the caller skips it.
+  return -1;
+}
+
 bool ServeLoop::collect_early() {
   if (!early_ok_ || !inflight_)
     return false;
@@ -3606,7 +3805,11 @@ bool ServeLoop::collect_inflight_async() {
   // L2: this step's time. A step launched behind another one started on the
   // GPU when that one's collect returned; any other step started with its own
   // launch call, whose host time is part of what the clients wait for.
-  if (observe_prefill_steps_) {
+  // A negative prompt-token count is a step that gives no sample
+  // (sample_prompt_tokens_, pad mode under the convoy only).
+  if (observe_prefill_steps_ && p.obs_prefill_tokens < 0)
+    prefill_samples_skipped_.fetch_add(1, std::memory_order_relaxed);
+  if (observe_prefill_steps_ && p.obs_prefill_tokens >= 0) {
     const uint64_t t_start = (p.queued && async_collect_ns_ > p.launch_ns)
                                  ? async_collect_ns_
                                  : p.launch_ns;
@@ -3665,7 +3868,8 @@ int32_t ServeLoop::call_async_collect(int32_t slot) {
   if (!async_ragged_)
     return async_.collect(slot, p.out_req_ids.data(), p.out_tokens.data(),
                           p.out_finished.get());
-  SpecCutOut cut{p.cut_rows.data(), p.cut_slots.data(), 0};
+  SpecCutOut cut{p.cut_rows.data(), p.cut_slots.data(), 0,
+                 static_cast<int32_t>(p.acc.size())};
   const int32_t n = async_.collect_spec(slot, p.out_req_ids.data(), p.out_tokens.data(),
                                         p.out_finished.get(), p.acc.data(), p.ids.data(),
                                         p.off.data(), static_cast<int32_t>(p.ids.size()),

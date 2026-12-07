@@ -230,6 +230,7 @@ struct Run {
   int64_t drained = 0;
   int collect_calls = 0, collect_spec_calls = 0;
   int32_t ids_capacity = -1; // what the loop told collect_spec its token buffer holds
+  int32_t rows_capacity = -1; // and its accepted-count buffer (SpecCutOut::rows_cap)
   LoopCounters counters;      // the loop's /metrics counters after both turns
 };
 
@@ -275,11 +276,13 @@ AsyncForwardFns async_forward(Run &r, std::map<int32_t, StepOut> &pending) {
   };
   f.collect_spec = [&r, &pending](int32_t slot, uint64_t *rid, int32_t *tok, bool *fin,
                                   int32_t *acc, int32_t *ids, int32_t *off,
-                                  int32_t cap, SpecCutOut *) -> int32_t {
+                                  int32_t cap, SpecCutOut *cut) -> int32_t {
     ++r.collect_spec_calls;
     r.ids_capacity = cap;
+    r.rows_capacity = cut != nullptr ? cut->rows_cap : -1;
     const StepOut &chk = pending.at(slot);
     check_ragged_fits(static_cast<int64_t>(chk.ids.size()), cap); // as the bridge does
+    check_ragged_rows(static_cast<int64_t>(chk.rid.size()), r.rows_capacity);
     const StepOut o = pending.at(slot);
     for (size_t i = 0; i < o.rid.size(); ++i) {
       rid[i] = o.rid[i];
@@ -620,10 +623,24 @@ TEST(RaggedCheck, AnOverrunThrowsAndAFitPasses) {
 }
 
 // The loop tells the speculative collect how many tokens its slot buffer holds:
-// max_num_seqs x (K + 1).
+// max_num_seqs x (K + 1), and how many rows its accepted counts hold:
+// max_num_seqs. Without the EP convoy both sizes are what they were before the
+// convoy sizes (a whole batch, pad rows included) existed.
 TEST(ServeLoopAsyncAccept, TheCollectIsToldTheTokenCapacity) {
   const auto async = run_jobs(true);
   EXPECT_EQ(async->ids_capacity, 8 * 2);
+  EXPECT_EQ(async->rows_capacity, 8);
+}
+
+// A convoy batch of pairs (E3b): the async loop's per-row buffers hold a whole
+// batch, n accepted counts and n + 1 offsets. A result of exactly that many rows
+// is written; one row more is refused before anything is copied, loudly. An
+// unknown capacity (the synchronous crossing) is not checked, as before.
+TEST(RaggedCheck, RowsPastTheCapacityThrow) {
+  EXPECT_NO_THROW(check_ragged_rows(9, 9)); // 9 counts, 10 offsets: exactly full
+  EXPECT_THROW(check_ragged_rows(10, 9), std::runtime_error);
+  EXPECT_THROW(check_ragged_rows(-1, 9), std::runtime_error);
+  EXPECT_NO_THROW(check_ragged_rows(1 << 20, -1));
 }
 
 // A collect that refuses its result (what the bridge's checks do) stops the

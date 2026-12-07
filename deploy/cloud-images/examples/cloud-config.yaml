@@ -1,0 +1,11 @@
+#cloud-config
+# qix settings through cloud-init: write_files puts them in /etc/qix/qix.env before qix starts.
+# Do not set `defer: true` on this entry: a deferred file is written after qix has looked for it.
+write_files:
+  - path: /etc/qix/qix.env
+    owner: root:root
+    permissions: "0600"
+    content: |
+      QIX_MODEL=Qwen/Qwen2.5-7B-Instruct
+      QIX_PORT=8000
+      # HF_TOKEN=hf_xxx

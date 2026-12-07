@@ -363,12 +363,14 @@ ForwardOutOfMemory oom_from_python(py::error_already_set& e, const std::string& 
 // The serve loop's speculative output buffers: accepted count per row, the
 // rows' tokens flat, and each row's offset into them (`off` may be null).
 // `ids_cap`: how many ints `ids` holds; -1 when the caller does not say (the
-// synchronous crossing), and then nothing is checked, as before.
+// synchronous crossing), and then nothing is checked, as before. `rows_cap`:
+// how many rows `acc` holds (`off` holds one more); -1 = not said, not checked.
 struct RaggedOut {
     int32_t* acc;
     int32_t* ids;
     int32_t* off;
     int64_t ids_cap = -1;
+    int64_t rows_cap = -1;
 };
 
 // A result without `accepted_counts` on a speculative server: one token per
@@ -424,6 +426,10 @@ void copy_emitted_array(const py::handle& emitted, py::ssize_t n,
 // The speculative (ragged) outputs into the serve loop's buffers.
 void copy_ragged(const py::dict& result, py::ssize_t n, const int32_t* tok,
                  const RaggedOut& o) {
+    // n counts and n + 1 offsets, on either road below. The async collect
+    // checked already (collect_into); a capacity the sync crossing does not
+    // give (-1) is not checked.
+    check_ragged_rows(n, o.rows_cap);
     if (!result.contains("accepted_counts")) {
         one_token_per_row(n, tok, o);
         return;
@@ -493,6 +499,13 @@ int32_t collect_into(const py::object& collect_cb, int32_t slot, uint64_t* out_r
             throw std::runtime_error(
                 "async forward collect: req_ids/tokens/finished length mismatch");
         }
+        // Before any write: on the speculative collect the loop sizes every
+        // per-row buffer (out_req_ids, out_tokens, out_finished: batch rows;
+        // the accepted counts: rows_cap, never more) to hold rows_cap rows, so
+        // one check covers them all. The plain collect has no capacity to
+        // check against (AsyncForwardFns::collect takes none).
+        if (ragged != nullptr)
+            check_ragged_rows(n, ragged->rows_cap);
         const uint64_t* rid = req_ids_arr.data();
         const int32_t* tok = tokens_arr.data();
         const bool* fin = finished_arr.data();
@@ -700,7 +713,8 @@ AsyncForwardFns make_python_async_bridge(py::object launch_cb,
                                     int32_t* out_acc, int32_t* out_ids,
                                     int32_t* out_off, int32_t ids_capacity,
                                     SpecCutOut* cut) -> int32_t {
-        const RaggedOut ragged{out_acc, out_ids, out_off, ids_capacity};
+        const RaggedOut ragged{out_acc, out_ids, out_off, ids_capacity,
+                               cut != nullptr ? cut->rows_cap : -1};
         return collect_into(collect_cb, slot, out_req_ids, out_tokens, out_finished,
                             &ragged, cut);
     };

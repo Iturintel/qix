@@ -22,6 +22,7 @@ import types
 
 import torch
 
+from tnd import flashinfer_toolchain
 from tnd._ep_runner import ep_reserve_bytes
 from tnd.config import tp_wiring_requested
 from tnd.generation_config import resolve_eos_token_ids
@@ -386,6 +387,9 @@ class BaseModelRunner:
                     and mla_available()
                     and (kv_lora_rank, qk_rope_head_dim) in FLASHINFER_MLA_SUPPORTED
                 ):
+                    # With no nvcc and no prebuilt kernel, refuse here: the
+                    # except below would otherwise serve without the runner.
+                    flashinfer_toolchain.require_kernels()
                     self.kv_cache._mla_runner = FlashInferMLADecodeRunner(
                         max_num_seqs=max_batch_size,
                         max_blocks_per_seq=max_blocks_per_seq,
@@ -410,6 +414,8 @@ class BaseModelRunner:
                         f"qk_rope_head_dim={qk_rope_head_dim}); MLA decode "
                         f"runner not attached"
                     )
+            except flashinfer_toolchain.KernelUnavailable:
+                raise
             except Exception as e:
                 logger.warning(
                     f"FlashInfer MLA init failed ({e}); MLA decode runner "
@@ -606,6 +612,10 @@ class BaseModelRunner:
                 and flashinfer_available()
                 and (head_dim, block_size) in FLASHINFER_SUPPORTED
             ):
+                # With no nvcc and no prebuilt kernel, refuse here: the except
+                # below would otherwise fall back to paged_attention_v1 and serve
+                # slower without saying why (tnd.flashinfer_toolchain).
+                flashinfer_toolchain.require_kernels()
                 fp8_probe_ok = True
                 if fi_kv_dtype is torch.float8_e4m3fn:
                     # Throwaway 1-seq/1-page runners + a tiny 1-block fp8
@@ -798,6 +808,8 @@ class BaseModelRunner:
                     f"using in-tree paged_attention_v1 "
                     f"(verify falls back to K+1-sequential)"
                 )
+        except flashinfer_toolchain.KernelUnavailable:
+            raise
         except Exception as e:
             logger.warning(
                 f"FlashInfer init failed ({e}); using in-tree paged_attention_v1"

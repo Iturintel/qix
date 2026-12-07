@@ -1,6 +1,5 @@
 # The `iturai-qix` engine wheel: the `tnd` package and its C++ modules.
 # setup.py drives CMake and copies the built .so files into tnd/ (see its docstring).
-# Plan
 
 [build-system]
 requires = [
@@ -22,6 +21,19 @@ dynamic = ["version", "dependencies"]
 description = "qix: a quick inference engine. Tunes itself to your GPU, layer by layer."
 readme = "README.md"
 requires-python = ">=3.10"
+# The Pythons a CUDA wheel is released for: every CPython torch 2.8.0 publishes a
+# wheel for (oss/public-release.yml WHEEL_PY_TAGS). There is no upper bound in
+# requires-python: a source build on a newer Python takes any torch.
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: POSIX :: Linux",
+    "Environment :: GPU :: NVIDIA CUDA :: 12",
+]
 # Every third-party module the `from tnd import LLM` and `python -m tnd.serve`
 # paths import, found by installing the wheel into a fresh venv and running
 # them, not by guessing

@@ -8,6 +8,10 @@ output with the full set run on its own GPU through the same fused kernel
 (`_forward_fi`): same weights, same MXFP8 activations, so the only difference is
 the order of the per-rank sums.
 
+On a GPU outside the sm_100 family (sm_120: RTX PRO 6000, RTX 50-series) the stacks
+keep the checkpoint's "halves" layout and BF16 travels (`V4MoE._forward_a2a_bf16`);
+the reference is then the stacks' own one-GPU forward (`V4StackedExperts.forward`).
+
 Cases, every rank at once: uneven token counts per rank under one agreed row
 bound; a rank that sends nothing (a dummy forward) while the other sends; and
 the bound at its maximum.
@@ -29,14 +33,24 @@ import torch  # noqa: E402
 
 E, K, D, I = 16, 4, 1024, 512         # toy V4: 16 experts, top-4, FlashInfer-legal sizes
 ROWS = 64                             # the agreed per-rank bound (the convoy's T_group)
-REL = 2e-2
+REL = 2e-2                            # the fused MXFP8 arms: the input is quantised too
+# The BF16 arm against the one-GPU forward: only the BF16 rounding of each rank's share and
+# of the combine (2^-9 each). Measured 2.31e-3 to 2.42e-3 on 2x RTX PRO 6000 (2026-12-04).
+REL_BF16 = 4e-3
+# Share of output values whose BF16 rounding equals the one-GPU forward's: 63.3 % to 70.3 %
+# over the 5 non-empty cases of the two runs on 2x RTX PRO 6000 (2026-12-04, identical).
+# A share below 55 % means more than the two roundings moved the values.
+BF16_EQUAL_MIN = 0.55
 
 
 def _have():
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         return False, "needs 2 CUDA GPUs"
-    if torch.cuda.get_device_capability(0)[0] < 10:
-        return False, "needs Blackwell (the CuTe DSL MXFP8 x MXFP4 MoE)"
+    from tnd.kernels import sm100_family
+    if not sm100_family(0):
+        # not "major >= 10": an sm_120 GPU has neither fused kernel (2x RTX PRO 6000, 2026-12-04:
+        # "No supported CUDA architectures found for major versions [10]")
+        return False, "needs the sm_100 family (the CuTe DSL MXFP8 x MXFP4 MoE, the trtllm MoE)"
     try:
         from flashinfer.comm import MoeAlltoAll  # noqa: F401
         from flashinfer.fused_moe import cute_dsl_fused_moe_mxfp8_mxfp4  # noqa: F401
@@ -46,6 +60,24 @@ def _have():
 
 
 _OK, _SKIP = _have()
+
+
+def _have_bf16_route():
+    """2 GPUs outside the sm_100 family (sm_120, Hopper and older) with FlashInfer's
+    `MoeAlltoAll`: the case of the BF16 arm with the halves layout."""
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        return False, "needs 2 CUDA GPUs"
+    from tnd.kernels import sm100_family
+    if sm100_family(0):
+        return False, "the sm_100 family serves the fused layouts (the tests above)"
+    try:
+        from flashinfer.comm import MoeAlltoAll  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        return False, f"FlashInfer without MoeAlltoAll: {exc}"
+    return True, ""
+
+
+_BF16_OK, _BF16_SKIP = _have_bf16_route()
 
 
 def _full_experts(dev, layout):
@@ -98,7 +130,7 @@ def _worker(rank, world, out_dir, layout="interleave64"):
     full = _full_experts(dev, layout)
     moe.experts_stacked = _local_experts(full, moe.ep_expert_offset, moe.n_routed_local, dev,
                                          layout)
-    ref = full._forward_trtllm if layout == "trtllm" else full._forward_fi
+    ref = {"trtllm": full._forward_trtllm, "halves": full.forward}.get(layout, full._forward_fi)
     moe.attach_ep_dispatcher(object())
     moe._ep_a2a = make_moe_a2a(world, rank, E, K, D, ROWS)
     moe._ep_pad_rows = ROWS
@@ -117,7 +149,9 @@ def _worker(rank, world, out_dir, layout="interleave64"):
         torch.cuda.synchronize()
         rep["cases"][name] = {"n": n, "shape": list(got.shape),
                               "rel": _rel(got, want) if n else 0.0,
-                              "finite": bool(torch.isfinite(got).all())}
+                              "finite": bool(torch.isfinite(got).all()),
+                              "bf16_equal": (float((got.bfloat16() == want.bfloat16()).float().mean())
+                                             if n else 1.0)}
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
         json.dump(rep, f)
 
@@ -132,9 +166,15 @@ class V4ExpertsOverFlashInferA2A(unittest.TestCase):
         for r in reports:
             for name, c in r["cases"].items():
                 tag = f"rank {r['rank']} {name}"
+                print(f"{layout} world {world} {tag}: {c}")
                 self.assertEqual([c["n"], D], c["shape"], tag)
                 self.assertTrue(c["finite"], tag)
-                self.assertLess(c["rel"], REL, f"{tag}: {c}")
+                if layout == "halves":
+                    self.assertLess(c["rel"], REL_BF16, f"{tag}: {c}")
+                    if c["n"]:
+                        self.assertGreater(c["bf16_equal"], BF16_EQUAL_MIN, f"{tag}: {c}")
+                else:
+                    self.assertLess(c["rel"], REL, f"{tag}: {c}")
 
     def test_two_gpus(self):
         self._check(2)
@@ -149,6 +189,22 @@ class V4ExpertsOverFlashInferA2A(unittest.TestCase):
         local experts then run `trtllm_fp4_block_scale_routed_moe` with this
         rank's offset. Reference: the full set through `_forward_trtllm`."""
         self._check(2, "trtllm")
+
+
+@unittest.skipUnless(_BF16_OK, _BF16_SKIP)
+class V4ExpertsOverFlashInferA2ABf16(unittest.TestCase):
+    """sm_120: the halves layout, BF16 on the wire, the stacks' own forward (the tile
+    or the pair-GEMV) on LOCAL ids. Reference: the full set through the same forward."""
+
+    _check = V4ExpertsOverFlashInferA2A._check
+
+    def test_two_gpus(self):
+        self._check(2, "halves")
+
+    def test_four_gpus(self):
+        if torch.cuda.device_count() < 4:
+            self.skipTest("needs 4 GPUs")
+        self._check(4, "halves")
 
 
 if __name__ == "__main__":

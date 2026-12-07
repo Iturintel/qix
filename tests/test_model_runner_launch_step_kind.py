@@ -202,6 +202,15 @@ class _Event:
         return other.at - self.at
 
 
+def _stand_in(**fields):
+    """A stand-in V4 model for `_lockstep_ragged`: the given fields, plus the real
+    `_first_positions` (the row starts it reads since the MTP convoy step, #1193) with no
+    host rows handed over, so it reads them from ``positions``."""
+    model = types.SimpleNamespace(_host_rows=None, **fields)
+    model._first_positions = types.MethodType(V4ForCausalLM._first_positions, model)
+    return model
+
+
 class AMergedStepIsRecordedByContextAndFill(unittest.TestCase):
     """`_lockstep_ragged` records the merged forward's host wall and device
     time under the step's context bin and fill (`merged_step_shape`)."""
@@ -220,7 +229,7 @@ class AMergedStepIsRecordedByContextAndFill(unittest.TestCase):
             positions.append(0)
         T = qsl[-1]
         seen = {}
-        model = types.SimpleNamespace(
+        model = _stand_in(
             _ep_plan=types.SimpleNamespace(pad_rows={n_real + i for i in range(n_pad)}),
             vocab_size=8,
             _forward_ragged=lambda *a, **k: seen.setdefault("rows", int(a[0].shape[0])))
@@ -256,7 +265,7 @@ class AMergedStepIsRecordedByContextAndFill(unittest.TestCase):
         prof = StepProfile(enabled=False)
         with mock.patch("tnd.models.deepseek_v4_runner.STEP_PROFILE", prof):
             V4ForCausalLM._lockstep_ragged(
-                types.SimpleNamespace(
+                _stand_in(
                     _ep_plan=types.SimpleNamespace(pad_rows=set()), vocab_size=8,
                     _forward_ragged=lambda *a, **k: None),
                 [], torch.zeros(5, dtype=torch.long), torch.arange(5),

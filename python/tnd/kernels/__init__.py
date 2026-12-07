@@ -44,6 +44,14 @@ def sm100_family(index: int = 0) -> bool:
     return cuda_capability(index)[0] == 10
 
 
+def sm120_family(index: int = 0) -> bool:
+    """sm_120 (RTX 50-series, RTX PRO 6000 Blackwell) and sm_121 (DGX Spark): the
+    block-scaled ``mma.sync`` without tcgen05, TMEM or 2-CTA MMA, about 99 KB of
+    shared memory per block. FlashInfer's ``blackwell_sm12x`` CuTe DSL kernels are
+    built for this family (``cute_dsl_sm12x_*``, FlashInfer 0.7.6)."""
+    return cuda_capability(index)[0] == 12
+
+
 def scaled_grouped_mm_family(index: int = 0) -> bool:
     """The GPUs torch's block-scaled grouped matmul (``F.scaled_grouped_mm``, the
     mx4 MoE route) runs on: torch refuses any other with "only supported on CUDA

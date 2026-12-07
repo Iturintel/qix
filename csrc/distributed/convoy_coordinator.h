@@ -690,9 +690,16 @@ bool convoy_env_present();
 //   tnd-serve sets it to the buckets every rank captured).
 // max_num_seqs caps the injected bucket list (decode T_group can never exceed
 // the per-rank request cap, plan §6.5) exactly like CUDAGraphRunner.__init__:
-// buckets > max_num_seqs are dropped and max_num_seqs itself is appended if
-// absent, so quantization can never inflate a batch past the assembler's
-// max_num_seqs-sized buffers.
-ConvoyConfig convoy_config_from_env(int32_t max_num_seqs);
+// buckets above the cap are dropped and max_num_seqs itself is appended if
+// absent, so quantization can never inflate a decode-only batch past the
+// assembler's max_num_seqs-sized buffers. The cap is convoy_bucket_cap: with
+// num_spec_tokens K > 0 a decode row holds K + 1 tokens, so the cap is
+// min((K + 1) x max_num_seqs, max_num_tokens) (DeepSeek-V4 MTP pairs, K = 1,
+// E4 of); without speculation it is max_num_seqs
+// as before. Configuration only: nothing on the wire changes.
+int32_t convoy_bucket_cap(int32_t max_num_seqs, int32_t max_num_tokens,
+                          int32_t num_spec_tokens);
+ConvoyConfig convoy_config_from_env(int32_t max_num_seqs, int32_t max_num_tokens = 0,
+                                    int32_t num_spec_tokens = 0);
 
 } // namespace tnd

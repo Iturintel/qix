@@ -27,7 +27,7 @@ of the same model: the logits of every row the step returns and every arena to
 row count; the tolerance of tests/test_v4_prefill_graphs.py), the draft store
 and the reject flags exactly. Cases: one prompt; a group of two prompts of
 different lengths (each shorter than S); a group of three in a bucket of four (a
-dummy row); a prompt beside a verify row (through `_forward_spec`). Plus: the
+dummy row); a prompt beside a verify row (the verify row through `_pairs_into`). Plus: the
 batched `prefill_paged(last_only=True, with_mtp=True)` makes no device-to-host
 read; GRAPH_HITS reasons; `capture_prefill_graphs` under MTP.
 
@@ -63,7 +63,7 @@ COLS = 2                            # blocks per request: 1 + 2r and 2 + 2r
 MAX_REQS = 6
 NB = 1 + COLS * MAX_REQS            # arena blocks; the trash block is NB
 SHAPES = [(b, s) for b, s in R.graph_shapes() if s <= 256]
-ENV = {"TND_V4_MTP_RAGGED": "0", "TND_V4_RAGGED": "0"}
+ENV = {"TND_V4_RAGGED": "0"}
 # The tiny model (dim 64) breaks the FlashInfer and `tiled` expert kernels on a
 # CUDA host; any test that could run there pins the gemv route.
 GEMV = {"TND_V4_MOE_KERNEL": "gemv"}
@@ -486,12 +486,12 @@ class PromptGraphUnderMtpTest(unittest.TestCase):
         probe = mtp_model()
         warm(probe)
         tok0 = int(step(probe, [(0, prompt0, 0)])[0].argmax())
-        spy = mock.patch.object(R.V4ForCausalLM, "_forward_spec", autospec=True,
-                                side_effect=R.V4ForCausalLM._forward_spec)
+        spy = mock.patch.object(R.V4ForCausalLM, "_pairs_into", autospec=True,
+                                side_effect=R.V4ForCausalLM._pairs_into)
         with spy as fs:
             self._check([(0, [tok0, 0], 20), (1, tokens(30, 10), 0)], verify=(0,),
                         before=[([(0, prompt0, 0)], ())])
-        self.assertEqual(2, fs.call_count, "both copies took `_forward_spec`")
+        self.assertEqual(2, fs.call_count, "both copies took `_pairs_into`")
 
 
 class GraphHitsUnderMtpTest(unittest.TestCase):

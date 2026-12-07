@@ -274,7 +274,7 @@ def make_batch(rows, *, cols: int, stale: int, trash: int | None = None,
 
 def flat_rows(order) -> list:
     """The flat logits rows a step's result defines: both rows of every verify row, the
-    last row of every other row. `_forward_spec` leaves the others unwritten."""
+    last row of every other row. `_forward_paged` leaves the others unwritten."""
     out, lo = [], 0
     for r in order:
         n = len(r.tokens)
@@ -327,7 +327,8 @@ def verify_frame_row(q: Req, c: int, gain: int, tok: int, *, async_spec: bool) -
 
 class Recorder:
     """Wraps the model's ``forward`` (instance attribute) and keeps a device clone of
-    each call's result."""
+    each call's result and the call's ``num_decodes``. A step the runner splits
+    (`GenerationModelRunner._forward_overlap`) makes two calls; `step_logits` joins them."""
 
     def __init__(self, model):
         self.m, self.calls = model, []
@@ -336,7 +337,8 @@ class Recorder:
     def __enter__(self):
         def fwd(*a, **kw):
             out = self._orig(*a, **kw)
-            self.calls.append({"logits": out.detach().clone()})
+            self.calls.append({"logits": out.detach().clone(),
+                               "num_decodes": int(kw.get("num_decodes", 0) or 0)})
             return out
         self.m.forward = fwd
         return self
@@ -346,8 +348,34 @@ class Recorder:
         return False
 
 
+def step_logits(calls: list, batch: dict) -> torch.Tensor:
+    """The step's logits in the flat layout of the whole step (`flat_rows` indexes it).
+
+    A whole step is one model call with ``num_tokens`` rows. A mixed step the runner
+    splits (`_forward_overlap`) is two calls: the decode half, whose call has
+    ``num_decodes`` > 0 and holds the verify rows, and the prompt half. The decode
+    half's rows come first in the step's layout, whatever order the halves were
+    enqueued in, so the join is told apart by ``num_decodes`` and not by call order."""
+    nt, ndt = int(batch["num_tokens"]), int(batch.get("num_decode_tokens", 0) or 0)
+    if len(calls) == 1:
+        assert calls[0]["num_decodes"] == int(batch["num_decodes"]), (
+            f"one call with num_decodes {calls[0]['num_decodes']}, the step has {batch['num_decodes']}")
+        out = calls[0]["logits"]
+    else:
+        dec = [c for c in calls if c["num_decodes"] > 0]
+        pf = [c for c in calls if c["num_decodes"] == 0]
+        assert len(calls) == 2 and len(dec) == 1 and len(pf) == 1, (
+            f"a split step makes one decode call and one prompt call; got "
+            f"{[(c['num_decodes'], tuple(c['logits'].shape)) for c in calls]}")
+        assert int(dec[0]["logits"].shape[0]) == ndt, (
+            f"decode half {tuple(dec[0]['logits'].shape)}, num_decode_tokens {ndt}")
+        out = torch.cat([dec[0]["logits"], pf[0]["logits"]], dim=0)
+    assert int(out.shape[0]) == nt, f"step logits {tuple(out.shape)}, num_tokens {nt}"
+    return out
+
+
 class VerifyInputSpy:
-    """Records what `_verify_paged` hands the replay or the eager forward: the
+    """Records what `_decode_pairs` hands the replay or the eager forward: the
     group-major positions and slots after any fix-up, and which graph ran. Wraps
     `_VerifyGraphs.run` (when the model has graphs) and `_verify_rows` (the eager
     forward, and the body of any capture)."""
@@ -413,7 +441,7 @@ def select_faults(m) -> list:
 @dataclasses.dataclass
 class Arm:
     """What one arm left: the logits rows of steps N and N+1 that the result defines,
-    the inputs `_verify_paged` handed the forward at N+1 (and at N), the compared state
+    the inputs `_decode_pairs` handed the forward at N+1 (and at N), the compared state
     after N+1, the shift carry after N, the accept counts the host saw (host arm), the
     select-fault counters after N+1, and whether step N was still pending on the device
     when the enqueue of step N+1 returned (fixed arm; None where nothing can tell)."""
@@ -429,6 +457,7 @@ class Arm:
     msl_n1: int = 0
     diag: dict | None = None
     prefills: list = dataclasses.field(default_factory=list)
+    calls: list = dataclasses.field(default_factory=list)      # model calls of N, N+1
 
 
 #: Step N+1's row order per layout. R1, R2: verify behind step N's verify frame; R3:
@@ -564,10 +593,12 @@ class Scenario:
         with Recorder(self.m) as rec, VerifyInputSpy(self.m) as spy:
             self.io.sync(bn1)
         sync(self.r)
-        return Arm(rec_n.calls[-1]["logits"][flat_rows(on)],
-                   rec.calls[-1]["logits"][flat_rows(on1)], spy.calls, state_of(self.m),
-                   carry_n, [gains[1], gains[2]], select_faults(self.m), spy_n.calls,
-                   None, int(bn1["max_seq_len"]))
+        arm = Arm(step_logits(rec_n.calls, bn)[flat_rows(on)],
+                  step_logits(rec.calls, bn1)[flat_rows(on1)], spy.calls, state_of(self.m),
+                  carry_n, [gains[1], gains[2]], select_faults(self.m), spy_n.calls,
+                  None, int(bn1["max_seq_len"]))
+        arm.calls = [len(rec_n.calls), len(rec.calls)]
+        return arm
 
     def fixed_arm(self, start: dict, drafts: dict, *, edit_n1=None, between=None,
                   layout: str = "assembler") -> Arm:
@@ -598,11 +629,13 @@ class Scenario:
         self.io.collect(0)
         self.io.collect(1)
         sync(self.r)
-        return Arm(rec_n.calls[-1]["logits"][flat_rows(on)],
-                   rec.calls[-1]["logits"][flat_rows(on1)], spy.calls, state_of(self.m),
-                   self._carry_of(shift_n), None, select_faults(self.m), spy_n.calls,
-                   pending, int(bn1["max_seq_len"]),
-                   getattr(self.io, "diag", lambda: None)())
+        arm = Arm(step_logits(rec_n.calls, bn)[flat_rows(on)],
+                  step_logits(rec.calls, bn1)[flat_rows(on1)], spy.calls, state_of(self.m),
+                  self._carry_of(shift_n), None, select_faults(self.m), spy_n.calls,
+                  pending, int(bn1["max_seq_len"]),
+                  getattr(self.io, "diag", lambda: None)())
+        arm.calls = [len(rec_n.calls), len(rec.calls)]
+        return arm
 
     # -- the verify-only chain (steps the serve loop launches behind an in-flight step) --
     #
@@ -632,8 +665,9 @@ class Scenario:
         gains = {i: int(out["accepted_counts"][row[i]]) for i in (1, 2)}
         toks = {i: int(out["spec_emitted"][row[i]][gains[i] - 1]) for i in (1, 2)}
         e0 = {i: int(out["spec_emitted"][row[i]][0]) for i in (1, 2)}
-        return {"batch": bn, "order": order, "logits": rec.calls[-1]["logits"],
-                "spy": spy.calls, "gains": gains, "toks": toks, "e0": e0}
+        return {"batch": bn, "order": order, "logits": step_logits(rec.calls, bn),
+                "calls": len(rec.calls), "spy": spy.calls, "gains": gains, "toks": toks,
+                "e0": e0}
 
     def _chain_host_rows(self, step: str, g_a: dict, toks: dict, g_b=None):
         """Host-built rows: step N at c0 + gA, step N+1 at c0 + gA + gB."""
@@ -671,6 +705,7 @@ class Scenario:
                   [s_a["gains"][1], s_a["gains"][2], s_n["gains"][1], s_n["gains"][2]],
                   select_faults(self.m), s_n["spy"], None, int(s_n1["batch"]["max_seq_len"]))
         arm.prefills = [int(s_n["batch"]["num_prefills"]), int(s_n1["batch"]["num_prefills"])]
+        arm.calls = [s_n["calls"], s_n1["calls"]]
         return arm
 
     def chain_fixed_arm(self, start: dict, drafts: tuple, gains_a: dict, *,
@@ -705,11 +740,12 @@ class Scenario:
         self.io.collect(1)
         self.io.collect(0)
         sync(self.r)
-        arm = Arm(rec_n.calls[-1]["logits"][flat_rows(on)],
-                  rec.calls[-1]["logits"][flat_rows(on1)], spy.calls, state_of(self.m),
+        arm = Arm(step_logits(rec_n.calls, bn)[flat_rows(on)],
+                  step_logits(rec.calls, bn1)[flat_rows(on1)], spy.calls, state_of(self.m),
                   self._carry_of(shift_n), None, select_faults(self.m), spy_n.calls,
                   pending, int(bn1["max_seq_len"]), getattr(self.io, "diag", lambda: None)())
         arm.prefills = [int(bn["num_prefills"]), int(bn1["num_prefills"])]
+        arm.calls = [len(rec_n.calls), len(rec.calls)]
         return arm
 
     def poison_carry(self, values: dict):
@@ -804,13 +840,13 @@ def forced_accept(counts: dict):
     from tnd.models.deepseek_v4_runner import V4ForCausalLM as V4
     real = V4._verify_accept
 
-    def patched(self, a, token_ids, groups, b0g):
+    def patched(self, a, token_ids, groups, b0g, slots):
         if groups == 1:
-            return real(self, a, token_ids, groups, b0g)
+            return real(self, a, token_ids, groups, b0g, slots)
         bg = b0g.shape[0]
         ids = token_ids.view(-1)
         d = torch.where(ids[:bg] % 2 == 0, a[:bg].to(ids.dtype), ids[bg:])
-        out = real(self, a, torch.cat([ids[:bg], d]), groups, b0g)
+        out = real(self, a, torch.cat([ids[:bg], d]), groups, b0g, slots)
         for g in self._spec_last_accept[0].tolist():
             counts[int(g)] = counts.get(int(g), 0) + 1
         return out

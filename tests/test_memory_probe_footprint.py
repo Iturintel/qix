@@ -17,11 +17,53 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 "python"))
 
+import numpy as np  # noqa: E402
+
 from tnd.kv_growth import measured_growth_bytes  # noqa: E402
 from tnd.memory_probe import (MemoryProbe, prefill_reserve,  # noqa: E402
                               prefill_reserve_with_footprint, step_margin)
 
 GIB = 1 << 30
+
+
+def _old_mixed_batch(rows, prompt_end, decodes, decode_ctx, block_size, max_blocks_per_seq,
+                     vocab_size, dec_base, pp_base):
+    """`memory_probe.mixed_batch` at b89f3b6b0, verbatim but for its checks."""
+    bs = int(block_size)
+    rows, prompt_end, decodes, decode_ctx = int(rows), int(prompt_end), int(decodes), int(decode_ctx)
+    spec = []
+    for r in range(decodes):
+        spec.append((list(range(decode_ctx // bs)) + [int(dec_base) + r], decode_ctx, 1))
+    start = prompt_end - rows
+    spec.append((list(range(start // bs)) + list(range(int(pp_base), int(pp_base) + rows // bs)),
+                 start, rows))
+    nr = len(spec)
+    T = decodes + rows
+    bt = np.zeros((nr, int(max_blocks_per_seq)), dtype=np.int32)
+    pos, slots, lens = [], [], []
+    for i, (blocks, p0, n) in enumerate(spec):
+        bt[i, :len(blocks)] = blocks
+        p = np.arange(p0, p0 + n, dtype=np.int64)
+        pos.append(p)
+        slots.append(bt[i, p // bs].astype(np.int64) * bs + p % bs)
+        lens.append(p0 + n)
+    qsl = np.zeros(nr + 1, dtype=np.int32)
+    qsl[1:] = np.cumsum([n for _, _, n in spec])
+    return {
+        "token_ids": ((np.arange(T, dtype=np.int64) * 7919 + 13) % max(1, int(vocab_size))
+                      ).astype(np.int32),
+        "positions": np.concatenate(pos).astype(np.int32),
+        "slot_mapping": np.concatenate(slots).astype(np.int32),
+        "block_table": bt,
+        "seq_lens": np.asarray(lens, dtype=np.int32),
+        "query_start_loc": qsl,
+        "sample_indices": (qsl[1:] - 1).astype(np.int32),
+        "req_ids": np.arange(nr, dtype=np.uint64),
+        "req_indices": np.arange(nr, dtype=np.int32),
+        "num_reqs": nr, "num_tokens": T,
+        "num_decodes": decodes, "num_prefills": 1,
+        "max_seq_len": int(max(lens)),
+    }
 
 
 def _probe(live: int, foot: list, rows: int = 8192) -> MemoryProbe:
@@ -132,6 +174,36 @@ class TheMixedStepShape(unittest.TestCase):
         slots = b["slot_mapping"]
         self.assertTrue((slots // 128 >= 32).all(), "the prefix (blocks 0..31) is never written")
         self.assertEqual(sorted(set((slots[3:] // 128).tolist())), list(range(35, 43)))
+
+    def test_without_pairs_the_batch_is_the_old_code_s(self):
+        """MTP off: `mixed_batch` (now on `_row_batch`) gives its own dict of b89f3b6b0."""
+        from tnd.memory_probe import mixed_batch
+        for args in ((1024, 4096, 3, 512, 128, 64, 1000, 32, 35),
+                     (16384, 262144, 127, 8064, 128, 8192, 129280, 2048, 2175),
+                     (256, 256, 0, 256, 256, 8, 7, 1, 1)):
+            new, old = mixed_batch(*args), _old_mixed_batch(*args)
+            self.assertEqual(sorted(new), sorted(old))
+            for k in new:
+                if isinstance(new[k], np.ndarray):
+                    self.assertEqual(new[k].dtype, old[k].dtype, k)
+                    self.assertTrue(np.array_equal(new[k], old[k]), k)
+                else:
+                    self.assertEqual((type(new[k]), new[k]), (type(old[k]), old[k]), k)
+
+    def test_pairs_under_mtp(self):
+        """MTP: each decode row a pair (positions 512, 513 in its own block, seq_len 514,
+        sampled at its draft position); the token cap holds half as many decode rows."""
+        from tnd.memory_probe import mixed_batch, mixed_step_shape
+        b = mixed_batch(1024, 4096, 3, 512, 128, 64, 1000, 32, 35, pairs=True)
+        self.assertEqual((b["num_decodes"], b["num_tokens"], b["num_decode_tokens"],
+                          b["num_spec_rows"]), (3, 1030, 6, 3))
+        self.assertEqual(b["positions"][:6].tolist(), [512, 513] * 3)
+        self.assertEqual(b["slot_mapping"][:2].tolist(), [32 * 128, 32 * 128 + 1])
+        self.assertEqual(b["seq_lens"].tolist(), [514, 514, 514, 4096])
+        self.assertEqual(b["sample_indices"].tolist(), [1, 3, 5, 1029])
+        self.assertEqual(b["spec_k"].tolist(), [1, 1, 1, 0])
+        self.assertEqual(mixed_step_shape(262144, 16384, 128, 16400, 7158, 128, 1_040_000, 2)[1],
+                         8)
 
     def test_a_measured_mixed_step_drops_the_headroom(self):
         """The reserve is the largest measured footprint, the mixed step's included, and the

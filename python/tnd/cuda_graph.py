@@ -143,10 +143,27 @@ def decode_graph_buckets(top: int, convoy: bool, env=None,
     return buckets, why
 
 
-def convoy_bucket_export(captured: list, max_num_seqs: int) -> str:
+def convoy_bucket_cap(max_num_seqs: int, max_num_tokens: int = 0, row_tokens: int = 1) -> int:
+    """The largest bucket the convoy keeps: ``row_tokens x max_num_seqs``, at most
+    ``max_num_tokens`` when it is given. ``row_tokens`` is the tokens of one decode row: 1
+    without speculation; with K drafted tokens a verify row holds K + 1, so a rank of verify
+    rows reports ``T_r`` up to ``(K + 1) x max_num_seqs`` (DeepSeek-V4 MTP under the EP
+    convoy: K = 1, every decode row a pair, E4 of). The same
+    rule as `convoy_bucket_cap` in csrc/distributed/convoy_coordinator.cpp: without
+    speculation (``row_tokens`` 1) it is ``max_num_seqs``, and it is never below it."""
+    if int(row_tokens) <= 1:
+        return int(max_num_seqs)
+    cap = int(row_tokens) * int(max_num_seqs)
+    if int(max_num_tokens) > 0:
+        cap = min(cap, int(max_num_tokens))
+    return max(cap, int(max_num_seqs))
+
+
+def convoy_bucket_export(captured: list, max_num_seqs: int, cap: int | None = None) -> str:
     """The ``TND_EP_CONVOY_BUCKETS`` value the C++ convoy reads (`convoy_config_from_env`):
     the buckets EVERY graph family on EVERY rank captured (``captured``: one iterable of
-    bucket sizes per family and rank), at most ``max_num_seqs``.
+    bucket sizes per family and rank), at most ``cap`` (default ``max_num_seqs``;
+    `convoy_bucket_cap` under speculation).
 
     The convoy rounds ``T_group`` up to one of these. A bucket missing from one family would
     send that family's step eager at ``T_group`` rows (V4's selecting graphs replay only at
@@ -157,7 +174,7 @@ def convoy_bucket_export(captured: list, max_num_seqs: int) -> str:
     if not sets:
         return ""
     common = set.intersection(*sets)
-    cap = int(max_num_seqs)
+    cap = int(max_num_seqs) if cap is None else int(cap)
     return ",".join(str(b) for b in sorted(b for b in common if 0 < b <= cap))
 
 

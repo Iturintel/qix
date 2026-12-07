@@ -101,6 +101,32 @@ def agree_setting(exchange, name: str, value: int, device) -> None:
             "rank, or leave it unset.")
 
 
+def agree_settings(exchange, items, device, check=None) -> list:
+    """Every rank's values of the settings ``items`` (``[(name, value)]``), in one exchange:
+    returns the rows, one list per rank. Raises on every rank, naming every setting whose
+    values differ and each rank's value, for the settings ``check`` lists by index (all of
+    them when ``check`` is None). ``check`` may be a callable of the rows: every rank
+    computes it from the same rows, so every rank raises or none does."""
+    rows = _rows(exchange, [int(v) for _, v in items], device)
+    idx = range(len(items)) if check is None else (check(rows) if callable(check) else check)
+    bad = [i for i in idx if any(r[i] != rows[0][i] for r in rows)]
+    if bad:
+        what = "; ".join(f"{items[i][0]} ("
+                         + ", ".join(f"rank {p}: {r[i]}" for p, r in enumerate(rows)) + ")"
+                         for i in bad)
+        raise RuntimeError(
+            f"EP load agreement: the ranks disagree on {what}. Every rank stops here, before "
+            "any forward: launch every rank with the same arguments and environment.")
+    return rows
+
+
+class LoadSequenceBroken(RuntimeError):
+    """This rank left a sequence of load-time collectives part-way: it raised after its
+    peers entered the sequence, so the ranks no longer call the same collectives in the
+    same order. The start must stop: a caller that logs a load failure and goes on
+    (`tnd.model_runner.capture_model_owned_graphs`) re-raises this one."""
+
+
 def agree_all_ok(exchange, ok: bool, device) -> bool:
     """True when ``ok`` is true on every rank."""
     return all(r[0] for r in _rows(exchange, [1 if ok else 0], device))

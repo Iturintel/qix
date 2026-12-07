@@ -137,6 +137,18 @@ class TestWarmShapes:
                              bounded=False)
         assert (24576, 1) in got
 
+    def test_a_packet_too_wide_only_because_of_mtp_pairs_names_mtp(self):
+        # Item 10 of the last E3b piece of under MTP every
+        # decode row is a pair, so bucket 128 at EP2 packs 2 x 256 x 6 = 3,072 rows; with
+        # a wrapper bound of 2,048 only the doubled bucket is too wide, and the refusal
+        # says so. MTP off, the same bucket fits (1,536 rows) and names the bucket as before.
+        with pytest.raises(ValueError, match=r"bucket 128 doubled by MTP's verify rows"):
+            fi_warm_shapes([128], top_k=6, spec_active=True, ep_world=2, max_tokens=2048)
+        assert (1536, 1) in fi_warm_shapes([128], top_k=6, spec_active=False, ep_world=2,
+                                           max_tokens=2048)
+        with pytest.raises(ValueError, match=r"ep_world=2 x bucket 256 x top_k=6"):
+            fi_warm_shapes([256], top_k=6, spec_active=False, ep_world=2, max_tokens=2048)
+
     def test_sorted_and_deduplicated(self):
         got = fi_warm_shapes([16, 16, 8], top_k=6, spec_active=True, ep_world=2, max_tokens=8192,
                              bounded=False)

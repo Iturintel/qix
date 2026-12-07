@@ -1215,13 +1215,6 @@ def _async_step_finisher(proposer, num_spec_tokens: int, eos_token_ids, runner=N
     return keep, finish, mark
 
 
-#: Why the async loop under MTP cannot run with ``TND_V4_MTP_RAGGED=1``
-#: (step A3 of the async MTP loop). A mixed step's verify
-#: rows then take ``_forward_merged_spec`` → ``_ragged_spec_rows``, which never
-#: calls ``_verify_paged``, where the fix-up and the shift carry live.
-ASYNC_SPEC_RAGGED_REFUSAL = (
-    "TND_V4_MTP_RAGGED=1 sends the verify rows of mixed steps through the ragged "
-    "forward, which has no fix-up and no shift carry")
 #: The served switch was refused "until A6" while the resume defect was open
 #: (a resumed request gained a wrong token, docs/scheduler/STATUS.md). The
 #: scheduler fix is in (`RequestState::resume_target`, commits b7a137bd and
@@ -1269,11 +1262,47 @@ def _async_spec_refusals(env, model, spec_k: int, ep_convoy: bool, trash_block):
     return (
         (env.get("TND_ASYNC_SCHED", "1") == "0", ASYNC_SPEC_SCHED_OFF_REFUSAL),
         (spec_k != 1, f"K={spec_k}; only K=1 has the device fix-up"),
-        (bool(ep_convoy), "the EP convoy (TND_EP_WORLD_SIZE is set) stays synchronous"),
-        (bool(getattr(model, "spec_ragged", False)), ASYNC_SPEC_RAGGED_REFUSAL),
+        (bool(ep_convoy) and not _runs_mtp_convoy_step(model), ASYNC_SPEC_CONVOY_REFUSAL),
         (trash_block is None or int(trash_block) < 0,
          "the model has no trash block id for the async verify rows"),
     )
+
+
+#: Why the async loop under speculation stays off under the EP convoy for a model that
+#: cannot run it there (`_runs_mtp_convoy_step`).
+ASYNC_SPEC_CONVOY_REFUSAL = (
+    "the EP convoy (TND_EP_WORLD_SIZE is set) runs async speculation only for a model "
+    "with the MTP convoy step and pad mode (DeepSeek-V4 MTP with an EP world above 1); "
+    "this one has neither, so the loop stays synchronous")
+
+
+#: The start-up error of an MTP convoy model on a server without pad mode.
+MTP_PAD_MODE_MISSING_ERROR = (
+    "DeepSeek-V4 MTP under the EP convoy needs the assembler's pad mode (every decode row a "
+    "pair), and this server cannot turn it on (no set_pad_decode_rows in this _tnd_server "
+    "build, or --mtp-speculative did not reach it); without it the MTP convoy step meets "
+    "1-token decode rows its peers do not have. Every rank stops here, before serving.")
+
+
+def mtp_pad_mode_refusal(ep_convoy: bool, runs_mtp_convoy_step: bool, pad_mode: bool) -> None:
+    """Raise SystemExit when a model that runs the MTP convoy step serves under the EP
+    convoy without pad mode. Pure. Its inputs are the same on every rank (the MTP block and
+    --mtp-speculative agreed at load, one server build per group, one model), so every rank
+    stops together."""
+    if ep_convoy and runs_mtp_convoy_step and not pad_mode:
+        raise SystemExit(MTP_PAD_MODE_MISSING_ERROR)
+
+
+def _runs_mtp_convoy_step(model) -> bool:
+    """Can this model run async speculation under the EP convoy? Only DeepSeek-V4 with MTP
+    loaded and pad mode on under expert parallelism with peers (`V4ForCausalLM.
+    _mtp_convoy_on`): every rank's step is then one forward with one MTP exchange, its
+    verify rows carry the shift carry, and the C++ loop's convoy pieces are built
+    . Pad mode is set from the same predicate
+    (--mtp-speculative and the MTP block agreed at load, `GenerationModelRunner._agree_ep_start`; then ``set_pad_decode_rows``). An EP world of 1 (the predicate
+    is False there) keeps the synchronous loop, as before."""
+    fn = getattr(model, "_mtp_convoy_on", None)
+    return bool(callable(fn) and fn())
 
 
 def async_spec_choice(env, *, model, spec_k: int, ep_convoy: bool,
@@ -1286,8 +1315,10 @@ def async_spec_choice(env, *, model, spec_k: int, ep_convoy: bool,
 
     - the async serve loop is on (``TND_ASYNC_SCHED`` is not ``0``);
     - K = 1 (``spec_k``);
-    - no EP convoy (``ep_convoy``: ``TND_EP_WORLD_SIZE`` set);
-    - ``model.spec_ragged`` off (`ASYNC_SPEC_RAGGED_REFUSAL`);
+    - no EP convoy (``ep_convoy``: ``TND_EP_WORLD_SIZE`` set), or one under which the
+      model runs the MTP convoy step with pad mode (`_runs_mtp_convoy_step`; since the
+      last E3b piece of; run on 2x B300 and exact on golem-v4
+      on 2x RTX PRO 6000, 2026-12-04);
     - the model's trash block id is known (``trash_block``).
 
     Each refusal logs its own line and the server runs the synchronous loop.
@@ -2492,10 +2523,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="DeepSeek-V4 only: draft one token per step with the model's own "
              "MTP head and verify it in a two-row step (greedy). Builds the MTP "
              "block (TND_V4_MTP=1, +3.3 GiB) and forces --spec-tokens 1. "
-             "'on' (or the bare flag) runs it and stops the start under expert or "
-             "tensor parallelism; 'off' never runs it; 'auto' (default) runs it only "
-             "when the model's serving profile says 'on' (no profile does yet), so "
-             "it resolves to off.",
+             "'on' (or the bare flag) runs it and stops the start where it cannot run "
+             "(tensor parallelism; expert parallelism with the ragged forward off); "
+             "'off' never runs it; 'auto' (default) runs it for a model with an MTP "
+             "block only where a run measured it ahead of plain decoding (B300 as "
+             "replicas, or under expert parallelism with 2 ranks per group), and stays "
+             "off everywhere else.",
     )
     p.add_argument(
         "--ngram-speculative", action="store_true", default=False,
@@ -2783,7 +2816,8 @@ def _export_autotune_inputs(env, *, captured_max: int, explicit_max_num_seqs: bo
 
     - ``TND_DECODE_GRAPH_MAX_BUCKET``: the largest decode bucket that actually captured, so it never
       proposes a cap that would decode eagerly. ``0`` means unknown; the rule then bounds by the CSR
-      row limit alone.
+      row limit alone. When the warmup recorded no decode graph on purpose it is the runner's row
+      count (`_decode_row_ceiling`), never ``0``.
     - ``TND_MAX_NUM_SEQS_PINNED=1``: the operator passed ``--max-num-seqs``. Set ONLY then. When
       serve.py derived the cap itself the loop must not treat it as the operator's, and it cannot
       tell the two apart without being told -- the reason ``max_prefill_seqs`` is never marked pinned.
@@ -2802,9 +2836,49 @@ def _export_autotune_inputs(env, *, captured_max: int, explicit_max_num_seqs: bo
         env.pop("TND_MAX_NUM_SEQS_PINNED", None)
 
 
+def _decode_row_ceiling(runner) -> tuple[int, bool]:
+    """``(rows, skipped)``: the decode-row ceiling read from the runner after its warmup.
+
+    Normally the largest decode graph bucket that captured (0 when none did or there is
+    no graph runner: no bound), and ``skipped`` False. When the warmup recorded none of
+    the runner's decode graphs on purpose (``runner._decode_graphs_skipped``:
+    DeepSeek-V4, which records its own):
+
+    - the largest bucket of the model's own non-selecting decode lane that captured
+      (`plain_decode_buckets`), and False: the same meaning as the runner's bucket;
+    - with none captured, the runner's ``max_batch_size`` and True. The model's graph
+      buckets (verify and decode) and its per-row state (the MTP slot space) were sized
+      for that many rows, so the cap must not rise past it; 0 would lift the ceiling to
+      the CSR limit. With MTP on and no collective in the forward
+      (`mtp_skips_load_decode_graphs`) nothing is captured at load by design; otherwise
+      every plain decode graph failed or was refused, and one WARNING says so.
+
+    No local holds the graph runner: under TP, teardown_tp_group must free its graphs
+    before the group's NCCL destroy, which hangs on a live graph."""
+    gr = getattr(runner, "_graph_runner", None)
+    if gr is not None and getattr(runner, "_decode_graphs_skipped", False):
+        model = getattr(runner, "model", None)
+        own = getattr(model, "plain_decode_buckets", None)
+        got = list(own() or []) if callable(own) else []
+        if got:
+            return int(max(got)), False
+        rows = int(getattr(gr, "max_batch_size", 0) or 0)
+        mtp = getattr(model, "mtp_skips_load_decode_graphs", None)
+        if not (callable(mtp) and mtp()):
+            logger.warning(
+                "no plain decode graph captured: the runner records none for this model "
+                "(%s) and the model's own non-selecting decode lane captured no bucket "
+                "(see the capture warnings above); decode steps under the context limit run "
+                "eagerly, and the row cap stays at the runner's %d rows",
+                type(model).__name__, rows)
+        return rows, True
+    captured = getattr(gr, "captured_buckets", ())
+    return (int(captured[-1]) if captured else 0), False
+
+
 def _resolve_max_num_seqs(
     args, pool_tokens: int, *, auto: bool, captured_max: int = 0,
-    explicit: bool = True,
+    explicit: bool = True, graphs_skipped: bool = False,
 ) -> int:
     """Derive (auto) or sanity-check (explicit) the engine batch cap.
 
@@ -2828,13 +2902,21 @@ def _resolve_max_num_seqs(
     top bucket then failed to capture, the cap is lowered to the largest
     bucket that did capture: auto-config chose the number, so the observation
     replaces it. An operator's number is kept and only warned about.
+
+    ``graphs_skipped``: the runner recorded no decode graph on purpose
+    (`_decode_row_ceiling`), and ``captured_max`` is then the runner's row count
+    (its ``max_batch_size``), the rows its other decode graphs and per-row state
+    were sized for. It bounds the cap the same way; only the log text differs.
     """
     sustainable = _sustainable_max_num_seqs(pool_tokens, args.expected_seq_len)
     ceiling = _MAX_SUPPORTED_ROWS
     ceiling_reason = "CSR kernel limit"
     if captured_max and captured_max < ceiling:
         ceiling = captured_max
-        ceiling_reason = "largest CUDA-graph bucket that captured"
+        ceiling_reason = ("the runner's row count (its decode graphs were not recorded on "
+                          "purpose; the model's own graph buckets and per-row state stop "
+                          "there)"
+                          if graphs_skipped else "largest CUDA-graph bucket that captured")
     if auto:
         derived = min(sustainable, ceiling)
         logger.info(
@@ -2896,7 +2978,14 @@ def _resolve_max_num_seqs(
                 args.max_prefill_tokens = new_chunk
                 os.environ["TND_MAX_PREFILL_TOKENS"] = str(new_chunk)
         return captured_max
-    if args.max_num_seqs > top_bucket:
+    if args.max_num_seqs > top_bucket and graphs_skipped:
+        logger.warning(
+            "max_num_seqs=%d exceeds the runner's %d rows (its decode graphs were not "
+            "recorded on purpose; the model's own graph buckets and per-row state stop "
+            "at %d).",
+            args.max_num_seqs, top_bucket, top_bucket,
+        )
+    elif args.max_num_seqs > top_bucket:
         logger.warning(
             "max_num_seqs=%d exceeds the largest %s CUDA-graph decode "
             "bucket (%d). Decode batches above %d run EAGER — measured on "
@@ -3072,6 +3161,35 @@ def _serve_layout_of(args, env=None):
     return serve_layout(args, os.environ if env is None else env)
 
 
+def _serve_gpu_family(env, device_name: Optional[str] = None) -> str:
+    """This process's GPU family (`tnd.layout_config.gpu_family`): ``TND_SERVE_GPU_FAMILY`` when
+    `tnd-serve` probed it, else from ``device_name``, else from torch's device 0; empty with no
+    CUDA build or no GPU."""
+    from tnd.layout_config import GPU_FAMILY_ENV, gpu_family
+    gpu = str(env.get(GPU_FAMILY_ENV, "") or "").strip().lower()
+    if gpu:
+        return gpu
+    if device_name is None:
+        try:
+            import torch
+            device_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
+        except Exception:   # no CUDA build: the rows that name no GPU family apply
+            device_name = ""
+    return gpu_family(device_name)
+
+
+def _ep_group_size(args, env) -> int:
+    """The ranks of one EP group: the larger of ``--expert-parallel-size`` and
+    ``TND_EP_WORLD_SIZE`` (the rule `tnd.layout_config.serve_layout` reads)."""
+    def _int(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return 1
+    return max(_int(getattr(args, "expert_parallel_size", 1) or 1),
+               _int(env.get("TND_EP_WORLD_SIZE") or 1))
+
+
 def apply_layout_settings(args, env=None, *, device_name: Optional[str] = None,
                           raw_config: Optional[dict] = None) -> list:
     """Log this process's layout and apply the per-layout switches
@@ -3080,17 +3198,9 @@ def apply_layout_settings(args, env=None, *, device_name: Optional[str] = None,
     (``deepseek_v4`` for V4-Flash, else empty); whether MTP runs from ``--mtp-speculative``,
     which is parsed before this runs. Returns the decisions."""
     env = os.environ if env is None else env
-    from tnd.layout_config import GPU_FAMILY_ENV, apply_layout_env, gpu_family
+    from tnd.layout_config import apply_layout_env
     layout = _serve_layout_of(args, env)
-    gpu = str(env.get(GPU_FAMILY_ENV, "") or "").strip().lower()
-    if not gpu:
-        if device_name is None:
-            try:
-                import torch
-                device_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
-            except Exception:   # no CUDA build: the rows that name no GPU family apply
-                device_name = ""
-        gpu = gpu_family(device_name)
+    gpu = _serve_gpu_family(env, device_name)
     raw = raw_config
     if raw is None:
         raw = _read_config_json(getattr(args, "model", ""), getattr(args, "model_revision", None))
@@ -3849,22 +3959,55 @@ def _apply_window_ring_limits(runner, args) -> None:
 MTP_CHOICES = ("auto", "on", "off")
 #: Why MTP cannot run in a layout, by `tnd.layout_config.ServeLayout.kind`.
 MTP_LAYOUT_REFUSALS = {
-    "ep": "EP lockstep does not cover MTP drafting: the MTP block adds dispatches to some "
-          "forwards and not others",
     "tp": "speculative decoding does not run under tensor parallelism: rank 0's speculative "
           "callback keeps per-request draft state that the other ranks do not have",
 }
-#: ``auto`` on a layout MTP can run in. No profile row says ``on`` until the plain-against-MTP
-#: matrix has run, so the value is not a measured choice: UNMEASURED.
-MTP_AUTO_OFF_REASON = (
-    "no serving-profile row turns it on; the plain-against-MTP matrix has not run "
-    "(UNMEASURED)")
+#: Where ``auto`` turns MTP on: ``(GPU family, layout, EP ranks per group)``, the ranks None for
+#: any count. Each case is a run that measured MTP against plain decoding and found MTP ahead.
+#: Both come from 2x B300, coding sessions (200k-token first prompt, 10 turns, replies of 256
+#: to 1,024 tokens), build f1fcebe4a, 2026-12-04, each arm run once (record:
+#:)
+#:   - replicas, 90 sessions: 1,321.5 -> 1,510.3 gen tok/s (1.14x);
+#:   - ep with 2 ranks, 100 sessions: 1,367.1 -> 1,559.4 gen tok/s (1.14x).
+#: Every other case is UNMEASURED and ``auto`` leaves MTP off there: B200, H100, H200, RTX and
+#: other cards; one B300 alone (``single``); expert parallelism with more than 2 ranks per
+#: group. Open against the measured cases: TTFT p99 of turns 2-10 at 118.5 s against 20.3 s
+#: (EP2; the waiting queue), 0.561x at 60 sessions on an earlier build (2x B300
+#: replicas, 2026-11-21, not re-measured), and sampled requests at 18.37 against 12.77 ms per
+#: step. A case joins this table when its own plain-against-MTP run puts MTP ahead
+#: (row E5). Owner's decision, 2026-12-06.
+MTP_AUTO_MEASURED = (("b300", "replicas", None), ("b300", "ep", 2))
+#: ``auto`` on a measured case (the case goes in the braces, `_mtp_case`). The string is
+#: public (it is logged at every start): the run details above stay in this comment.
+MTP_AUTO_ON_REASON = (
+    "the model has an MTP block, and on {} MTP measured 1.14x plain gen tok/s (2x B300, "
+    "coding sessions); the rest of the plain-against-MTP matrix has not run. "
+    "--mtp-speculative off turns it off")
+#: ``auto`` on a case no run has measured (the case goes in the braces).
+MTP_AUTO_OFF_UNMEASURED = (
+    "MTP has not been measured against plain decoding on {} (UNMEASURED); "
+    "--mtp-speculative on runs it")
+#: Why ``auto`` stays off where ``on`` would stop the start or cost another default
+#: (`_mtp_auto_blocker`). A default never stops a server: it falls back and says why.
+MTP_AUTO_OFF_NGRAM = "--ngram-speculative names another proposer"
+MTP_AUTO_OFF_NO_SLOTS = (
+    "this build keys the MTP state by a sequence's first block, so MTP would turn prefix "
+    "caching off")
+MTP_AUTO_OFF_RAGGED = (
+    "under expert parallelism MTP needs the ragged forward, and {} turns it off")
 #: The log line of a resolved value, in the launcher's `auto-config:` form.
 MTP_DECISION_LINE = "[TND-MTP-CONFIG] auto-config: mtp-speculative = {} -- {}"
 #: ``on``: who can have said it, and the layout it runs in (in the braces).
 MTP_ON_REASON = (
     "--mtp-speculative on, set by the operator or by the model's serving profile; the {} "
     "layout runs one engine per GPU, which MTP supports")
+#: ``on`` under ``ep``: the operator forced it (no profile row may ask for it there,
+#: `serving_profile.cpp`).
+MTP_ON_EP_REASON = (
+    "--mtp-speculative on, set by the operator; under the ep layout every rank runs the MTP "
+    "convoy step (pad mode, one MTP exchange per step, verify graphs captured at load and "
+    "replayed at T_group / 2 rows). Run on 2x B300 and exact, token for token, against a "
+    "reference model on 2x RTX PRO 6000")
 #: ``off`` said outright.
 MTP_OFF_REASON = "--mtp-speculative off, set by the operator"
 #: The start-up error of ``on`` in a layout MTP cannot run in.
@@ -3873,23 +4016,49 @@ MTP_ON_REFUSED_ERROR = (
     "resolves to off here) or serve one process per GPU.")
 
 
-def mtp_speculative_choice(value, layout_kind: str, *, model_drafts: bool = True
-                           ) -> tuple[bool, Optional[str]]:
+def _mtp_case(gpu: str, layout_kind: str, ep_ranks: int = 1) -> str:
+    """The case `MTP_AUTO_MEASURED` is read for, in words, for the log line."""
+    card = gpu.upper() if gpu and gpu not in ("other", "none") else "this GPU"
+    if layout_kind == "ep":
+        return f"{card} under expert parallelism with {ep_ranks} ranks per group"
+    return f"{card} in the {layout_kind} layout"
+
+
+def mtp_auto_measured(gpu: str, layout_kind: str, ep_ranks: int = 1) -> bool:
+    """A run measured MTP ahead of plain decoding on this case (`MTP_AUTO_MEASURED`). Pure."""
+    return any(g == gpu and k == layout_kind and (r is None or r == ep_ranks)
+               for g, k, r in MTP_AUTO_MEASURED)
+
+
+def mtp_speculative_choice(value, layout_kind: str, *, model_drafts: bool = True,
+                           auto_off: Optional[str] = None, gpu: str = "",
+                           ep_ranks: int = 1) -> tuple[bool, Optional[str]]:
     """Whether this process runs DeepSeek-V4's MTP speculation: ``(on, log line)``. Pure.
 
     ``value`` is ``--mtp-speculative``: ``auto``, ``on`` or ``off``; a bool from a caller
     that builds its own arguments means ``on`` / ``off``. ``layout_kind`` is the process's
-    layout (``single``, ``replicas``, ``ep``, ``tp``). ``model_drafts``: the model family
-    has an MTP block (V4-Flash); it only decides whether ``auto`` logs a line.
+    layout (``single``, ``replicas``, ``ep``, ``tp``). ``model_drafts``: the model has an
+    MTP block (V4-Flash); without one, ``auto`` and ``off`` are off with no line.
+    ``auto_off``: why ``auto`` must stay off in this process though the layout runs MTP
+    (`_mtp_auto_blocker`), or None. ``gpu``: the GPU family (`tnd.layout_config.gpu_family`,
+    empty when unknown); ``ep_ranks``: the ranks of one EP group under ``ep``. Only ``auto``
+    reads these two.
 
-    - ``on``: runs, and the line names the layout. Under ``ep`` or ``tp`` it raises
-      SystemExit, before the model load. Until 2026-11-28 the server loaded the 3.3 GiB MTP
-      block and failed on its first forward (`V4ForCausalLM._forward_paged_lockstep`).
+    - ``on``: runs, and the line names the layout. Under ``tp`` it raises SystemExit, before
+      the model load. Under ``ep`` it runs the MTP convoy step since the last E3b piece of
+      (run on 2x B300, 2026-12-04); until then it
+      raised too, and until 2026-11-28 the server loaded the 3.3 GiB MTP block and failed on
+      its first forward (`V4ForCausalLM._forward_paged_lockstep`). `_resolve_mtp_speculative`
+      then refuses ``on`` under ``ep`` with the ragged forward off.
     - ``off``: never runs. The line says the operator asked for it, for a model that could
       draft; another model gets no line.
-    - ``auto``: off. The serving profile is the only thing that turns MTP on, by passing
-      ``--mtp-speculative on`` (`csrc/serve_auto`, a rule's ``args``), and no profile row
-      does. The line says why, for a model that could draft; another model gets no line.
+    - ``auto``: on for a model with an MTP block only on a case a run measured MTP ahead
+      (`MTP_AUTO_MEASURED`: B300 as replicas, and B300 under expert parallelism with 2 ranks
+      per group). Off on every other case, and the line names the case as UNMEASURED; off
+      under ``tp``, where MTP cannot run; off when ``auto_off`` names a reason: a default
+      falls back where ``on`` would stop the start. A model with no MTP block gets no line.
+      A serving-profile row can still pass ``--mtp-speculative off`` or ``on``
+      (`csrc/serve_auto`, a rule's ``args``); no row does.
     """
     if isinstance(value, bool):
         value = "on" if value else "off"
@@ -3900,12 +4069,57 @@ def mtp_speculative_choice(value, layout_kind: str, *, model_drafts: bool = True
     if value == "on":
         if refusal is not None:
             raise SystemExit(MTP_ON_REFUSED_ERROR.format(layout_kind, refusal))
-        return True, MTP_DECISION_LINE.format("on", MTP_ON_REASON.format(layout_kind))
+        return True, MTP_DECISION_LINE.format(
+            "on", MTP_ON_EP_REASON if layout_kind == "ep" else MTP_ON_REASON.format(layout_kind))
     if not model_drafts:
         return False, None
     if value == "off":
         return False, MTP_DECISION_LINE.format("off", MTP_OFF_REASON)
-    return False, MTP_DECISION_LINE.format("off", refusal or MTP_AUTO_OFF_REASON)
+    why_off = refusal or auto_off
+    if why_off:
+        return False, MTP_DECISION_LINE.format("off", why_off)
+    case = _mtp_case(gpu, layout_kind, ep_ranks)
+    if not mtp_auto_measured(gpu, layout_kind, ep_ranks):
+        return False, MTP_DECISION_LINE.format("off", MTP_AUTO_OFF_UNMEASURED.format(case))
+    return True, MTP_DECISION_LINE.format("on", MTP_AUTO_ON_REASON.format(case))
+
+
+def _config_has_mtp_block(raw: Optional[dict]) -> bool:
+    """config.json names a DeepSeek-V4 checkpoint with an MTP block that TND can run:
+    compressed attention, not V4.1 (its speculative verify raises), and
+    ``num_nextn_predict_layers`` above 0."""
+    if not _declares_compress_ratios(raw):
+        return False
+    from tnd.models.deepseek_v41 import is_v41_raw_config
+    if is_v41_raw_config(raw):
+        return False
+    n = raw.get("num_nextn_predict_layers") or _text_config(raw).get("num_nextn_predict_layers")
+    try:
+        return int(n or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _mtp_auto_blocker(args, layout_kind: str) -> Optional[str]:
+    """Why ``--mtp-speculative auto`` stays off in this process, or None. Each case is one
+    where ``on`` would stop the start or switch another default off:
+
+    - ``--ngram-speculative``: the operator chose another proposer;
+    - a build that keys the MTP state by first block: MTP would force prefix caching off
+      (`_mtp_prefix_caching`);
+    - expert parallelism with the ragged forward off: the model runner refuses ``on`` there
+      on every rank (`tnd.config.mtp_under_ep_refusal`). The reading is the environment's,
+      the same on every rank of a group started with one environment."""
+    if getattr(args, "ngram_speculative", False):
+        return MTP_AUTO_OFF_NGRAM
+    if not _spec_slot_keying_supported():
+        return MTP_AUTO_OFF_NO_SLOTS
+    if layout_kind == "ep":
+        from tnd.models.deepseek_v4_runner import ragged_off_by
+        off = ragged_off_by()
+        if off is not None:
+            return MTP_AUTO_OFF_RAGGED.format(off)
+    return None
 
 
 def _mtp_on(args) -> bool:
@@ -3919,11 +4133,13 @@ def _mtp_on(args) -> bool:
 def _resolve_mtp_speculative(args, env=None) -> bool:
     """Turn ``args.mtp_speculative`` into the bool every later reader expects, once, at the
     top of `_serve_tnd` (`mtp_speculative_choice`). The strings ``auto`` and ``off`` are
-    truthy, so no reader may see them. Reads config.json only for ``auto``, to keep the
-    line for models that have an MTP block."""
+    truthy, so no reader may see them. Reads config.json for ``auto`` and ``off``: ``auto``
+    turns MTP on only for a checkpoint with an MTP block (`_config_has_mtp_block`), and
+    ``off`` logs its line only for a DeepSeek-V4 family model."""
     value = getattr(args, "mtp_speculative", False)
     if isinstance(value, bool):
         return value
+    env = os.environ if env is None else env
     word = str(value).strip().lower()
     # `on` always logs (a model with no MTP block is refused later, by name). `auto` and
     # `off` log only for a model that has an MTP block: config.json is read for those two.
@@ -3931,9 +4147,29 @@ def _resolve_mtp_speculative(args, env=None) -> bool:
     if word in ("auto", "off"):
         raw = _read_config_json(getattr(args, "model", ""), getattr(args, "model_revision", None))
         drafts = raw is not None and _declares_compress_ratios(raw)
-    on, line = mtp_speculative_choice(value, _serve_layout_of(args, env).kind, model_drafts=drafts)
+    layout = _serve_layout_of(args, env)
+    auto_off = None
+    gpu, ep_ranks = "", 1
+    if word == "auto":
+        drafts = _config_has_mtp_block(raw)
+        if drafts and layout.kind not in MTP_LAYOUT_REFUSALS:
+            auto_off = _mtp_auto_blocker(args, layout.kind)
+            if auto_off is None:
+                # The case `MTP_AUTO_MEASURED` is read for. Under EP every rank of a group
+                # reads the same family (one node type, `tnd-serve` sets it for every rank)
+                # and the same group size, so the ranks resolve alike; the load still agrees
+                # the MTP block across the ranks (`GenerationModelRunner._agree_ep_start`).
+                gpu = _serve_gpu_family(env)
+                ep_ranks = _ep_group_size(args, env) if layout.kind == "ep" else 1
+    on, line = mtp_speculative_choice(value, layout.kind, model_drafts=drafts,
+                                      auto_off=auto_off, gpu=gpu, ep_ranks=ep_ranks)
     if line:
         logger.info(line)
+    # Under expert parallelism the refusals of MTP without a convoy road (a bare
+    # TND_V4_MTP=1 without the flag, the ragged forward off) fire in the model runner, after
+    # the EP ranks agreed what each holds, on every rank together
+    # (`GenerationModelRunner._agree_ep_start`): a refusal here, before the load, would stop
+    # one rank alone and leave its peers waiting in their first load collective.
     args.mtp_speculative = on
     return on
 
@@ -4283,6 +4519,11 @@ def _fp8_paged_prefill_verdict(hf, args) -> Optional[str]:
         return "FlashInfer is not importable"
     if (hd, bs) not in FLASHINFER_SUPPORTED:
         return f"(head_dim {hd}, block {bs}) is not a FlashInfer pair this engine routes"
+    # The probe runs FlashInfer's paged prefill. With no nvcc and no prebuilt kernel it
+    # would try to compile one, and the failure would read as a bf16 decision: refuse
+    # here instead (`KernelUnavailable`), outside the try below.
+    from tnd import flashinfer_toolchain
+    flashinfer_toolchain.require_kernels()
     try:
         dtype = _resolve_dtype(getattr(args, "dtype", "auto") or "auto", hf)
         return _probe_fp8_paged_prefill(num_qo_heads=nq, num_kv_heads=nkv, head_dim=hd,
@@ -5672,17 +5913,16 @@ def _serve_tnd(args) -> None:
     # Speculative decoding config log (#7 spec-decode serve wiring).
     if args.mtp_speculative:
         # DeepSeek-V4's MTP head drafts one token per step; the model verifies
-        # it in a two-row step (`V4ForCausalLM._verify_paged`). The block is
+        # it in a two-row step (`V4ForCausalLM._decode_pairs`). The block is
         # built only when asked for (3.3 GiB of experts): set before the runner
-        # constructs the model. The two-stream split of a mixed step stays off
-        # unless TND_MTP_OVERLAP=1 (`tnd.config.set_mtp_env`).
+        # constructs the model (`tnd.config.set_mtp_env`). A mixed step takes the
+        # two-stream split by the rule it follows with MTP off.
         from tnd.config import set_mtp_env
-        split = set_mtp_env()
+        set_mtp_env()
         args.spec_tokens = 1
         logger.info("%s Speculative decoding: DeepSeek-V4 MTP head (K=1), greedy verify; "
-                    "prefix caching %s; two-stream split of mixed steps %s",
-                    MTP_TAG_CONFIG, "on" if args.prefix_caching else "off",
-                    "ON (TND_MTP_OVERLAP=1)" if split else "off")
+                    "prefix caching %s", MTP_TAG_CONFIG,
+                    "on" if args.prefix_caching else "off")
     elif args.ngram_speculative and args.spec_tokens > 0:
         logger.info(
             "Speculative decoding: n-gram/prompt-lookup (K=%d, n=%d..%d) — "
@@ -5976,6 +6216,8 @@ def _serve_tnd(args) -> None:
         kv_cache_dtype=args.kv_cache_dtype,
         quantization=args.quantization,
         eos_token_ids=eos_ids.ids,
+        mtp_entry="serve",
+        mtp_requested=bool(args.mtp_speculative),
     )
 
     # TP Phase 0: attach the process-wide TpGroup to the model after the load
@@ -6058,21 +6300,22 @@ def _serve_tnd(args) -> None:
     # The buckets that actually captured, not the ones that were requested.
     # Warmup already ran inside the runner's __init__, so this is an
     # observation. 0 when there is no graph runner or nothing captured, which
-    # means "do not apply the bucket bound" rather than "clamp to zero".
-    # No local holds the graph runner: under TP, teardown_tp_group must free
-    # its graphs before the group's NCCL destroy, which hangs on a live graph.
-    _captured = getattr(
-        getattr(runner, "_graph_runner", None), "captured_buckets", ()
-    )
-    captured_max = _captured[-1] if _captured else 0
+    # means "do not apply the bucket bound" rather than "clamp to zero" -- except
+    # when the warmup recorded no decode graph on purpose: then the runner's row
+    # count (`_decode_row_ceiling`). It is also what AutoTune is told below.
+    captured_max, graphs_skipped = _decode_row_ceiling(runner)
     args.max_num_seqs = _resolve_max_num_seqs(
         args, num_gpu_blocks * args.block_size, auto=auto_max_num_seqs,
         captured_max=captured_max, explicit=explicit_max_num_seqs,
+        graphs_skipped=graphs_skipped,
     )
     args.max_num_seqs = agree_ep_max_num_seqs(runner, args.max_num_seqs)
+    args.max_num_seqs = cap_ep_max_num_seqs(runner, args.max_num_seqs)
+    tighten_ep_pad_bound(runner, args.max_num_seqs)
     # The buckets the convoy rounds T_group to: what every family captured on every rank
     # (a collective under EP, after the one above on every rank).
-    export_convoy_buckets(os.environ, runner, args.max_num_seqs)
+    export_convoy_buckets(os.environ, runner, args.max_num_seqs,
+                          max_num_tokens=int(args.max_num_batched_tokens or 0))
     _apply_window_ring_limits(runner, args)
     # AutoTune rule 4 (csrc/server/autotune.cpp) runs in the C++ loop built below and needs these two
     # facts; both are known only here, after warmup and before the server exists.
@@ -6389,8 +6632,10 @@ def _serve_tnd(args) -> None:
         # above is the same condition. Assigning it raised AttributeError and
         # killed every `--mtp-speculative` launch (found 2026-09-16 -- the MTP
         # runs before that went through the `LLM` API).
-        proposer = ModelDraftProposer(num_spec_tokens=1)
-        spec_k = 1
+        proposer = ModelDraftProposer()
+        # the K the serve loop hands the C++ side (`num_spec_tokens`), the one the EP
+        # convoy's bucket cap reads too (`export_convoy_buckets`)
+        spec_k = proposer.num_spec_tokens
         logger.info("%s MTP speculative proposer initialized (K=1; the model drafts): the "
                     "MTP block is built, each decode row drafts 1 token and the next step "
                     "checks it in a 2-token verify row", MTP_TAG_LOAD)
@@ -6552,6 +6797,27 @@ def _serve_tnd(args) -> None:
         **generation_defaults,
         **_async_spec_kw,
     )
+    # DeepSeek-V4 MTP: every decode row gets two positions, a row without a draft
+    # padded by the assembler, so the model runs one decode road. Only where the
+    # model says so (`mtp_skips_load_decode_graphs`: MTP on and no TP group): the same
+    # predicate the graph skips read. Under expert parallelism the flag is equal on every
+    # rank by construction: its inputs are --mtp-speculative and the MTP block (agreed at
+    # load, `GenerationModelRunner._agree_ep_start`), the server's build (one per group)
+    # and the predicate (the same model with the same peers), so no late agreement runs.
+    _pad_mode = bool(spec_k and args.mtp_speculative and hasattr(server, "set_pad_decode_rows")
+                     and getattr(runner.model, "mtp_skips_load_decode_graphs",
+                                 lambda: False)())
+    # Under the EP convoy a model that runs the MTP convoy step needs pad mode, and the
+    # async loop was granted from the model's predicate above (`_runs_mtp_convoy_step`).
+    # If the server cannot turn pad mode on (a build without set_pad_decode_rows), stop
+    # here, before serving: every input of this condition is the same on every rank (see
+    # above), so every rank stops at this point, none mid-step.
+    mtp_pad_mode_refusal(ep_wiring_requested(), _runs_mtp_convoy_step(runner.model),
+                         _pad_mode)
+    if _pad_mode:
+        server.set_pad_decode_rows(True)
+        logger.info("%s pad mode on: a decode row without a draft runs as two positions "
+                    "beside the verify rows", MTP_TAG_LOAD)
     apply_reasoning_parser(server, getattr(args, "reasoning_parser", "auto"))
 
     # The C++ graph planner (tnd.graph_family): every batch the server assembles
@@ -7022,13 +7288,23 @@ def decode_row_cost_us(runner) -> tuple:
     every row a dummy at length 1). ``us`` = (price of the largest bucket -
     price of the smallest) / the rows between them, so the step's fixed cost
     drops out. ``us`` None, with the reason, when fewer than two buckets were
-    priced (graphs off, a forward with an EP/TP collective, a failed pricing)."""
+    priced (graphs off, a forward with an EP/TP collective, a failed pricing).
+
+    A model that records its own decode graphs in place of the runner's (DeepSeek-V4)
+    gives the same all-dummy-row prices of its non-selecting lane
+    (`plain_decode_pad_prices`); they are read when the runner priced nothing."""
     prices = getattr(getattr(runner, "_graph_runner", None), "_replay_cost", None) or {}
+    what = "decode-graph"
+    if len(prices) < 2:
+        own = getattr(getattr(runner, "model", None), "plain_decode_pad_prices", None)
+        mine = own() if callable(own) else None
+        if mine and len(mine) >= 2:
+            prices, what = mine, "the model's own decode-graph"
     if len(prices) < 2:
         return None, ("the runner priced no decode graphs at start (graphs off, an EP/TP "
                       "forward, or the pricing failed)")
     lo, hi = min(prices), max(prices)
-    src = (f"decode-graph replay prices at start, {lo} rows {float(prices[lo]):.2f} ms -> "
+    src = (f"{what} replay prices at start, {lo} rows {float(prices[lo]):.2f} ms -> "
            f"{hi} rows {float(prices[hi]):.2f} ms")
     us = 1e3 * (float(prices[hi]) - float(prices[lo])) / (int(hi) - int(lo))
     if us <= 0:
@@ -7294,32 +7570,138 @@ def agree_ep_max_num_seqs(runner, max_num_seqs: int, exchange=None) -> int:
     return agreed
 
 
-def export_convoy_buckets(env, runner, max_num_seqs: int, exchange=None) -> str:
+def cap_ep_max_num_seqs(runner, max_num_seqs: int) -> int:
+    """Under EP with DeepSeek-V4's MTP block built, the engine's ``max_num_seqs`` capped at
+    the model's exchange-pad bound (``_ep_pad_bound``, the group's smallest pre-load
+    ``max_num_seqs``, agreed in the runner's `_agree_ep_start`); otherwise ``max_num_seqs``.
+
+    ``--max-num-seqs auto`` with no decode graph captured (graphs off, or no graph runner)
+    derives the engine's value from the KV pool alone (`_resolve_max_num_seqs`), so it can
+    come out above the bound. A rank holding more live sequences than ``W_mtp`` would then
+    raise alone in `ep_pad_dispatch_rows`, mid-serve, while its peers wait in the exchange.
+    The cap makes the scheduler admit at most ``W_mtp``'s bound. Every input is the same on
+    every rank: ``max_num_seqs`` comes from `agree_ep_max_num_seqs`, the bound from
+    `agree_min`, and the MTP block (``spec_active``) from `agree_settings`. So no exchange
+    runs. MTP off, or no agreed bound (no EP peers): unchanged."""
+    model = getattr(runner, "model", None)
+    bound = int(getattr(model, "_ep_pad_bound", 0) or 0)
+    if bound <= 0 or not getattr(model, "spec_active", False) or int(max_num_seqs) <= bound:
+        return int(max_num_seqs)
+    logger.info("max_num_seqs: %d -> %d (the EP group's exchange-pad bound under MTP: a rank "
+                "never holds more live sequences than its MTP exchange carries)",
+                int(max_num_seqs), bound)
+    return bound
+
+
+def tighten_ep_pad_bound(runner, max_num_seqs: int) -> None:
+    """Under EP with DeepSeek-V4's MTP block built, lower the model's exchange-pad bound
+    (`V4ForCausalLM.set_ep_pad_bound`, the group's smallest pre-load ``max_num_seqs``,
+    agreed in the runner's `_agree_ep_start`) to the engine's agreed ``max_num_seqs`` when
+    that is smaller. Both values are the group's, so the bound stays equal on every rank: no
+    exchange. A model without the bound, or one that was not agreed (no EP peers): nothing.
+
+    MTP off: nothing. There the bound also pads the per-kind route's 1-token forward, and a
+    lower bound may not be a captured graph bucket: `_lockstep_single_graph` would refuse
+    and the forward would run eagerly where it replayed a graph before. Under MTP with pad
+    mode no 1-token decode row exists, so the lower bound costs no graph."""
+    model = getattr(runner, "model", None)
+    bound = int(getattr(model, "_ep_pad_bound", 0) or 0)
+    setter = getattr(model, "set_ep_pad_bound", None)
+    if (bound <= 0 or not callable(setter) or int(max_num_seqs) <= 0
+            or not getattr(model, "spec_active", False)):
+        return
+    if int(max_num_seqs) < bound:
+        setter(int(max_num_seqs))
+        logger.info("EP exchange pad bound: %d -> %d (the engine's agreed max_num_seqs)",
+                    bound, int(max_num_seqs))
+
+
+def _convoy_pair_widths(runner) -> list:
+    """Under DeepSeek-V4 MTP on the EP convoy (every decode row a pair, the MTP convoy step,
+    `V4ForCausalLM._mtp_convoy_on`): the convoy widths its verify graphs serve, one list per
+    lane width (`captured_verify_widths`, ``2 Bb`` tokens per bucket ``Bb``). [] otherwise:
+    MTP off, one GPU, or no verify graph captured."""
+    model = getattr(runner, "model", None)
+    on = getattr(model, "_mtp_convoy_on", None)
+    widths = getattr(model, "captured_verify_widths", None)
+    if not (callable(on) and callable(widths) and on()):
+        return []
+    return [list(w) for w in (widths() or []) if w]
+
+
+def _log_left_out_pair_widths(pairs, mine, agreed, cap: int, agreed_over_ranks: bool) -> None:
+    """One warning line naming every captured verify width (``2 Bb``) that the convoy's
+    bucket list leaves out, by reason: above the cap (`convoy_bucket_cap`), above the
+    largest bucket `agree_buckets` carries (1,024), or missing from a lane width or a rank.
+    The convoy rounds ``T_group`` past a left-out width, so a round of that width runs
+    eagerly or on a wider key. Logs nothing when every width is exported."""
+    from tnd import _ep_load_agree as la
+    captured = sorted({int(w) for f in pairs for w in f})
+    left = [w for w in captured if w not in set(agreed)]
+    if not left:
+        return
+    over_cap = [w for w in left if w > int(cap)]
+    universe = la._BUCKET_UNIVERSE
+    over_universe = [w for w in left if w not in over_cap and w > universe and agreed_over_ranks
+                     and w in set(mine)]
+    other = [w for w in left if w not in over_cap and w not in over_universe]
+    logger.warning("auto-config: EP convoy buckets leave out captured MTP verify widths %s -- "
+                   "above the cap %d: %s; above %d, the largest bucket the ranks can agree: %s; "
+                   "not captured on every lane width or every rank: %s", left, int(cap),
+                   over_cap or "none", universe, over_universe or "none", other or "none")
+
+
+def export_convoy_buckets(env, runner, max_num_seqs: int, exchange=None,
+                          max_num_tokens: int = 0) -> str:
     """Hand the C++ convoy the decode buckets every graph family captured on every rank, as
     ``TND_EP_CONVOY_BUCKETS`` (`convoy_config_from_env` reads it when the server is built).
 
     Before 2026-11-25 the convoy kept its own copy of the bucket list (powers of two) and the
     runner captured the same list by convention. The runner now captures the convoy ladder
     (`tnd.cuda_graph.decode_graph_buckets`), and the list the convoy rounds ``T_group`` to is
-    this observation: the model runner's decode graphs and each DeepSeek-V4 selecting lane
-    width (`captured_decode_buckets`), intersected (`tnd.cuda_graph.convoy_bucket_export`),
+    this observation: the model runner's decode graphs (none for DeepSeek-V4, which records
+    its own) and each lane width of DeepSeek-V4's decode family, the non-selecting lane
+    included (`captured_decode_buckets`), intersected (`tnd.cuda_graph.convoy_bucket_export`),
     then intersected over the ranks (`tnd._ep_load_agree.agree_buckets`). A collective under
     EP: every rank calls it in the same order. Returns the exported value; "" (and the
-    environment left alone) when the convoy is off or no decode graph captured."""
-    from tnd.cuda_graph import CONVOY_BUCKETS_ENV, convoy_attached, convoy_bucket_export
+    environment left alone) when the convoy is off or no decode graph captured.
+
+    Under DeepSeek-V4 MTP on the convoy (E4 of) every decode
+    row is a pair of two tokens, no decode graph is captured, and the buckets are token
+    widths: ``2 Bb`` for each verify bucket ``Bb`` every lane width captured
+    (`_convoy_pair_widths`), at most ``min((K + 1) x max_num_seqs, max_num_tokens)``
+    (`convoy_bucket_cap`), K the MTP proposer's draft count
+    (`tnd.speculative.ModelDraftProposer.NUM_SPEC_TOKENS`, 1), as `convoy_config_from_env`
+    derives it from ``num_spec_tokens``. A round of pairs then rounds ``T_group`` to a width
+    every rank replays at ``T_group / 2`` rows."""
+    from tnd.cuda_graph import (CONVOY_BUCKETS_ENV, convoy_attached, convoy_bucket_cap,
+                                convoy_bucket_export)
     from tnd import _ep_load_agree as la
     if not convoy_attached(env):
         return ""
-    gr = getattr(runner, "_graph_runner", None)
-    families = [list(getattr(gr, "captured_buckets", ()) or ())] if gr is not None else []
-    model_fn = getattr(getattr(runner, "model", None), "captured_decode_buckets", None)
-    if callable(model_fn):
-        families += [list(b) for b in (model_fn() or [])]
-    local = convoy_bucket_export([f for f in families if f], max_num_seqs) if families else ""
+    pairs = _convoy_pair_widths(runner)
+    row_tokens = 1
+    if pairs:
+        from tnd.speculative import ModelDraftProposer
+        row_tokens = ModelDraftProposer.NUM_SPEC_TOKENS + 1     # a verify row: K + 1 tokens
+    cap = (convoy_bucket_cap(max_num_seqs, max_num_tokens, row_tokens) if pairs
+           else int(max_num_seqs))
+    if pairs:
+        families = pairs
+    else:
+        gr = getattr(runner, "_graph_runner", None)
+        families = [list(getattr(gr, "captured_buckets", ()) or ())] if gr is not None else []
+        model_fn = getattr(getattr(runner, "model", None), "captured_decode_buckets", None)
+        if callable(model_fn):
+            families += [list(b) for b in (model_fn() or [])]
+    local = (convoy_bucket_export([f for f in families if f], max_num_seqs, cap)
+             if families else "")
     mine = [int(v) for v in local.split(",") if v] if local else []
     exchange = la.runner_exchange(runner) if exchange is None else exchange
     agreed = (la.agree_buckets(exchange, mine, getattr(runner, "device", "cpu"))
               if exchange is not None else mine)
+    if pairs:
+        _log_left_out_pair_widths(pairs, mine, agreed, cap, exchange is not None)
     if not agreed:
         logger.warning("auto-config: EP convoy buckets left at the convoy's default -- no decode "
                        "graph bucket captured on every rank (this rank: %s)", mine or "none")
@@ -7328,9 +7710,13 @@ def export_convoy_buckets(env, runner, max_num_seqs: int, exchange=None) -> str:
     before = env.get(CONVOY_BUCKETS_ENV)
     env[CONVOY_BUCKETS_ENV] = value
     dropped = sorted(set(mine) - set(agreed))
-    logger.info("auto-config: EP convoy buckets = %s -- the decode buckets every graph family "
-                "(%d) captured on every rank, at most max_num_seqs %d%s%s", value, len(families),
-                int(max_num_seqs),
+    what = ("the token widths (2 x bucket) every MTP verify lane width" if pairs
+            else "the decode buckets every graph family")
+    bound = (f"min({row_tokens} x max_num_seqs {int(max_num_seqs)}, max_num_tokens "
+             f"{int(max_num_tokens) or 'unset'}) = {cap}" if pairs
+             else f"max_num_seqs {int(max_num_seqs)}")
+    logger.info("auto-config: EP convoy buckets = %s -- %s (%d) captured on every rank, at "
+                "most %s%s%s", value, what, len(families), bound,
                 f"; not on every rank: {dropped}" if dropped else "",
                 f"; operator list was {before}" if before and before != value else "")
     return value

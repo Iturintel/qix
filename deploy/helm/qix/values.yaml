@@ -1,0 +1,146 @@
+# Values for the qix chart. The page for users is docs/user/kubernetes.md.
+#
+# The one value you must set is `model`:
+#
+#   helm install qix deploy/helm/qix --set model=Qwen/Qwen2.5-7B-Instruct
+#
+# The server has no authentication. The Service is ClusterIP: only pods in the cluster and
+# `kubectl port-forward` reach it. Read docs/user/trusted-network.md before you expose it.
+
+# Hugging Face model id (for example Qwen/Qwen2.5-7B-Instruct) or a path inside the container.
+# Becomes QIX_MODEL. Required.
+model: ""
+
+# How many GPUs the pod asks for (resources.limits["nvidia.com/gpu"]). qix-serve uses every GPU
+# the pod is given. 0 asks for none (only useful to test the chart on a cluster without GPUs).
+gpus: 1
+
+# Each replica is a whole server with its own GPUs. More than one needs a ReadWriteMany cache claim
+# (or no persistent cache), since every pod mounts the same claim.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/iturintel/qix
+  # Empty means "<Chart.appVersion>-cu12".
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Extra qix-serve flags, one word per item. They are the container's arguments, so they win over
+# the environment (a flag on the command line wins over QIX_*).
+#   args: ["--max-num-seqs", "64"]
+args: []
+
+# The port qix-serve listens on inside the pod (QIX_PORT). The server binds 0.0.0.0 in the pod
+# (QIX_HOST) so the Service can reach it.
+port: 8000
+
+# HF_TOKEN for gated models, read from a Secret you create yourself:
+#   kubectl create secret generic hf-token --from-literal=HF_TOKEN=<token>
+# then set hfToken.existingSecret=hf-token. The chart never holds the token.
+hfToken:
+  existingSecret: ""
+  key: HF_TOKEN
+
+# Skip the qix-doctor machine check the image runs before the server (QIX_SKIP_DOCTOR=1).
+skipDoctor: false
+
+# More environment variables for the server, as name: value. They are added after the chart's
+# own, so a name here wins (QIX_ARGS, for example).
+env: {}
+
+# The cache volume, mounted at /cache. It holds the downloaded weights (HF_HOME=/cache/huggingface)
+# and the qix start-up, plan and kernel caches (QIX_CACHE_DIR=/cache/qix). Keep it: without it every
+# restart downloads the model and builds the kernels again.
+cache:
+  persistence:
+    enabled: true
+    # Use a claim you made yourself instead of the chart's own. accessModes then has no effect:
+    # with replicaCount > 1, make the claim ReadWriteMany yourself; the chart cannot check it.
+    existingClaim: ""
+    # Empty uses the cluster's default StorageClass.
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    # Make room for the weights of the model, plus about 10 Gi.
+    size: 200Gi
+    # Keep the claim (and the downloaded weights) after `helm uninstall`.
+    keep: true
+
+# /dev/shm for the processes of a multi-GPU layout (an in-memory emptyDir). It counts against the
+# pod's memory.
+shm:
+  sizeLimit: 16Gi
+
+service:
+  type: ClusterIP
+  port: 8000
+  annotations: {}
+
+# CPU and memory requests and limits. The GPU limit comes from `gpus` above.
+resources: {}
+  # requests:
+  #   cpu: "8"
+  #   memory: 64Gi
+  # limits:
+  #   memory: 128Gi
+
+# The server opens its port only after the model is loaded and warmed up. The startup probe allows
+# periodSeconds x failureThreshold for that (20 minutes here). Raise failureThreshold for a large
+# model on a slow network.
+startupProbe:
+  enabled: true
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 120
+
+# Ready while GET /health answers 200. It answers 503 while the server drains or sleeps, and the
+# pod then leaves the Service until it answers 200 again.
+readinessProbe:
+  enabled: true
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+# Restart the container when its port stops accepting connections. A TCP check, not /health, so a
+# rank put to sleep (503) is not restarted.
+livenessProbe:
+  enabled: true
+  periodSeconds: 20
+  timeoutSeconds: 5
+  failureThreshold: 6
+
+# SIGTERM starts a drain of at most 10 s; tnd-serve waits 30 s for its ranks before SIGKILL.
+terminationGracePeriodSeconds: 45
+
+# A RuntimeClass for the NVIDIA container runtime, when your cluster needs one (for example "nvidia").
+runtimeClassName: ""
+
+nodeSelector: {}
+  # nvidia.com/gpu.present: "true"
+
+# Many clusters taint GPU nodes with nvidia.com/gpu:NoSchedule. This default tolerates it.
+tolerations:
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
+
+affinity: {}
+
+# The image runs as user qix (uid 1000). fsGroup makes the cache volume writable by it.
+podSecurityContext:
+  runAsUser: 1000
+  runAsGroup: 1000
+  runAsNonRoot: true
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+
+securityContext:
+  allowPrivilegeEscalation: false
+
+podAnnotations: {}
+podLabels: {}
+
+nameOverride: ""
+fullnameOverride: ""

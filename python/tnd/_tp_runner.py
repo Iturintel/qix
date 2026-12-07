@@ -210,6 +210,10 @@ def teardown_tp_group(runner) -> None:
                 setattr(runner, attr, None)
         except Exception:  # noqa: BLE001 — teardown must never raise
             pass
+    # The model's own banks too: DeepSeek-V4's decode graphs (its `_SelectGraphs`, the
+    # non-selecting lane included) and its other families recorded the TP all-reduces.
+    from tnd._ep_runner import drop_model_graph_banks
+    drop_model_graph_banks(getattr(runner, "model", None))
     try:
         import gc
         gc.collect()
@@ -356,6 +360,11 @@ def tp_hello_values(runner, *, model, revision, block_size: int,
     gr = getattr(runner, "_graph_runner", None)
     pgr = getattr(runner, "_prefill_graph_runner", None)
     kvc = getattr(runner, "kv_cache", None)
+    # The decode buckets with a graph: the runner's own, plus those of a model that
+    # records its own decode graphs in their place (DeepSeek-V4, `plain_decode_buckets`).
+    own = getattr(getattr(runner, "model", None), "plain_decode_buckets", None)
+    decode_buckets = sorted({int(b) for b in (gr.captured_buckets if gr is not None else ())}
+                            | {int(b) for b in ((own() or []) if callable(own) else [])})
     return {
         "model": model,
         "revision": revision,
@@ -367,7 +376,7 @@ def tp_hello_values(runner, *, model, revision, block_size: int,
         "quantization": quantization,
         "kv_cache_dtype": kv_cache_dtype,
         "decode_graphs": gr is not None,
-        "decode_graph_buckets": [int(b) for b in (gr.captured_buckets if gr is not None else ())],
+        "decode_graph_buckets": decode_buckets,
         "prefill_graph_buckets": [int(b) for b in (pgr.buckets if pgr is not None else ())],
         "flashinfer_decode": getattr(kvc, "_flashinfer_runner", None) is not None,
         "flashinfer_prefill": getattr(kvc, "_flashinfer_prefill_runner", None) is not None,

@@ -42,7 +42,7 @@ __all__ = ["V4StackedExperts"]
 MXFP4_BLOCK = 32
 
 
-_MOE_KERNELS = ("gemv", "tiled", "tiled-fp8", "mx4", "fi", "trtllm")
+_MOE_KERNELS = ("gemv", "tiled", "tiled-fp8", "mx4", "fi", "trtllm", "fi-sm12x")
 _W13_LAYOUTS = ("halves", "interleave64", "trtllm")
 
 
@@ -59,18 +59,109 @@ def _non_trtllm_kernel() -> str:
 _NO_FI_KERNEL: str | None = None
 
 
+# FlashInfer's sm_120 expert GEMM (`fi-sm12x`) is NOT the default on sm_120: the only served test of
+# it failed. Turning it on later is this one line, once a served-correctness gate passes.
+FI_SM12X_DEFAULT = False
+FI_SM12X_DEFAULT_REASON = (
+    "UNMEASURED: served correctness on the real model. The only served test, golem-v4 on one RTX PRO "
+    "6000 (results/vast_rtxpro6000x2_2026-12-04_sm120_flashinfer_route/node_results/results/R1, "
+    "2026-12-04), failed: 0 of 4 replies equal to the reference at c1, wrong from token 0")
+
+
 def _no_fi_kernel() -> str:
     """The default route where FlashInfer's fused MoE cannot run: mx4 where torch's
     block-scaled grouped matmul accepts the GPU (sm_90, the sm_100 family) or no GPU
-    is seen, the tile elsewhere. The tile is what `TND_V4_MOE_KERNEL=tiled` chose by
-    hand on sm_120, and it builds no blocked scale copy, which only mx4 and fi read.
-    Decided once, like `_fi_available`: `moe_kernel_name` runs on every eager MoE call."""
+    is seen, the tile elsewhere. On the sm_120 family the tile serves every pair count
+    (`SM120_TILED_MIN_PAIRS`); FlashInfer's sm_120 expert GEMM (`fi-sm12x`) would serve
+    instead when `FI_SM12X_DEFAULT` is on and `_fi_sm12x_unavailable` returns "" -- it is
+    off (`FI_SM12X_DEFAULT_REASON`), so `fi-sm12x` is reachable only by
+    `TND_V4_MOE_KERNEL=fi-sm12x`. The tile builds no blocked scale copy, which only mx4 and
+    fi read. Decided once, like `_fi_available` (`moe_kernel_name` runs on every eager MoE
+    call), except while a CUDA graph captures, when nothing is decided or cached. One
+    `[TND-V4-MOE]` line on sm_120 says which route serves and why."""
     global _NO_FI_KERNEL
     if _NO_FI_KERNEL is None:
-        from tnd.kernels import scaled_grouped_mm_family
+        from tnd.kernels import scaled_grouped_mm_family, sm120_family
         refused = torch.cuda.is_available() and not scaled_grouped_mm_family(0)
-        _NO_FI_KERNEL = "tiled" if refused else "mx4"
+        if refused and sm120_family(0):
+            why = FI_SM12X_DEFAULT_REASON
+            name = "tiled"
+            if FI_SM12X_DEFAULT:
+                why = _fi_sm12x_unavailable()
+                if why.startswith("a CUDA graph is capturing"):
+                    return "tiled"                  # not decided: ask again outside the capture
+                name = "tiled" if why else "fi-sm12x"
+            import logging
+            if name == "fi-sm12x":
+                logging.getLogger(__name__).info(
+                    "[TND-V4-MOE] sm_120: DeepSeek-V4's experts take fi-sm12x (FlashInfer's "
+                    "sm_120 expert GEMM) at every pair count, chosen by auto-config")
+            else:
+                logging.getLogger(__name__).info(
+                    "[TND-V4-MOE] sm_120: DeepSeek-V4's experts take the tiled route, the tile at "
+                    "every pair count (the pair-GEMV never: %s). FlashInfer's sm_120 expert GEMM is "
+                    "not the default: %s. Opt in with TND_V4_MOE_KERNEL=fi-sm12x.",
+                    SM120_TILED_MIN_PAIRS_RUN, why)
+            _NO_FI_KERNEL = name
+        else:
+            _NO_FI_KERNEL = "tiled" if refused else "mx4"
     return _NO_FI_KERNEL
+
+
+_FI_SM12X: str | None = None
+
+
+def _fi_sm12x_unavailable() -> str:
+    """Why FlashInfer's sm_120 expert GEMM (`kernels/v4_moe_fi_sm12x`) cannot serve here,
+    or "" when it can. Asked only when `fi-sm12x` is chosen (by `TND_V4_MOE_KERNEL` or, with
+    `FI_SM12X_DEFAULT` on, by auto-config), decided once per process (not while a CUDA graph
+    captures) and logged once. A device fault raises (`flashinfer_toolchain.GpuDeviceFault`)
+    and caches nothing."""
+    global _FI_SM12X
+    if _FI_SM12X is None:
+        import logging
+        from tnd.kernels import v4_moe_fi_sm12x
+        why = v4_moe_fi_sm12x.unavailable_reason()
+        if why.startswith("a CUDA graph is capturing"):
+            return why                          # not decided; ask again outside the capture
+        _FI_SM12X = why
+        log = logging.getLogger(__name__)
+        if why:
+            log.warning("[TND-V4-MOE] FlashInfer's sm_120 expert GEMM cannot serve here: %s", why)
+        else:
+            try:
+                import flashinfer
+                version = getattr(flashinfer, "__version__", "unknown")
+            except Exception:  # noqa: BLE001
+                version = "unknown"
+            log.info("[TND-V4-MOE] FlashInfer's sm_120 expert GEMM can serve here: "
+                     "flashinfer.fused_moe.cute_dsl_sm12x_moe_gemm_mxfp8_mxfp4 (FlashInfer %s), "
+                     "the probe launch returned its exact products (e4m3 activations, ue8m0 per "
+                     "128; MXFP4 weights; bf16 out)", version)
+    return _FI_SM12X
+
+
+def _require_fi_sm12x() -> None:
+    """`TND_V4_MOE_KERNEL=fi-sm12x` on a host where the kernel cannot serve: refuse at
+    construction, before any weight loads or any scale grid is rewritten, as `trtllm` does
+    in `w13_layout_name`. On a host without CUDA the CPU twins serve, as for every route."""
+    if not torch.cuda.is_available():
+        return
+    why = _fi_sm12x_unavailable()
+    if why:
+        raise RuntimeError(f"TND_V4_MOE_KERNEL=fi-sm12x cannot run on this host: {why}. "
+                           "Unset it; the default route serves this GPU.")
+    global _FI_SM12X_OPTIN_LOGGED
+    if not _FI_SM12X_OPTIN_LOGGED:
+        _FI_SM12X_OPTIN_LOGGED = True
+        import logging
+        logging.getLogger(__name__).info(
+            "[TND-V4-MOE] DeepSeek-V4's experts take fi-sm12x (FlashInfer's sm_120 expert GEMM) at "
+            "every pair count, eager and captured: set by TND_V4_MOE_KERNEL=fi-sm12x (not the "
+            "default: %s)", FI_SM12X_DEFAULT_REASON)
+
+
+_FI_SM12X_OPTIN_LOGGED = False
 
 
 def w13_layout_name(dim: int | None = None, inter: int | None = None) -> str:
@@ -249,6 +340,12 @@ def moe_kernel_name() -> str:
     Default since 2026-10-13 wherever it runs (`_trtllm_unavailable` is empty) and
     no other expert layout is pinned: on one B300 with the dense GEMM default,
     c16/c32/c64 out tok/s 194.3/221.2/230.5 -> 200.5/225.2/234.0.
+
+    ``fi-sm12x``: FlashInfer's sm_120 grouped GEMM
+    (`cute_dsl_sm12x_moe_gemm_mxfp8_mxfp4`, `kernels/v4_moe_fi_sm12x`) for every call on
+    CUDA, eager and captured. Opt-in only (`FI_SM12X_DEFAULT` is off, `FI_SM12X_DEFAULT_REASON`):
+    the sm_120 default is the tile. Refused at construction where it cannot serve
+    (`_require_fi_sm12x`).
     """
     name = os.environ.get("TND_V4_MOE_KERNEL")
     if name is None:
@@ -266,8 +363,38 @@ def moe_kernel_name() -> str:
 # launches, the zeroed output) exceeds what the tiles save: at batch 1 (6
 # pairs) it measured 0.33 ms per layer against the pair-GEMV's 0.26; at batch
 # 32 (192 pairs) 1.36 against 5.32. A host shape decides, so a captured graph
-# sees one kernel per bucket.
-_TILED_MIN_PAIRS = int(os.environ.get("TND_V4_MOE_TILED_MIN_PAIRS", "32"))
+# sees one kernel per bucket. Those numbers are a B300's; `_tiled_min_pairs` holds the
+# value per GPU family.
+_TILED_MIN_PAIRS = 32
+# The pair-GEMV / tile switch-over on the sm_120 family, where the tile serves (FlashInfer's
+# sm_120 expert GEMM off). On an RTX PRO 6000 the tile's whole layer (both GEMMs, SwiGLU,
+# sum; one CUDA graph) beat the pair-GEMV at every pair count measured, so the GEMV never
+# serves there: 0.
+SM120_TILED_MIN_PAIRS = 0
+SM120_TILED_MIN_PAIRS_RUN = (
+    "RTX PRO 6000 Blackwell, 2026-12-04, tests/gpu/sm120_expert_gemm/run_fi_sm12x_route.py "
+    "stage time (results k2_time.json): one layer per call, tile vs pair-GEMV, us: V4-Flash "
+    "widths E=256 at 6 pairs 130.9 vs 185.5, 24 pairs 321.1 vs 658.0, 384 pairs 2555.0 vs "
+    "6696.4; golem E=16 at 6 pairs 114.3 vs 182.0, 384 pairs 303.4 vs 6051.5")
+
+
+_SM120_GPU: bool | None = None
+
+
+def _tiled_min_pairs() -> int:
+    """Below this many (token, expert) pairs the tile and mx4 routes hand the call to the
+    pair-GEMV. One rule: ``TND_V4_MOE_TILED_MIN_PAIRS``, read here at every call, overrides;
+    otherwise `SM120_TILED_MIN_PAIRS` on the sm_120 family and `_TILED_MIN_PAIRS` (32, the
+    B300 measurement above) on every other GPU and on a CPU host. The GPU family is read
+    once per process (`_SM120_GPU`)."""
+    env = os.environ.get("TND_V4_MOE_TILED_MIN_PAIRS")
+    if env is not None:
+        return int(env)
+    global _SM120_GPU
+    if _SM120_GPU is None:
+        from tnd.kernels import sm120_family
+        _SM120_GPU = bool(torch.cuda.is_available() and sm120_family(0))
+    return SM120_TILED_MIN_PAIRS if _SM120_GPU else _TILED_MIN_PAIRS
 
 
 # mx4's buffers grow with P + E * 127 rows (every expert padded to a 128-row
@@ -377,6 +504,10 @@ def _mx4_op_available() -> bool:
 
 def _moe_gemm(pairs: int | None = None, cuda: bool = True, name: str | None = None):
     name = name or moe_kernel_name()
+    if name == "fi-sm12x":
+        # Every pair count, eager or captured, on CUDA
+        # §6, §7). The CPU twins have no FlashInfer: the tile's torch transcription.
+        return "fi-sm12x" if cuda else _moe_gemm_named("tiled", pairs)
     if name == "trtllm":
         # Every size, eager or captured. The weights are in the trtllm layout, which
         # no other route reads, so there is nothing to fall back to: a CPU call is
@@ -409,8 +540,8 @@ def _moe_gemm(pairs: int | None = None, cuda: bool = True, name: str | None = No
             name = "tiled"          # small eager steps: launches dominate, the tile is cheaper
         if name == "mx4" and not _mx4_op_available():
             name = "tiled"          # no F.scaled_grouped_mm in this torch: see _mx4_op_available
-    if name in ("tiled", "mx4") and pairs is not None and pairs < _TILED_MIN_PAIRS:
-        name = "gemv"          # batch 1-5: the GEMV's 0.25 ms beats both (mx4 0.3, tile 0.38)
+    if name in ("tiled", "mx4") and pairs is not None and pairs < _tiled_min_pairs():
+        name = "gemv"          # B300 batch 1-5: the GEMV's 0.25 ms beats both (mx4 0.3, tile 0.38)
     if name == "gemv":
         from tnd.kernels.v4_grouped_moe import grouped_mxfp4_gemm
         return grouped_mxfp4_gemm
@@ -420,6 +551,24 @@ def _moe_gemm(pairs: int | None = None, cuda: bool = True, name: str | None = No
     if name == "tiled":
         return grouped_mxfp4_gemm_tiled
     return lambda *a, **kw: grouped_mxfp4_gemm_tiled(*a, a_fp8=True, **kw)
+
+
+_SM12X_CLASSES_SEEN: set = set()
+
+
+def _log_sm12x_pairs(pairs: int) -> None:
+    """One INFO line the first time `fi-sm12x` runs in each power-of-two class of pair
+    counts ([1, 2), [2, 4), ... ), once eager and once inside a capture, so the server log
+    shows the route at every size it served in a few dozen lines at most."""
+    cls = max(int(pairs), 1).bit_length() - 1
+    capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    if (cls, capturing) in _SM12X_CLASSES_SEEN:
+        return
+    _SM12X_CLASSES_SEEN.add((cls, capturing))
+    import logging
+    logging.getLogger(__name__).info(
+        "[TND-V4-MOE] fi-sm12x ran: %d pairs (first call in [%d, %d) pairs, %s)",
+        pairs, 1 << cls, 2 << cls, "inside a CUDA-graph capture" if capturing else "eager")
 
 
 def fi_mask_sentinel(expert_ids: torch.Tensor, weights: torch.Tensor,
@@ -930,6 +1079,8 @@ class V4StackedExperts(nn.Module):
             # alignment of 256 (vLLM rounds the same two sizes up for this kernel).
             raise ValueError(f"the trtllm layout needs dim % 256 == 0 and inter % 128 == 0, "
                              f"got dim={dim}, inter={inter}")
+        if moe_kernel_name() == "fi-sm12x":
+            _require_fi_sm12x()          # before any weight loads or any scale grid is rewritten
         self.w13_interleave64 = layout == "interleave64"
         # TRT-LLM layout: w13 AND w2 rows shuffled, scales in the 128x4 swizzle --
         # written that way by `assign`, readable only by `_forward_trtllm`.
@@ -964,6 +1115,9 @@ class V4StackedExperts(nn.Module):
                scale: torch.Tensor) -> None:
         """Write one checkpoint expert weight into its slice of the stack."""
         buf, lo, hi = self.rows_for(which)
+        if getattr(self, "_sm12x_scales", False):
+            raise RuntimeError("these experts' scales were moved to FlashInfer's sm_120 layout "
+                               "by the first forward; load every weight before the first forward")
         if self.trtllm_layout:
             self._assign_trtllm(expert, which, buf, hi - lo, packed, scale)
             return
@@ -1137,6 +1291,15 @@ class V4StackedExperts(nn.Module):
             # replay re-ran them: the batch-32 step went 83 -> 260 ms.
             self._blocked_scales()
         gemm = _moe_gemm(T * S, cuda=x.is_cuda, name=kernel)
+        if getattr(self, "_sm12x_scales", False) and gemm != "fi-sm12x":
+            # `_fi_sm12x_scales` replaced the checkpoint's scale grids with FlashInfer's
+            # layout; any other route would read them as row-major E8M0 grids.
+            raise RuntimeError(
+                f"these experts' scales are in FlashInfer's sm_120 layout (fi-sm12x ran), but "
+                f"this call routes to {gemm if isinstance(gemm, str) else 'a TND kernel'}; "
+                "the layout is decided by the first forward and only fi-sm12x reads it")
+        if gemm == "fi-sm12x":
+            return self._forward_fi_sm12x(x, expert_ids, weights, out_dtype)
         if gemm == "trtllm":
             return self._forward_trtllm(x, expert_ids, weights)    # refuses this layout
         if gemm == "fi":
@@ -1215,6 +1378,52 @@ class V4StackedExperts(nn.Module):
                                   interleave64=self.w13_interleave64)              # [T*S, inter]
             y2 = grouped_mx4_y(h, self.w2_packed, w2b, plan, 1, terms)            # [R*terms, dim]
         return mx4_gather_wsum(y2, row_of, weights, terms)                      # [T, dim] fp32
+
+    # ---- FlashInfer's sm_120 expert GEMM (`fi-sm12x`) -------------------------------
+
+    def _fi_sm12x_scales(self):
+        """The weight-scale grids in the layout FlashInfer's sm_120 kernel reads
+        (`v4_moe_fi_sm12x.pack_weight_scales`: four K-blocks per int32, MN-major).
+
+        Built on the first forward and written IN PLACE of the checkpoint grids: the
+        packed weights stay as loaded, and on sm_120 no other route reads the grids
+        once this one serves (it serves every call on CUDA, `_moe_gemm`). So no second
+        copy is held; the peak extra is one layer's grids while it is rebuilt (192 MiB
+        at V4-Flash widths: 256 x 4096 x (128 + 64) bytes). After this, `forward` and
+        `assign` refuse any other route (`_sm12x_scales`)."""
+        if not getattr(self, "_sm12x_scales", False):
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "V4StackedExperts: FlashInfer's sm_120 scale layout must be built before a "
+                    "CUDA-graph capture (an eager forward does it)")
+            from tnd.kernels.v4_moe_fi_sm12x import pack_weight_scales
+            for name in ("w13_scale", "w2_scale"):
+                packed = pack_weight_scales(getattr(self, name))
+                setattr(self, name, packed)      # the row-major grid's storage is freed here
+            self._sm12x_scales = True
+        return self.w13_scale, self.w2_scale
+
+    def _forward_fi_sm12x(self, x: torch.Tensor, expert_ids: torch.Tensor,
+                          weights: torch.Tensor, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        """The routed experts on FlashInfer's sm_120 grouped GEMM (`kernels/v4_moe_fi_sm12x.layer`):
+        one route plan for both GEMMs, w1|w3 on the token rows gathered per pair, SwiGLU
+        on the sorted rows, w2 on those rows as they are, then the weighted sum of each
+        token's pairs. Activations quantised as DeepSeek's ``act_quant`` (ue8m0 per 128).
+        The kernel writes bf16, so gate, up and each pair's w2 output are bf16-rounded
+        before the fp32 SwiGLU and sum; the other routes keep them fp32. Same SwiGLU as
+        `forward` (halves layout, V4's asymmetric clamp); same contract: ``[T, dim]`` fp32,
+        an id outside ``[0, E)`` contributes zero."""
+        from tnd.kernels import v4_moe_fi_sm12x as k
+        if self.w13_interleave64 or self.trtllm_layout:
+            raise RuntimeError("fi-sm12x reads the halves w13 layout (decided at load)")
+        T, S = expert_ids.shape
+        if T == 0:
+            return torch.zeros(0, self.dim, dtype=torch.float32, device=x.device)
+        b13, b2 = self._fi_sm12x_scales()
+        out = k.layer(x, expert_ids, weights, self.w13_packed, b13, self.w2_packed, b2,
+                      self.inter, float(self.swiglu_limit), self.compute_dtype)
+        _log_sm12x_pairs(T * S)
+        return out
 
     # ---- FlashInfer's fused MXFP8 x MXFP4 MoE ------------------------------------
 

@@ -284,9 +284,8 @@ class LLM:
         with maybe_vmm_alloc_context(use_vmm_allocator):
             if mtp_speculative:
                 # DeepSeek-V4's MTP head drafts one token per step and the model
-                # verifies it itself (`V4ForCausalLM._verify_paged`). The block
-                # is built only on request. The two-stream split of a mixed step
-                # stays off unless TND_MTP_OVERLAP=1 (`tnd.config.set_mtp_env`).
+                # verifies it itself (`V4ForCausalLM._decode_pairs`). The block
+                # is built only on request (`tnd.config.set_mtp_env`).
                 from tnd.config import set_mtp_env
                 set_mtp_env()
                 num_speculative_tokens = 1
@@ -306,6 +305,11 @@ class LLM:
                 kv_cache_dtype=kv_cache_dtype,
                 quantization=quantization,
                 max_prefill_tokens=int(max_prefill_tokens or 0) or None,
+                # DeepSeek-V4 MTP under EP with peers needs tnd-serve's convoy; this API
+                # runs none, so the runner refuses it at load, on every rank together,
+                # after the ranks agreed what each built (`_agree_ep_start`)
+                mtp_entry="llm",
+                mtp_requested=bool(mtp_speculative),
             )
 
         # Single source of truth for the block count (auto-probe or override).
@@ -350,6 +354,15 @@ class LLM:
         _gp = getattr(getattr(self, "runner", None), "graph_planner_handle", lambda: None)()
         if _gp is not None and hasattr(self.engine._core, "set_graph_planner"):
             self.engine._core.set_graph_planner(_gp)
+        # DeepSeek-V4 MTP: every decode row gets two positions (a row without a
+        # draft is padded by the assembler), so the model runs one decode road. Only
+        # where the model records no 1-token decode graph (`mtp_skips_load_decode_graphs`).
+        if (mtp_speculative and hasattr(self.engine._core, "set_pad_decode_rows")
+                and getattr(self.runner.model, "mtp_skips_load_decode_graphs",
+                            lambda: False)()):
+            self.engine._core.set_pad_decode_rows(True)
+            logger.info("MTP pad mode on: a decode row without a draft runs as two "
+                        "positions beside the verify rows")
         # Host-RAM tier of the prefix cache
         # B3): pinned host copies of evicted cached blocks. Off by default until
         # the full benchmark matrix has run.

@@ -4,13 +4,15 @@ split step gives (phase G of).
 TERMS. A *verify row* is one running request's share of a step: its last emitted
 token at p+1 and its draft at p+2 (K = 1, ``spec_k = 1``). A *mixed step* holds
 verify rows and other rows (a fresh prompt, a later chunk of a long prompt, a
-plain 1-token row). The *split step* (`V4ForCausalLM._forward_spec`, today's
-route) runs the other rows through `_forward_paged`, then the verify rows through
-`_verify_paged`. The *merged step* (`_forward_merged_spec`, opt-in
-``TND_V4_MTP_RAGGED=1``) runs every row as one `V4LayerStack.prefill_ragged`.
+plain 1-token row). The *split step* (`V4ForCausalLM._forward_paged` with the
+ragged forward off, ``TND_V4_RAGGED=0``) runs the other rows, then the verify rows
+through `_pairs_into` -> `_decode_pairs`. The *merged step* (`_forward_paged` ->
+`_forward_ragged` -> `_ragged_spec_rows`, ``TND_V4_RAGGED=1``, the default) runs
+every row as one `V4LayerStack.prefill_ragged`; a mixed step takes it by the same
+rule as with MTP off.
 
 THE TEST. Each scenario runs twice from the same model and the same requests:
-once with the opt-in off (split) and once on (merged). Every step goes through
+once with the ragged forward off (split) and once on (merged). Every step goes through
 the REAL `GenerationModelRunner._forward_impl` (the CPU shell of
 `tests/v4_mtp_accept_driver.py`) and the server callback, and is folded the way
 the C++ side folds it. Each request owns two KV blocks, so its positions cross
@@ -33,8 +35,8 @@ and restore, the restore alone, the decode-path feed of decode-region rows, the
 decode step's tail (accept + MTP block), the draft seed of prompts and chunks.
 
 NOT COVERED: any GPU kernel (the fused feed, `compressor_step` on a ragged
-plan) -- see `FusedFeedGpuTest`, skipped on the CPU; CUDA graphs; the served
-path (the opt-in is off by default; lifting it is phase L).
+plan) -- see `FusedFeedGpuTest`, skipped on the CPU; CUDA graphs; the async shift
+carry (tests/test_a4_fixup_cpu.py, `RaggedStepCarryTest`).
 
 ``PYTHONPATH=python python tests/test_v4_ragged_spec.py``
 """
@@ -44,6 +46,7 @@ import contextlib
 import copy
 import os
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -65,8 +68,8 @@ from tnd.models.deepseek_v4_stack import V4LayerStack  # noqa: E402
 TOL = 1e-4                         # the ragged forward's own tolerance (test_v4_ragged_forward)
 BLOCKS = 2                         # per request: positions 0 .. 255
 MAX_REQS = 6
-SPLIT = {"TND_V4_MTP_RAGGED": "0", "TND_V4_RAGGED": "1", "TND_V4_FEED_FUSED": "1"}
-MERGED = {**SPLIT, "TND_V4_MTP_RAGGED": "1"}
+SPLIT = {"TND_V4_RAGGED": "0", "TND_V4_FEED_FUSED": "1"}
+MERGED = {**SPLIT, "TND_V4_RAGGED": "1"}
 
 
 class _Cache:
@@ -75,29 +78,48 @@ class _Cache:
 
 
 class Req(drv.Req):
-    """The driver's request with two blocks: ``1 + 2 slot`` and ``2 + 2 slot``."""
+    """The driver's request with two blocks: ``1 + 2 slot`` and ``2 + 2 slot``.
+    ``padded``: the decode steps (by index) it runs as a PADDED row, pad mode's
+    decode row without a draft: its token, then a dead position (token 0, position
+    0, slot -1)."""
 
     def __init__(self, spec: dict, slot: int):
         super().__init__(spec, slot)
         self.blocks = [1 + BLOCKS * slot + k for k in range(BLOCKS)]
+        self.padded = set(spec.get("padded", []))
+
+    def row(self):
+        r = super().row()
+        if r[0] != "prefill" and self.n_decode in self.padded:
+            return ("padded", [self.out[-1], 0], r[2], 0)
+        return r
 
 
 def _token_arrays(order):
-    ids, pos, sm, qsl = [], [], [], [0]
-    for rq, (_, toks, p0, _) in order:
+    ids, pos, sm, qsl, si = [], [], [], [0], []
+    for rq, (kind, toks, p0, _) in order:
         ps = list(range(p0, p0 + len(toks)))
+        sl = [rq.blocks[q // BS] * BS + q % BS for q in ps]
+        if kind == "padded":                 # the dead second position
+            ps, sl = ps[:1] + [0], sl[:1] + [-1]
         ids += toks
         pos += ps
-        sm += [rq.blocks[q // BS] * BS + q % BS for q in ps]
+        sm += sl
+        si.append(qsl[-1] if kind == "padded" else qsl[-1] + len(toks) - 1)
         qsl.append(qsl[-1] + len(toks))
     return {"token_ids": np.array(ids, np.int32), "positions": np.array(pos, np.int32),
             "slot_mapping": np.array(sm, np.int32), "query_start_loc": np.array(qsl, np.int32),
-            "sample_indices": np.array(qsl[1:], np.int32) - 1, "num_tokens": len(ids)}
+            "sample_indices": np.array(si, np.int32), "num_tokens": len(ids)}
 
 
 def make_batch(rows):
-    """The driver's batch (assembler order) with each request's two blocks."""
-    order, batch = drv.make_batch(rows)
+    """The driver's batch (assembler order) with each request's two blocks. A padded
+    row sits with the 1-token rows, before the verify rows, and samples its first
+    position, as the batch assembler orders and samples it."""
+    kind = {id(rq): r for rq, r in rows}
+    order, batch = drv.make_batch([(rq, ("plain",) + tuple(r[1:]) if r[0] == "padded" else r)
+                                   for rq, r in rows])
+    order = [(rq, kind[id(rq)]) for rq, _ in order]
     batch.update(_token_arrays(order))
     batch["block_table"] = np.array([rq.blocks for rq, _ in order], np.int32)
     return order, batch
@@ -196,12 +218,13 @@ def _one_step(ctx, live) -> dict:
 
 
 def _returned_rows(order, batch):
-    """The rows a step returns: both rows of a verify row, the last of any other."""
-    qsl = batch["query_start_loc"]
+    """The rows a step returns: both rows of a verify row, the sampled row of any
+    other (its last; a padded row's first)."""
+    qsl, si = batch["query_start_loc"], batch["sample_indices"]
     rows = []
     for i, (_, r) in enumerate(order):
         lo, hi = int(qsl[i]), int(qsl[i + 1])
-        rows += list(range(lo, hi)) if r[0] == "verify" else [hi - 1]
+        rows += list(range(lo, hi)) if r[0] == "verify" else [int(si[i])]
     return rows
 
 
@@ -364,6 +387,26 @@ SCENARIOS = {
         {"rid": 4, "prompt_len": 45, "arrive": 2, "chunk": 16, "force": _AR},
         {"rid": 5, "prompt_len": 14, "arrive": 5, "force": _A},
         {"rid": 6, "prompt_len": 10, "arrive": 8}], 14, eos=[1, 41]),
+    # step 2: A's plain 1-token row, B's verify row, C's later chunk (start 24) and
+    # D's fresh prompt in one step: every kind of row that needs a draft
+    "every_kind": _sc([
+        {"rid": 1, "prompt_len": 20, "plain": [1]},
+        {"rid": 2, "prompt_len": 18},
+        {"rid": 3, "prompt_len": 60, "arrive": 1, "chunk": 24},
+        {"rid": 4, "prompt_len": 30, "arrive": 2}], 6),
+    # step 2: A's padded row (no draft), B's verify row, C's later chunk and D's
+    # prompt; step 3: A verifies the draft its padded row left
+    "padded_beside_prompt": _sc([
+        {"rid": 1, "prompt_len": 20, "padded": [1]},
+        {"rid": 2, "prompt_len": 18},
+        {"rid": 3, "prompt_len": 60, "arrive": 1, "chunk": 24},
+        {"rid": 4, "prompt_len": 30, "arrive": 2}], 6),
+    # step 1: three padded rows (no verify row: nv == 0) beside D's prompt
+    "padded_rows_only_beside_prompt": _sc([
+        {"rid": 1, "prompt_len": 20, "padded": [0]},
+        {"rid": 2, "prompt_len": 18, "padded": [0]},
+        {"rid": 3, "prompt_len": 25, "padded": [0]},
+        {"rid": 4, "prompt_len": 30, "arrive": 1}], 4),
 }
 
 _RUNS: dict = {}
@@ -561,6 +604,149 @@ class SampledRowsServedTest(unittest.TestCase):
                                                   f"{reqs} requests")
 
 
+class OneMtpPassTest(unittest.TestCase):
+    """E2 of the ragged forward runs the MTP block ONCE
+    (`_mtp_one_pass`), over every row that needs a draft, where it ran it once per kind
+    of decode row and once per prompt or chunk segment before."""
+
+    def test_one_mtp_call_per_ragged_forward(self):
+        """A counter on `V4MTPBlock.decode_rows`: every ragged forward of the run makes
+        exactly one call, the one that holds a 1-token row, a verify row, a later chunk
+        and a fresh prompt included (four calls before E2). The run equals the per-kind
+        road's (split) exactly where `differences` is exact and to ``TOL`` elsewhere:
+        logits, accept counts, emitted tokens, the draft store (seeded drafts included),
+        reject flags, arenas and the MTP window."""
+        from tnd.models.deepseek_v4_mtp import V4MTPBlock
+        calls, forwards = [], []
+        real_rows, real_fwd = V4MTPBlock.decode_rows, v4.V4ForCausalLM._forward_ragged
+
+        def decode_rows(blk, *a, **kw):
+            calls.append(1)
+            return real_rows(blk, *a, **kw)
+
+        def forward_ragged(self, *a, **kw):
+            qsl, n_seqs, n0 = a[4], a[5], len(calls)
+            out = real_fwd(self, *a, **kw)
+            spec_k = (kw.get("spec") or (None, None))[1] or [0] * n_seqs
+            forwards.append((sorted(v4._segment_kind(int(qsl[i + 1]) - int(qsl[i]), spec_k[i])
+                                    for i in range(n_seqs)), len(calls) - n0))
+            return out
+        sc = SCENARIOS["every_kind"]
+        merged = run(sc, MERGED, None, patches=[
+            mock.patch.object(V4MTPBlock, "decode_rows", decode_rows),
+            mock.patch.object(v4.V4ForCausalLM, "_forward_ragged", forward_ragged)])
+        self.assertEqual([], differences(runs("every_kind")[0], merged))
+        self.assertTrue(forwards, "no ragged forward ran")
+        self.assertEqual([1] * len(forwards), [n for _, n in forwards], forwards)
+        self.assertIn(["plain", "seeded", "seeded", "verify"], [k for k, _ in forwards])
+
+
+class PaddedRowTest(unittest.TestCase):
+    """E2 of a step with a padded row takes the ragged
+    forward on one GPU, which leaves the dead position out and runs the padded row as
+    a 1-token decode segment (`_forward_ragged`)."""
+
+    def test_a_padded_row_rides_the_ragged_forward(self):
+        """A padded row beside a verify row, a later chunk and a prompt: the merged
+        step is one ragged pass (the per-kind road runs it through `_pairs_into`), and
+        every sequence's result equals the per-kind road's, in the compact layout
+        (`sampled_rows_only`) and the full one: sampled logits, emitted tokens, accept
+        counts, the draft store (the padded row's draft included, which the next step
+        verifies), reject flags, arenas and windows."""
+        sc = SCENARIOS["padded_beside_prompt"]
+        for short in (True, False):
+            with self.subTest(short=short):
+                on = [mock.patch.object(v4.V4ForCausalLM, "sampled_rows_only", short)]
+                split, merged = run(sc, SPLIT, None, patches=on), run(sc, MERGED, None, patches=on)
+                self.assertEqual([], differences(split, merged))
+                i = next(i for i, s in enumerate(merged)
+                         if _mixed(s) and any(k == "padded" for k, _, _ in s["segments"]))
+                self.assertEqual((0, 1), (split[i]["ragged"], merged[i]["ragged"]))
+                self.assertEqual(short, merged[i]["short"])
+                self.assertIn("verify", [r[1] for r in merged[i + 1]["rows"] if r[0] == 1])
+
+    def test_padded_rows_without_a_verify_row_ride_the_ragged_forward(self):
+        """Three padded rows and no verify row (``nv == 0``) beside a prompt, in the
+        compact layout: one ragged pass, every sequence equal to the per-kind road."""
+        sc = SCENARIOS["padded_rows_only_beside_prompt"]
+        on = [mock.patch.object(v4.V4ForCausalLM, "sampled_rows_only", True)]
+        split, merged = run(sc, SPLIT, None, patches=on), run(sc, MERGED, None, patches=on)
+        self.assertEqual([], differences(split, merged))
+        self.assertEqual(["padded"] * 3 + ["prefill"], [k for k, _, _ in merged[1]["segments"]])
+        self.assertEqual((0, 1, True), (split[1]["ragged"], merged[1]["ragged"], merged[1]["short"]))
+
+
+#: Where the MTP block's FFN is called from, and whether that call must be marked
+#: prompt-side (`deepseek_v4_mega.prompt_side`: Mega MoE's prompt buffer P on one GPU).
+_MTP_SITES = {"_mtp_prefill_from": True, "_mtp_eager_draft": True, "_mtp_chunk_captured": True,
+              "_mtp_one_pass": True, "_draft_after_stack": False}
+
+
+class PromptSideMarkTest(unittest.TestCase):
+    """M1d of every MTP call made from a prompt-side forward
+    runs inside `prompt_side`, so with Mega MoE on it takes buffer P, and the verify and
+    plain decode steps' call runs outside it (buffer D). Without the mark a prefill or chunk
+    graph would record D. Here no FFN is converted: the mark is recorded, not the buffer
+    (the buffer choice itself is `tests/test_v4_mega_ffn.py` `BufferChoiceTest`)."""
+
+    def _calls(self, env) -> set:
+        """``{(site, marked)}`` for every MTP FFN call of the ``every_kind`` scenario
+        under ``env``; ``site`` the innermost of `_MTP_SITES` on the stack."""
+        from tnd.models import deepseek_v4_stack as stack_mod
+        from tnd.models.deepseek_v4_moe import V4MoE
+        site, depth, marked_for, seen = [], [0], [], set()
+
+        @contextlib.contextmanager
+        def mark(moe):
+            marked_for.append(moe)
+            depth[0] += 1
+            try:
+                yield
+            finally:
+                depth[0] -= 1
+
+        def entered(cls, name):
+            real = getattr(cls, name)
+
+            def call(self, *a, **kw):
+                site.append(name)
+                try:
+                    return real(self, *a, **kw)
+                finally:
+                    site.pop()
+            return mock.patch.object(cls, name, call)
+        real_forward = V4MoE.forward
+
+        def forward(moe, *a, **kw):
+            if site:                        # inside a site only the MTP block runs its FFN
+                seen.add((site[-1], depth[0] > 0, id(moe)))
+            return real_forward(moe, *a, **kw)
+        patches = [mock.patch.object(stack_mod, "prompt_side", mark),
+                   mock.patch.object(v4, "prompt_side", mark),
+                   mock.patch.object(V4MoE, "forward", forward)]
+        patches += [entered(V4LayerStack, n) for n in
+                    ("_mtp_prefill_from", "_mtp_eager_draft", "_mtp_chunk_captured")]
+        patches += [entered(v4.V4ForCausalLM, n) for n in ("_mtp_one_pass", "_draft_after_stack")]
+        run(SCENARIOS["every_kind"], env, None, patches=patches)
+        ffns = {f for *_, f in seen}
+        self.assertEqual(1, len(ffns), "one FFN, the MTP block's, runs inside the sites")
+        self.assertTrue(all(id(m) in ffns for m in marked_for), "the mark names the MTP FFN")
+        return {(s, m) for s, m, _ in seen}
+
+    def test_prompt_side_calls_are_marked_and_decode_side_calls_are_not(self):
+        """Per-kind road with the chunk's prefill road (first chunk, later chunk, verify
+        and plain decode steps), with the chunk's decode road (later chunk), and the
+        ragged forward (its one pass). `_mtp_chunk_captured` runs only inside a chunk
+        graph's capture, which the CPU does not make."""
+        for env, must in ((SPLIT, {"_mtp_prefill_from", "_mtp_eager_draft", "_draft_after_stack"}),
+                          ({**SPLIT, "TND_V4_CHUNK_ROAD": "decode"}, {"_mtp_eager_draft"}),
+                          (MERGED, {"_mtp_one_pass"})):
+            got = self._calls(env)
+            for s, want in _MTP_SITES.items():
+                self.assertNotIn((s, not want), got, f"{s}: marked={not want} ({env})")
+            self.assertLessEqual(must, {s for s, _ in got}, f"sites not reached ({env})")
+
+
 def _has_verify(step) -> bool:
     return any(k == "verify" for k, _, _ in step["segments"])
 
@@ -592,16 +778,18 @@ def _vocab_rows_of(forward, vocab: int, seen: list):
 
 class GuardTest(unittest.TestCase):
 
-    def test_opt_in_is_off_by_default(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("TND_V4_MTP_RAGGED", None)
-            self.assertFalse(v4.mtp_ragged_on())
-            self.assertFalse(build_runner({}, []).model.spec_ragged)
-
-    def test_merges_mixed_step_still_refuses_mtp(self):
+    def test_merges_mixed_step_follows_the_mtp_off_rule(self):
+        """Under MTP the runner's merge line is the MTP-off one: from 4,096 prefill
+        tokens, counted past the decode region's tokens (two per verify row). The
+        load-time price holds pairs, so the route chooser is free under MTP too."""
         m = build_runner(MERGED, []).model
+        self.assertTrue(m.spec_active)
+        pairs = {"num_decodes": 2, "num_spec_rows": 2, "num_decode_tokens": 4}
         with mock.patch.dict(os.environ, MERGED):
-            self.assertFalse(m.merges_mixed_step({"num_tokens": 9000, "num_decodes": 2}))
+            self.assertTrue(m.merges_mixed_step({"num_tokens": 9000, "num_decodes": 2}))
+            self.assertTrue(m.merges_mixed_step(dict(pairs, num_tokens=4 + 4096)))
+            self.assertFalse(m.merges_mixed_step(dict(pairs, num_tokens=4 + 4095)))
+            self.assertTrue(m.mixed_route_free(dict(pairs, num_tokens=4 + 4096)))
 
     def test_a_step_past_the_mega_buffer_is_refused(self):
         m = build_runner(MERGED, []).model
@@ -614,6 +802,929 @@ class GuardTest(unittest.TestCase):
     def test_a_verify_row_of_three_tokens_is_refused(self):
         with self.assertRaisesRegex(ValueError, "two rows per sequence"):
             v4._verify_spec_k([0, 3, 8], 2, [0])
+
+    def test_the_one_mtp_pass_plans_its_window_without_a_device_read(self):
+        """The ragged step's one MTP pass (`_mtp_one_pass`) plans the MTP block's
+        window with no device value read back to the host: no ``int()`` / ``.item()``
+        of a tensor while `plan_window` runs, on a merged step with plain and verify
+        rows. Its block bound is checked on host ints (`RaggedStep.check_blocks`). Only
+        the window plan is watched: on the CPU the MoE's torch reference
+        (`grouped_mxfp4_gemm_torch`) reads expert ids, which the GPU kernel does not."""
+        from torch.utils._python_dispatch import TorchDispatchMode
+        from tnd.models.deepseek_v4_paged_window import V4PagedWindow
+        reads, plans, in_pass = [], [], []
+        scalar = (torch.ops.aten.item.default, torch.ops.aten._local_scalar_dense.default)
+
+        class Reads(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func in scalar:
+                    reads.append(func)
+                return func(*args, **(kwargs or {}))
+
+        real_pass, real_plan = v4.V4ForCausalLM._mtp_one_pass, V4PagedWindow.plan_window
+
+        def one_pass(self, stream, rows, parts, rg):
+            in_pass.append(frozenset(p.kind for p in parts))
+            try:
+                return real_pass(self, stream, rows, parts, rg)
+            finally:
+                in_pass[-1] = None
+
+        def plan(self, *a, **kw):
+            if not (in_pass and in_pass[-1]):
+                return real_plan(self, *a, **kw)
+            plans.append(in_pass[-1])
+            with Reads():
+                return real_plan(self, *a, **kw)
+        run(SCENARIOS["verify_plain_and_prompt"], MERGED, None,
+            patches=[mock.patch.object(v4.V4ForCausalLM, "_mtp_one_pass", one_pass),
+                     mock.patch.object(V4PagedWindow, "plan_window", plan)])
+        self.assertTrue(any({"plain", "verify"} <= p for p in plans),
+                        f"no pass with both decode kinds: {plans}")
+        self.assertEqual([], reads)
+
+    def test_a_verify_row_past_the_table_is_refused_on_the_host(self):
+        """A sync verify row whose positions run past its block table, on the real
+        merged step (`_forward_ragged` -> `_ragged_spec_rows` -> `prefill_ragged`):
+        the step raises the host check's `IndexError` (`RaggedStep.check_blocks`,
+        which the one MTP pass calls again before its graph-safe window plan), naming the
+        row's last position. Without that check the step would gather past the table
+        and fail with torch's own index error, or read another sequence's KV. The
+        verify row is moved by ``BLOCKS * BS`` positions in the segment table and on
+        the device alike. Not covered: a flagged async row (the carry path), whose
+        in-bounds cases `test_a4_fixup_cpu.RaggedStepCarryTest` runs."""
+        moved = []
+        real = v4.V4ForCausalLM._ragged_spec_rows
+
+        def past(self, rows, segs, out, spec, short=False, **kw):
+            spec_k = spec[1] or []
+            i = next((i for i, k in enumerate(spec_k) if k), None)
+            if i is not None and not moved:
+                lo, hi, p = segs[i]
+                segs = list(segs)
+                segs[i] = (lo, hi, p + BLOCKS * BS)
+                pos = rows.positions.clone()
+                pos[lo:hi] += BLOCKS * BS
+                rows = rows._replace(positions=pos)
+                moved.append((p + BLOCKS * BS + hi - lo - 1, int(rows.bt.shape[1])))
+            return real(self, rows, segs, out, spec, short, **kw)
+        with self.assertRaises(IndexError) as cm:
+            run(SCENARIOS["verify_beside_prompt"], MERGED, None,
+                patches=[mock.patch.object(v4.V4ForCausalLM, "_ragged_spec_rows", past)])
+        self.assertEqual(1, len(moved), "no merged step with a verify row ran")
+        last, cols = moved[0]
+        self.assertEqual(f"position {last} needs block index {last // BS} but the "
+                         f"block-table row has {cols}", str(cm.exception))
+
+
+# ---- E3b of the MTP convoy step ---------------------
+#
+# Simulated ranks of an expert-parallel convoy, each its own copy of the tiny model,
+# with every MoE layer's exchange (the main layers' and the MTP block's) forced and
+# recorded: an EP=1 stand-in for `ep_dispatch` / `ep_combine`, as
+# tests/test_ep_v4_lockstep.py records them. CPU only, so the dispatcher transport;
+# Mega MoE's buffer choice is not seen here. Pad mode is the model's own predicate
+# (`mtp_skips_load_decode_graphs`), True since the last E3b piece: every MoE layer here
+# exchanges (`_ep_force_exchange`), and MTP is loaded.
+
+#: The kinds of rank of one MTP convoy step. A request with ``fresh`` arrives in the
+#: convoy step; the others ran their prompt (or, with ``chunk``, its first chunk) in one
+#: step before it, off the convoy. ``padded: [0]``: its convoy-step row is a padded row.
+CONVOY_RANKS = {
+    # pairs only: a padded row and a verify row
+    "pairs": [{"rid": 1, "prompt_len": 20, "padded": [0]}, {"rid": 2, "prompt_len": 18}],
+    "prompt_and_pairs": [{"rid": 1, "prompt_len": 20, "padded": [0]},
+                         {"rid": 2, "prompt_len": 18},
+                         {"rid": 3, "prompt_len": 7, "fresh": True}],
+    # one-token admissions only: the convoy runs one ragged forward of 1-token segments,
+    # one GPU the 1-token decode forward (`_decode_paged(groups=1)`)
+    "one_token": [{"rid": 1, "prompt_len": 1, "fresh": True},
+                  {"rid": 2, "prompt_len": 1, "fresh": True}],
+    # a later chunk (start 12) beside pairs
+    "chunk_and_pairs": [{"rid": 1, "prompt_len": 20, "padded": [0]},
+                        {"rid": 2, "prompt_len": 18},
+                        {"rid": 4, "prompt_len": 40, "chunk": 12}],
+    "prompt_only": [{"rid": 3, "prompt_len": 7, "fresh": True}],
+    "padded_only": [{"rid": 1, "prompt_len": 20, "padded": [0]},
+                    {"rid": 2, "prompt_len": 18, "padded": [0]}],
+    "verify_only": [{"rid": 1, "prompt_len": 20}, {"rid": 2, "prompt_len": 18}],
+    "token_and_padded": [{"rid": 1, "prompt_len": 20, "padded": [0]},
+                         {"rid": 5, "prompt_len": 1, "fresh": True}],
+    # a resumed one-token admission: its first chunk left one prompt token, so its row is
+    # a 1-token prompt row at position 19 (`ConvoyMtpStepTest`, the resumed case)
+    "resumed_token": [{"rid": 6, "prompt_len": 20, "chunk": 19}],
+    "idle": [],
+}
+
+#: The ranks that hold a verify row: their accept is compared with one GPU's.
+_VERIFYING = ("pairs", "prompt_and_pairs", "chunk_and_pairs", "verify_only")
+
+
+class _Wire:
+    """`ep_dispatch` / `ep_combine` at EP=1 (every slot stays on this process), logging
+    ``(unit, rows)`` per dispatch, by rank. ``live``: the convoy step is running (the
+    rank's earlier prompt step is not logged); ``log``: what else the step ran."""
+
+    def __init__(self):
+        self.rank, self.live, self.calls, self.log, self._open = "", False, {}, {}, []
+
+    def dispatch(self, d, hidden, ids, w):
+        T, k = ids.shape
+        if self.live:
+            self.calls.setdefault(self.rank, []).append((d.name, T))
+        self._open.append((T, k, w.reshape(-1)))
+        return (hidden.repeat_interleave(k, 0), w.reshape(-1).clone(),
+                ids.reshape(-1).to(torch.int32))
+
+    def combine(self, d, packet):
+        T, k, w = self._open.pop()
+        return (packet.float() * w.unsqueeze(-1)).reshape(T, k, -1).sum(1).to(torch.bfloat16)
+
+    def note(self, what):
+        if self.live:
+            self.log.setdefault(self.rank, []).append(what)
+
+
+def _watching(wire):
+    """Patches that log which forward each rank's convoy step runs (`_Wire.note`)."""
+    from tnd.models.deepseek_v4_moe import V4MoE
+    real = {n: getattr(v4.V4ForCausalLM, n) for n in ("_pairs_into", "_forward_ragged",
+                                                      "_decode_paged")}
+    real_dummy = V4MoE.ep_dummy_dispatch
+
+    def pairs_into(self, *a, **kw):
+        # E4: the convoy step hands the verify forward the group's width (`ep_tokens`), so
+        # it may replay the key of T_group / 2 rows; on the CPU it runs eagerly
+        wire.note(("verify forward", "at T_group" if kw.get("ep_tokens") else "no group width"))
+        return real["_pairs_into"](self, *a, **kw)
+
+    def forward_ragged(self, *a, **kw):
+        qsl, n = a[4], a[5]
+        spec_k = (kw.get("spec") or (None, None))[1] or [0] * n
+        dead = list(kw.get("dead") or ())
+        kinds = [v4._segment_kind(int(qsl[i + 1]) - int(qsl[i]) - sum(
+            1 for d in dead if int(qsl[i]) <= d < int(qsl[i + 1])), spec_k[i]) for i in range(n)]
+        wire.note(("ragged forward", tuple(kinds)))
+        return real["_forward_ragged"](self, *a, **kw)
+
+    def decode_paged(self, token_ids, *a, **kw):
+        wire.note(("decode forward", int(token_ids.shape[0]), kw.get("groups", 1)))
+        return real["_decode_paged"](self, token_ids, *a, **kw)
+
+    def dummy(moe):
+        wire.note(("dummy", moe._ep_dispatcher.name))
+        return real_dummy(moe)
+    return [mock.patch.object(v4.V4ForCausalLM, "_pairs_into", pairs_into),
+            mock.patch.object(v4.V4ForCausalLM, "_forward_ragged", forward_ragged),
+            mock.patch.object(v4.V4ForCausalLM, "_decode_paged", decode_paged),
+            mock.patch.object(V4MoE, "ep_dummy_dispatch", dummy)]
+
+
+def _convoy_rank(spec, wire):
+    """``(runner, order, batch)``: a fresh model whose every MoE layer exchanges
+    through ``wire``, its non-fresh requests prefilled off the convoy, and the convoy
+    step's rows in the assembler's order (before the convoy's pads)."""
+    r = build_runner(MERGED, [])
+    stack = r.model.stack
+    for name, ffn in [*((f"layer{i}", b.ffn) for i, b in enumerate(stack.blocks)),
+                      ("mtp", stack.mtp.ffn)]:
+        ffn.attach_ep_dispatcher(types.SimpleNamespace(name=name))
+        ffn._ep_force_exchange = True
+    reqs = [Req(s, i) for i, s in enumerate(spec)]
+    old = [rq for rq, s in zip(reqs, spec) if not s.get("fresh")]
+    if old:
+        order, batch = make_batch([(rq, rq.row()) for rq in old])
+        drv._fold_step(order, r.forward(batch, drv.SamplingParams(temperature=0), None))
+    if not reqs:
+        return r, [], None
+    order, batch = make_batch([(rq, rq.row()) for rq in reqs])
+    return r, order, batch
+
+
+def _with_convoy_pad(batch, T, ep):
+    """``batch`` with one prompt-shaped convoy pad row (slot -1, no request) to ``T``
+    tokens, as the assembler appends it after every real row, and the convoy's
+    agreement ``ep`` (`plan_from_batch`). ``batch`` None: a rank with no real row."""
+    if batch is None:
+        batch = {k: np.zeros(0, np.int32) for k in (
+            "token_ids", "positions", "slot_mapping", "sample_indices", "req_indices",
+            "spec_slots", "seq_lens", "spec_k")}
+        batch.update(query_start_loc=np.zeros(1, np.int32), num_tokens=0, num_reqs=0,
+                     num_decodes=0, num_prefills=0, num_decode_tokens=0, num_spec_rows=0,
+                     block_table=np.zeros((0, BLOCKS), np.int32), max_seq_len=1,
+                     req_ids=np.zeros(0, np.uint64), ignore_eos=np.zeros(0, np.uint8))
+    b, Tr = dict(batch), int(batch["num_tokens"])
+    n = T - Tr
+    if n > 0:
+        b["token_ids"] = np.concatenate([b["token_ids"], np.zeros(n, np.int32)])
+        b["positions"] = np.concatenate([b["positions"], np.arange(n, dtype=np.int32)])
+        b["slot_mapping"] = np.concatenate([b["slot_mapping"], np.full(n, -1, np.int32)])
+        b["sample_indices"] = np.append(b["sample_indices"], T - 1).astype(np.int32)
+        b["query_start_loc"] = np.append(b["query_start_loc"], T).astype(np.int32)
+        for k, v in (("req_ids", 0), ("req_indices", -1), ("spec_slots", -1),
+                     ("ignore_eos", 0), ("seq_lens", n), ("spec_k", 0)):
+            b[k] = np.append(b[k], v).astype(b[k].dtype)
+        b["block_table"] = np.concatenate([b["block_table"], np.zeros((1, BLOCKS), np.int32)])
+        b.update(num_reqs=b["num_reqs"] + 1, num_prefills=b["num_prefills"] + 1)
+    b.update(num_tokens=T, ep_lockstep=ep)
+    return b
+
+
+def convoy_step(names, short=False, convoy=True, watch=(), env_patches=(), prefills=True,
+                prepare=None, T_group=None):
+    """One MTP convoy step over the ranks ``names`` (`CONVOY_RANKS`), pad mode on.
+    Returns ``(T_group, wire, {name: record})``; a record holds the rank's model, rows,
+    batch, the model's output, its ledger plan expanded to ``[(unit, pad)]`` and the
+    ledger's count when the forward returned. ``convoy`` False: each rank's rows run
+    as one GPU runs them (no convoy pad, no agreement), the exchanges still logged.
+    ``prefills`` False: the agreement says no rank prefills (a round pad mode never makes).
+    ``prepare(name, model, T_group)``: called before each rank's convoy forward.
+    ``T_group``: the group width, as the convoy rounds it up to a bucket (default: the
+    widest rank's tokens)."""
+    from tnd import _ep_ops
+    from tnd._ep_ledger import LEDGER, ExchangeLedger
+    from tnd._ep_runner import plan_from_batch
+    wire, out = _Wire(), {}
+    on = [mock.patch.object(_ep_ops, "ep_dispatch", wire.dispatch),
+          mock.patch.object(_ep_ops, "ep_combine", wire.combine),
+          mock.patch.object(v4.V4ForCausalLM, "sampled_rows_only", short),
+          *(_watching(wire) if "forwards" in watch else ()), *env_patches]
+    with mock.patch.dict(os.environ, MERGED), _started(on):
+        ranks = {}
+        for name in names:
+            wire.rank = name
+            ranks[name] = _convoy_rank(CONVOY_RANKS[name], wire)
+        T = max(int(b["num_tokens"]) for _, _, b in ranks.values() if b is not None)
+        T = T if T_group is None else max(T, int(T_group))
+        ep = (T, 3, 1, 1 if prefills else 0)   # T_group; under MTP only it and "prefills" count
+        for name, (r, order, batch) in ranks.items():
+            b = _with_convoy_pad(batch, T, ep) if convoy else batch
+            if b is None:
+                continue
+            m, seen = r.model, []
+            if prepare is not None:
+                prepare(name, m, T)
+            h = m.register_forward_hook(lambda mod, inp, o: seen.append(o.clone()))
+            led = ExchangeLedger()
+            led.step_begin(True)
+            got = m.ep_exchange_plan(plan_from_batch(b), b) if convoy else None
+            if got is not None:
+                led.plan(*got)
+            wire.rank, wire.live = name, True
+            LEDGER.reset()
+            LEDGER.step_begin(convoy)
+            try:
+                res = r.forward(b, drv.SamplingParams(temperature=0), None)
+                # the runner closes the step (`LEDGER.complete`); a count that broke or
+                # was distrusted leaves its reason
+                count = (LEDGER.distrust or LEDGER.why, LEDGER.done, LEDGER.planned,
+                         LEDGER.open)
+            finally:
+                wire.live = False
+                h.remove()
+                LEDGER.reset()
+            out[name] = {"model": m, "order": order, "batch": b, "out": seen[-1],
+                         "plan": [(u._ep_dispatcher.name, p) for u, p in led.remaining() or []],
+                         "count": count, "result": res,
+                         "calls": list(wire.calls.get(name, []))}
+    return T, wire, out
+
+
+def _want_calls(T, m) -> list:
+    """The exchange list every rank of an MTP convoy step makes: each main layer once at
+    T_group, then the MTP FFN once at ``W_mtp = min(T_group, max_num_seqs)``."""
+    w_mtp = min(T, int(m._spec_slot_space))
+    return [(f"layer{i}", T) for i in range(len(m.stack.blocks))] + [("mtp", w_mtp)]
+
+
+def _accept_of(rec) -> tuple:
+    """What the runner hands the server for the real rows: each row's emitted tokens and
+    finished flag (`drv.rows_of`) and the accept counts."""
+    n, res = len(rec["order"]), rec["result"]
+    acc = res.get("accepted_counts")
+    return (drv.rows_of(res, n)[:n] if n else [],
+            None if acc is None else np.asarray(acc)[:n].tolist())
+
+
+def _same_as_one_gpu(case, names, short, check_accept=()):
+    """Each rank of ``names`` on the convoy road against the same rows on one GPU's road:
+    the sampled rows' logits to ``TOL`` (short layout: row i is sequence i; full: both
+    rows of a verify row, a padded row's live row, the last row of the others), the
+    draft store and the reject flags exactly, pad rows zero, the exchange list equal to
+    the plan's; for the ranks of ``check_accept`` the accept the runner hands over."""
+    T, _, on = convoy_step(names, short=short)
+    _, _, off = convoy_step(names, short=short, convoy=False)
+    for name in names:
+        with case.subTest(rank=name, short=short):
+            a, b = on[name], off[name]
+            n_real, Tr = len(a["order"]), int(b["batch"]["num_tokens"])
+            rows = list(range(n_real)) if short else _returned_rows(a["order"], a["batch"])
+            case.assertEqual(a["out"].shape[0],
+                             int(a["batch"]["num_reqs" if short else "num_tokens"]))
+            case.assertIsNone(_tensor_diff(a["out"][rows], b["out"][rows], TOL, False))
+            case.assertEqual(0, int(torch.count_nonzero(a["out"][n_real if short else Tr:])))
+            ns = a["model"]._spec_trash_slot
+            for k in ("_spec_draft", "_spec_reject"):
+                case.assertTrue(torch.equal(getattr(a["model"], k)[:ns],
+                                            getattr(b["model"], k)[:ns]), k)
+            want = _want_calls(T, a["model"])
+            case.assertEqual(want, a["calls"])
+            case.assertEqual(want, a["plan"])
+            if name in check_accept:
+                case.assertEqual(_accept_of(b), _accept_of(a))
+                case.assertIsNotNone(_accept_of(a)[1], "no accept counts to compare")
+
+
+_CONVOY: dict = {}
+
+
+def convoy(key="step"):
+    """The four-rank convoy step with every forward logged, run once per process."""
+    if key not in _CONVOY:
+        _CONVOY[key] = convoy_step(list(CONVOY_RANKS), watch=("forwards",))
+    return _CONVOY[key]
+
+
+class ConvoyMtpStepTest(unittest.TestCase):
+    """E3b of, the model side of the MTP convoy step
+    (`V4ForCausalLM._lockstep_mtp_step`), on four simulated ranks of the tiny model:
+    pairs only, a prompt beside pairs, one-token admissions only, and no row. CPU only:
+    the dispatcher transport, not Mega MoE."""
+
+    def test_every_rank_makes_the_plans_exchanges(self):
+        """Each rank's full exchange list of the step, the main layers' and the MTP
+        block's (every attached dispatcher, not only `_ep_moes`), is the same on every
+        rank: each main layer once at T_group, in layer order, then the MTP FFN once at
+        ``W_mtp = min(T_group, max_num_seqs)``. It equals the model's plan for the
+        exchange ledger (`ep_exchange_plan`, one pad per unit), and the process ledger
+        counted exactly that many exchanges, in its units' order, none left open."""
+        T, wire, recs = convoy()
+        want = _want_calls(T, recs["pairs"]["model"])
+        self.assertLess(want[-1][1], T, "the MTP pad must differ from T_group to be seen")
+        for name in CONVOY_RANKS:
+            with self.subTest(rank=name):
+                self.assertEqual(want, wire.calls[name])
+                self.assertEqual(want, recs[name]["plan"])
+                self.assertEqual(("", len(want), len(want), False), recs[name]["count"])
+
+    def test_each_rank_runs_one_forward_chosen_by_its_rows(self):
+        """The forward follows the rank's kinds of rows, not its token count: pairs
+        only, the verify forward at T_group (eager on the CPU: no graph replays there); a
+        prompt beside pairs, one ragged forward with
+        the padded row as a 1-token segment (its dead position left out), the verify row
+        and the prompt; one-token admissions only, one ragged forward of 1-token
+        segments, never the 1-token decode forward (`Tr == n_real` sent them there
+        before); no row, a dummy on every main layer and then on the MTP FFN."""
+        _, wire, recs = convoy()
+        n = len(recs["pairs"]["model"].stack.blocks)
+        # two pairs: the verify forward's 2 x 2 rows, group-major (`_verify_rows`)
+        self.assertEqual([("verify forward", "at T_group"), ("decode forward", 4, 2)],
+                         wire.log["pairs"])
+        self.assertEqual([("ragged forward", ("plain", "verify", "seeded"))],
+                         wire.log["prompt_and_pairs"])
+        self.assertEqual([("ragged forward", ("plain", "plain"))], wire.log["one_token"])
+        self.assertEqual([("dummy", f"layer{i}") for i in range(n)] + [("dummy", "mtp")],
+                         wire.log["idle"])
+
+    def test_a_padded_rows_sampled_row_is_its_live_row(self):
+        """Every kind of rank with a real row, on the convoy road, against the same rows
+        on one GPU's road (the shortcut's verify forward, the ragged forward, or the
+        1-token decode forward that one GPU runs for one-token admissions only), in the
+        short layout (`sampled_rows_only`: row i is sequence i) and the full one: a
+        padded row samples its LIVE position (its first), a verify row its two, the
+        others their last; logits to ``TOL``, the draft store and reject flags exactly,
+        the convoy's pad row zeros, and each rank's exchange list the plan's. For the
+        ranks with a verify row, the accept the runner hands over (each row's emitted
+        tokens and finished flag, the accept counts) is the one GPU's."""
+        names = [n for n in CONVOY_RANKS if n not in ("idle", "resumed_token")]
+        for short in (True, False):
+            _same_as_one_gpu(self, names, short, check_accept=_VERIFYING)
+
+    def test_a_pairs_rank_replays_the_verify_graph_of_half_the_group_width(self):
+        """E4: on the convoy road a pairs-only rank replays the verify graph of
+        ``T_group / 2`` rows (`_decode_pairs` -> `_verify_ep` -> `_VerifyGraphs.run`), whatever
+        its own row count. Only the graph is a stub: its replay runs the forward the
+        capture would have recorded on the static buffers, with the ledger's per-exchange
+        hooks silent (a replay runs no Python), and the real ledger counts the replay once
+        (`replayed`). The routing is the model's own. Against the same step run eagerly:
+        the same logits, draft store, reject flags and exchange list, and the process
+        ledger complete and trusted."""
+        from tnd._ep_ledger import ExchangeLedger
+        state = {}
+
+        def prepare(name, m, T):
+            if name != "pairs":
+                return
+            Bb = T // 2
+            g = v4._VerifyGraphs([Bb])
+            cols, dt = m._bt_like
+            # one key per lane the model's own rule can pick for a context in the table
+            # (the tiny model's limit is short, so its contexts take a selecting lane)
+            lanes = {m._verify_graph_kmax(n)[1] for n in range(1, cols * m._win.block_size)}
+
+            def stub(key):
+                buf = g._alloc(m, Bb, torch.zeros(1, cols, dtype=dt))
+
+                def replay():
+                    with mock.patch.object(ExchangeLedger, "opened", lambda s, unit=None: None), \
+                            mock.patch.object(ExchangeLedger, "closed", lambda s, unit=None: None):
+                        out = m._verify_rows(buf["ids0"], buf["pos_g"], buf["sl_g"], buf["bt1"],
+                                             0, buf["slots"] if m.spec_slots_available else None,
+                                             select_kmax=key[1])
+                    buf["logits"], buf["drafts"], buf["accepted"], buf["emitted"] = out
+                    state.setdefault("replays", []).append(key)
+                g._graphs[key] = types.SimpleNamespace(replay=replay)
+                g._buf[key] = buf
+                g.ep_pads_at[key] = g.ep_pads(m, Bb)
+            for kmax in lanes:
+                stub((Bb, kmax))
+            m._verify_graphs = g
+
+        # 11 tokens rounded up to the bucket width 12, as the convoy rounds T_group: the
+        # pairs rank (2 pairs) replays the key of 6 rows, within the exchange-pad bound 8
+        names, width = ["pairs", "prompt_and_pairs"], 12
+        replayable = mock.patch.object(v4._VerifyGraphs, "can_replay",
+                                       staticmethod(lambda t: True))
+        # a selecting replay queues the lane's fault counters to pinned host memory, which
+        # needs a GPU; that copy is the graph's side job, not the routing
+        no_faults = mock.patch.object(v4.V4ForCausalLM, "_queue_select_faults",
+                                      lambda self: None)
+        T, wire, graph = convoy_step(names, env_patches=[replayable, no_faults],
+                                     prepare=prepare,
+                                     watch=("forwards",), T_group=width)
+        _, _, eager = convoy_step(names, T_group=width)
+        self.assertEqual(width, T)
+        self.assertEqual(1, len(state.get("replays", [])), "the verify graph did not replay")
+        self.assertEqual(T // 2, state["replays"][0][0])
+        self.assertEqual(1, graph["pairs"]["model"]._verify_graphs.replays)
+        self.assertGreater(T // 2, len(graph["pairs"]["order"]),
+                           "the key must be wider than the rank's own rows to be seen")
+        self.assertEqual([("verify forward", "at T_group"), ("decode forward", T, 2)],
+                         wire.log["pairs"])
+        a, b = graph["pairs"], eager["pairs"]
+        self.assertIsNone(_tensor_diff(a["out"], b["out"], TOL, False))
+        ns = a["model"]._spec_trash_slot
+        for k in ("_spec_draft", "_spec_reject"):
+            self.assertTrue(torch.equal(getattr(a["model"], k)[:ns],
+                                        getattr(b["model"], k)[:ns]), k)
+        want = _want_calls(T, a["model"])
+        self.assertEqual(want, a["calls"])
+        self.assertEqual(("", len(want), len(want), False), a["count"])
+
+    def test_a_resumed_one_token_admission_rides_the_ragged_forward(self):
+        """A one-token admission whose first position is past 0 (a resumed request, or
+        a prefix hit that leaves one prompt token; here its first chunk left one token):
+        on the convoy road one 1-token segment of the ragged forward at position 19, equal
+        to one GPU's 1-token decode forward, in both layouts, beside a pairs-only rank."""
+        T, wire, recs = convoy_step(["resumed_token", "pairs"], watch=("forwards",))
+        self.assertEqual([("ragged forward", ("plain",))], wire.log["resumed_token"])
+        self.assertEqual(19, int(recs["resumed_token"]["batch"]["positions"][0]))
+        for short in (True, False):
+            _same_as_one_gpu(self, ["resumed_token", "pairs"], short)
+
+    def test_no_host_read_of_the_device_on_the_convoy_road(self):
+        """With the model runner's host rows (`takes_host_rows`) no line of the runner
+        module reads a tensor back to the host (``.tolist()``, ``.item()``, ``int()`` of
+        a tensor) while a rank runs the MTP convoy step: the first positions come from
+        the host rows (`_first_positions`), the offsets and the verify mask too
+        (`forward`). ONLY the lines of `deepseek_v4_runner.py` are watched (the frame
+        that makes the read): a read in another module that the road calls (the stack,
+        the attention, the MoE) is not seen. On the CPU the MoE's torch reference reads
+        expert ids, which the GPU kernel does not. Without the host rows
+        the same step reads the positions back, so the watch sees a read when there is
+        one."""
+        from torch.utils._python_dispatch import TorchDispatchMode
+        scalar = (torch.ops.aten.item.default, torch.ops.aten._local_scalar_dense.default)
+
+        def reads(host_rows: bool) -> set:
+            seen = set()
+
+            def note(frame):
+                if frame.f_code.co_filename.endswith("deepseek_v4_runner.py"):
+                    seen.add(frame.f_code.co_name)
+
+            class Reads(TorchDispatchMode):
+                def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                    if func in scalar:
+                        note(sys._getframe(1))
+                    return func(*args, **(kwargs or {}))
+            real_tolist, real_fwd = torch.Tensor.tolist, v4.V4ForCausalLM.forward
+
+            def tolist(t):
+                if watching:
+                    note(sys._getframe(1))
+                return real_tolist(t)
+            watching = []
+
+            def forward(self, *a, **kw):
+                if self._ep_plan is None:            # the rank's prompt step, off the convoy
+                    return real_fwd(self, *a, **kw)
+                watching.append(1)
+                try:
+                    with Reads():
+                        return real_fwd(self, *a, **kw)
+                finally:
+                    watching.pop()
+            patches = [mock.patch.object(torch.Tensor, "tolist", tolist),
+                       mock.patch.object(v4.V4ForCausalLM, "forward", forward)]
+            if not host_rows:
+                patches.append(mock.patch.object(v4.V4ForCausalLM, "takes_host_rows", False))
+            convoy_step(["pairs", "prompt_and_pairs", "one_token"], env_patches=patches)
+            return seen
+        self.assertEqual(set(), reads(True))
+        self.assertIn("_first_positions", reads(False))
+
+
+def _group_of(*peers):
+    """An ``exchange`` for `tnd._ep_load_agree`, seen from rank 0 of a group: this rank's
+    int32 tensor, then one tensor per peer, each peer's next value taken from ``peers``
+    (one list per call). ``peers`` empty: every peer sends what this rank sends."""
+    calls = iter(peers)
+
+    def exchange(t):
+        vals = next(calls, None)
+        rows = [t] + ([torch.tensor([v], dtype=t.dtype) for v in vals] if vals else [t])
+        return torch.stack(rows)
+    return exchange
+
+
+class _Ranks:
+    """An in-process EP group of ``world`` ranks for `tnd._ep_load_agree`: ``exchange_for(r)``
+    returns every rank's int32 tensor in rank order once every rank has sent, like the
+    dispatcher's byte all-to-all; ``run(fn)`` calls ``fn(rank)`` on one thread per rank and
+    returns each rank's result or exception (both ranks' views, not rank 0's alone)."""
+
+    def __init__(self, world=2):
+        import threading
+        self.world, self.slots = world, [None] * world
+        self.barrier = threading.Barrier(world, timeout=20)
+        self.sent = [[] for _ in range(world)]
+
+    def exchange_for(self, rank):
+        def exchange(t):
+            self.sent[rank].append(t.tolist())
+            self.slots[rank] = t.clone()
+            self.barrier.wait()
+            out = torch.stack(self.slots)
+            self.barrier.wait()
+            return out
+        return exchange
+
+    def run(self, fn):
+        import threading
+        got = [None] * self.world
+
+        def body(r):
+            try:
+                got[r] = fn(r)
+            except BaseException as e:  # noqa: BLE001 -- the test reads it
+                got[r] = e
+        ts = [threading.Thread(target=body, args=(r,)) for r in range(self.world)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=30)
+        assert not any(t.is_alive() for t in ts), "a rank hung in a collective"
+        return got
+
+
+class ConvoyMtpStartTest(unittest.TestCase):
+    """The last E3b piece of and its review, at start: what the
+    EP ranks agree at load, before any forward (the MTP block, --mtp-speculative, the
+    ragged forward, the exchange-pad bound), and the refusals that then fire on every rank
+    together. CPU only; the exchanges are in-process stand-ins."""
+
+    def test_the_ranks_agree_the_smallest_exchange_pad_bound_and_neither_stops(self):
+        """Defect 1 of the review. Two ranks whose pre-load max_num_seqs differ (64, 32)
+        agree the smaller as the bound of their exchange pads, both of them, and neither
+        stops; each keeps its own slot space. A model without an exchange pad
+        (`set_ep_pad_bound`) makes no exchange; no peer (`runner_exchange` None): none."""
+        from tnd import _ep_load_agree as la
+        from tnd.model_runner import GenerationModelRunner as GMR
+        ranks = _Ranks(2)
+        models = [types.SimpleNamespace(bound=None) for _ in range(2)]
+        for m in models:
+            m.set_ep_pad_bound = (lambda n, m=m: setattr(m, "bound", n))
+        runners = [types.SimpleNamespace(device="cpu", max_batch_size=n, model=m,
+                                         _ex=ranks.exchange_for(r))
+                   for r, (n, m) in enumerate(zip((64, 32), models))]
+        with mock.patch.object(la, "runner_exchange", lambda r: r._ex):
+            got = ranks.run(lambda r: GMR._agree_ep_start(runners[r]))
+        self.assertEqual([None, None], got)
+        self.assertEqual([32, 32], [m.bound for m in models])
+        self.assertEqual([64, 32], [r.max_batch_size for r in runners])
+
+        def never(r):
+            raise AssertionError("a model without an exchange pad exchanged")
+        plain = types.SimpleNamespace(device="cpu", max_batch_size=64,
+                                      model=types.SimpleNamespace())
+        with mock.patch.object(la, "runner_exchange", never):
+            GMR._agree_ep_start(plain)
+        lone = types.SimpleNamespace(device="cpu", max_batch_size=64, model=models[0])
+        with mock.patch.object(la, "runner_exchange", lambda r: None):
+            GMR._agree_ep_start(lone)
+        # the model reads the agreed bound for its exchange pads only
+        m = object.__new__(v4.V4ForCausalLM)
+        object.__setattr__(m, "_spec_slot_space", 64)
+        object.__setattr__(m, "_ep_pad_bound", 32)
+        self.assertEqual(32, m._decode_pad(4096))
+        self.assertEqual(8, m._decode_pad(8))
+        object.__setattr__(m, "_ep_pad_bound", 0)
+        self.assertEqual(64, m._decode_pad(4096))
+        # after the load, with the MTP block built, the bound drops to the engine's agreed
+        # max_num_seqs when smaller; MTP off it stays (a lower pad may miss a graph bucket)
+        from tnd import serve
+        mdl = types.SimpleNamespace(_ep_pad_bound=32, spec_active=True)
+        mdl.set_ep_pad_bound = lambda n: setattr(mdl, "_ep_pad_bound", n)
+        for engine, want in ((64, 32), (16, 16)):
+            serve.tighten_ep_pad_bound(types.SimpleNamespace(model=mdl), engine)
+            self.assertEqual(want, mdl._ep_pad_bound)
+        plain = types.SimpleNamespace(_ep_pad_bound=32, spec_active=False)
+        plain.set_ep_pad_bound = lambda n: setattr(plain, "_ep_pad_bound", n)
+        serve.tighten_ep_pad_bound(types.SimpleNamespace(model=plain), 16)
+        self.assertEqual(32, plain._ep_pad_bound)
+        unagreed = types.SimpleNamespace(_ep_pad_bound=0, set_ep_pad_bound=None)
+        serve.tighten_ep_pad_bound(types.SimpleNamespace(model=unagreed), 8)
+        self.assertEqual(0, unagreed._ep_pad_bound)
+
+    def test_the_engine_never_admits_more_sequences_than_the_mtp_exchange_carries(self):
+        """Confirmation review, defect 1. With the MTP block built, the engine's
+        max_num_seqs (here 1,024: auto, no graph captured) is capped at the agreed
+        exchange-pad bound, so no rank holds more live rows than ``W_mtp``. MTP off, a
+        value under the bound, or no agreed bound (no EP peers): unchanged."""
+        from tnd import serve
+        cap = serve.cap_ep_max_num_seqs
+        ns = types.SimpleNamespace
+        self.assertEqual(64, cap(ns(model=ns(_ep_pad_bound=64, spec_active=True)), 1024))
+        self.assertEqual(32, cap(ns(model=ns(_ep_pad_bound=64, spec_active=True)), 32))
+        self.assertEqual(1024, cap(ns(model=ns(_ep_pad_bound=64, spec_active=False)), 1024))
+        self.assertEqual(1024, cap(ns(model=ns(_ep_pad_bound=0, spec_active=True)), 1024))
+        self.assertEqual(1024, cap(ns(model=None), 1024))
+
+    def test_the_mtp_convoy_step_refuses_the_ragged_forward_off(self):
+        """Item 3, the model's own guard (for a caller past the start-up agreement): an
+        MTP convoy step with the ragged forward off raises before any forward runs."""
+        ran = []
+        with self.assertRaisesRegex(RuntimeError, "MTP convoy step needs the ragged forward"):
+            convoy_step(["pairs"], env_patches=[
+                mock.patch.dict(os.environ, {"TND_V4_RAGGED": "0"}),
+                mock.patch.object(v4.V4ForCausalLM, "_pairs_into",
+                                  lambda *a, **kw: ran.append(1))])
+        self.assertEqual([], ran)
+
+    def _start(self, per_rank, entry="serve", slots=(64, 64)):
+        """`GenerationModelRunner._agree_ep_start` on two simulated ranks, each on its own
+        thread, each with its own settings ``(built, requested, ragged_off)``. REAL: the
+        method, `agree_settings`, `agree_min`, `mtp_under_ep_refusal`, the order of the
+        two exchanges. FAKED: the runner and the model (namespaces holding what the method
+        reads; the model's ``forward`` raises if anything calls it), the dispatcher's byte
+        all-to-all (`_Ranks`), each rank's ragged-forward reading (`ragged_off_by`, per
+        thread, since threads share one environment) and the EP world (2). Returns each
+        rank's result or exception, the exchanges each sent, and each model."""
+        import threading
+        from tnd import _ep_load_agree as la
+        from tnd import config as cfg
+        from tnd.model_runner import GenerationModelRunner as GMR
+        ranks = _Ranks(2)
+        off = {}
+
+        def no_forward(*a, **kw):
+            raise AssertionError("a forward ran before the start-up agreement")
+        models, runners = [], []
+        for r, (built, requested, ragged_off) in enumerate(per_rank):
+            m = types.SimpleNamespace(spec_active=built, bound=None, forward=no_forward)
+            m.set_ep_pad_bound = (lambda n, m=m: setattr(m, "bound", n))
+            models.append(m)
+            runners.append(types.SimpleNamespace(
+                device="cpu", max_batch_size=slots[r], model=m, _ex=ranks.exchange_for(r),
+                _mtp_entry=entry, _mtp_requested=requested))
+            off[f"rank{r}"] = ragged_off
+
+        def run(r):
+            threading.current_thread().name = f"rank{r}"
+            return GMR._agree_ep_start(runners[r])
+        with mock.patch.object(la, "runner_exchange", lambda rr: rr._ex), \
+                mock.patch.object(cfg, "ep_world_size", lambda: 2), \
+                mock.patch.object(v4, "ragged_off_by",
+                                  lambda: off[threading.current_thread().name]):
+            got = ranks.run(run)
+        return got, ranks.sent, models
+
+    def test_the_ranks_agree_what_they_built_before_any_forward_and_stop_together(self):
+        """Review defect 2. Both ranks' views. Equal settings: both agree, then the pad
+        bound (two exchanges each). MTP on against off, and the ragged forward on against
+        off with MTP: BOTH ranks raise the same agreement error after ONE exchange, before
+        the pad bound and before any forward. The ragged forward is not agreed with MTP off
+        (MTP-off V4 groups are not stopped by it)."""
+        on, off_r = (True, True, None), (True, True, "TND_V4_RAGGED='0'")
+        got, sent, models = self._start([on, on])
+        self.assertEqual([None, None], got)
+        self.assertEqual([2, 2], [len(s) for s in sent])
+        self.assertEqual([64, 64], [m.bound for m in models])
+        for per_rank, named in (([on, (False, False, None)], "DeepSeek-V4 MTP block"),
+                                ([on, off_r], "the ragged forward")):
+            got, sent, models = self._start(per_rank)
+            for r in (0, 1):
+                with self.subTest(case=named, rank=r):
+                    self.assertIsInstance(got[r], RuntimeError)
+                    self.assertIn("EP load agreement: the ranks disagree on", str(got[r]))
+                    self.assertIn(named, str(got[r]))
+                    self.assertIn("rank 0: 1, rank 1: 0", str(got[r]))
+                    self.assertEqual(1, len(sent[r]), "the pad bound came after the error")
+                    self.assertIsNone(models[r].bound)
+            self.assertEqual(str(got[0]), str(got[1]))
+        got, _, _ = self._start([(False, False, None), (False, False, "TND_V4_RAGGED='0'")])
+        self.assertEqual([None, None], got)
+
+    def test_unequal_slot_spaces_stop_every_rank_only_with_the_mtp_block_built(self):
+        """Confirmation review, defect 2. Pre-load max_num_seqs 64 against 32: with the MTP
+        block built on both, BOTH ranks raise the same error naming the slot space after
+        ONE exchange, before the pad bound. Without the block, both agree the smaller as
+        the pad bound and neither stops (MTP-off groups untouched)."""
+        on = (True, True, None)
+        got, sent, models = self._start([on, on], slots=(64, 32))
+        for r in (0, 1):
+            self.assertIsInstance(got[r], RuntimeError)
+            self.assertIn("the pre-load max_num_seqs", str(got[r]))
+            self.assertIn("rank 0: 64, rank 1: 32", str(got[r]))
+            self.assertEqual(1, len(sent[r]))
+            self.assertIsNone(models[r].bound)
+        self.assertEqual(str(got[0]), str(got[1]))
+        off = (False, False, None)
+        got, sent, models = self._start([off, off], slots=(64, 32))
+        self.assertEqual([None, None], got)
+        self.assertEqual([32, 32], [m.bound for m in models])
+        self.assertEqual([4, 4], [len(s[0]) for s in sent])
+
+    def test_mtp_without_a_convoy_road_stops_every_rank_after_the_agreement(self):
+        """Review defect 2 (and items 3, 4). With the values agreed, a refusal fires on
+        every rank at the same point: the ragged forward off on every rank with
+        --mtp-speculative on; a bare TND_V4_MTP=1 on every rank without the flag; the LLM
+        API with the block built. One exchange each, no pad bound, no forward."""
+        cases = [((True, True, "TND_V4_FEED_FUSED='0'"), "serve",
+                  "TND_V4_FEED_FUSED='0' turns it off"),
+                 ((True, False, None), "serve", "the variable belongs to DeepSeek-V4's MTP"),
+                 ((True, True, None), "llm", "the LLM API runs no EP convoy")]
+        for settings, entry, said in cases:
+            got, sent, models = self._start([settings, settings], entry=entry)
+            for r in (0, 1):
+                with self.subTest(said=said, rank=r):
+                    self.assertIsInstance(got[r], RuntimeError)
+                    self.assertIn(said, str(got[r]))
+                    self.assertEqual(1, len(sent[r]))
+                    self.assertIsNone(models[r].bound)
+
+    def test_the_agreement_comes_before_any_forward_of_the_load(self):
+        """The call order of the real `GenerationModelRunner.__init__`: the start-up
+        agreement right after the dispatcher attaches, before the expert-load counter, the
+        memory probe and the graph setup, which run the load's first forwards. REAL: the
+        constructor body. FAKED (each records its name): the base load, which builds no
+        model, and every step the constructor calls; the model's ``forward``."""
+        from tnd import model_runner as mr
+        calls = []
+
+        def rec(name, ret=None):
+            return lambda *a, **kw: (calls.append(name), ret)[1]
+
+        def base(self, **kw):
+            self.model = types.SimpleNamespace(forward=rec("forward"))
+            self.config, self._kv_probe_pending = None, True
+        GMR = mr.GenerationModelRunner
+        steps = ["_declare_slot_space", "_agree_ep_start", "_measure_memory",
+                 "_register_kv_for_rdma", "_setup_graphs"]
+        with mock.patch.object(mr.BaseModelRunner, "__init__", base),                 mock.patch.object(mr, "Sampler", rec("Sampler")),                 mock.patch.object(mr, "maybe_attach_ep_dispatcher", rec("dispatcher")),                 mock.patch.object(mr, "maybe_attach_expert_load", rec("expert_load")),                 mock.patch.object(mr, "maybe_attach_tp_group", rec("tp_group")),                 mock.patch.multiple(GMR, **{n: rec(n) for n in steps}):
+            GMR("stub")
+        self.assertEqual(["Sampler", "_declare_slot_space", "dispatcher", "_agree_ep_start",
+                          "expert_load", "tp_group", "_measure_memory",
+                          "_register_kv_for_rdma", "_setup_graphs"], calls)
+
+    def test_the_refusal_reads_the_same_ragged_flag_as_the_model(self):
+        """Item 5. `ragged_on` and `ragged_off_by` are one reading."""
+        from tnd.config import mtp_under_ep_refusal as why
+        for env in ({}, {"TND_V4_RAGGED": "0"}, {"TND_V4_FEED_FUSED": "0"},
+                    {"TND_V4_RAGGED": "0", "TND_V4_FEED_FUSED": "0"}, {"TND_V4_RAGGED": "1"}):
+            with mock.patch.dict(os.environ, env, clear=False):
+                for k in ("TND_V4_RAGGED", "TND_V4_FEED_FUSED"):
+                    if k not in env:
+                        os.environ.pop(k, None)
+                self.assertEqual(v4.ragged_on(), v4.ragged_off_by() is None, env)
+        self.assertIsNone(why("serve", True, 1, True, "TND_V4_RAGGED='0'"))
+        self.assertIsNone(why("serve", False, 2, False, None))
+        self.assertIsNone(why("serve", True, 2, True, None))
+        self.assertIsNone(why("llm", True, 2, False, None))
+
+    def test_an_mtp_convoy_model_without_pad_mode_stops_at_start(self):
+        """Review defect 3. Under the EP convoy, a model that runs the MTP convoy step on a
+        server that cannot turn pad mode on stops before serving (`mtp_pad_mode_refusal`,
+        whose inputs are the same on every rank). Pad mode on, no convoy, or a model
+        without the step: nothing."""
+        from tnd import serve
+        with self.assertRaisesRegex(SystemExit, "needs the assembler's pad mode"):
+            serve.mtp_pad_mode_refusal(True, True, False)
+        for args in ((True, True, True), (False, True, False), (True, False, False)):
+            serve.mtp_pad_mode_refusal(*args)
+
+    def test_the_llm_api_hands_its_mtp_request_to_the_runner(self):
+        """Item 5. `tnd.LLM` passes ``mtp_entry="llm"`` and its ``mtp_speculative`` to the
+        model runner, whose start-up agreement refuses MTP under EP. REAL: `LLM.__init__`
+        up to the runner. FAKED: the tokenizer and the runner (which stops the
+        constructor); the model is a local config.json only."""
+        import json
+        import tempfile
+        try:
+            import transformers  # noqa: F401
+        except ImportError:
+            # this PC has no transformers: a stand-in with the two config readers LLM calls
+            fake = types.ModuleType("transformers")
+
+            class PretrainedConfig:
+                @staticmethod
+                def get_config_dict(path, **kw):
+                    with open(os.path.join(path, "config.json")) as f:
+                        return json.load(f), {}
+
+            class AutoConfig:
+                @staticmethod
+                def from_pretrained(path, **kw):
+                    return types.SimpleNamespace(**PretrainedConfig.get_config_dict(path)[0])
+            fake.PretrainedConfig, fake.AutoConfig = PretrainedConfig, AutoConfig
+            sys.modules["transformers"] = fake
+            self.addCleanup(sys.modules.pop, "transformers", None)
+            self.addCleanup(sys.modules.pop, "tnd.llm", None)     # it bound the stand-in
+        from tnd import llm as llm_mod
+
+        class Stop(Exception):
+            pass
+        seen = {}
+
+        def runner(**kw):
+            seen.update(kw)
+            raise Stop
+        tok = types.SimpleNamespace(vocab_size=100, eos_token_id=2)
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "config.json"), "w") as f:
+                json.dump({"model_type": "llama", "hidden_size": 64, "num_attention_heads": 4,
+                           "num_hidden_layers": 1, "intermediate_size": 128,
+                           "vocab_size": 100, "max_position_embeddings": 256}, f)
+            with mock.patch.object(llm_mod, "Tokenizer", lambda *a, **k: tok), \
+                    mock.patch.object(llm_mod, "GenerationModelRunner", runner), \
+                    mock.patch("tnd.config.set_mtp_env", lambda *a, **k: None), \
+                    self.assertRaises(Stop):
+                llm_mod.LLM(d, device="cpu", mtp_speculative=True)
+        self.assertEqual("llm", seen["mtp_entry"])
+        self.assertTrue(seen["mtp_requested"])
+
+
+class ConvoyMtpSwitchTest(unittest.TestCase):
+    """The switch of the last E3b piece: with MTP loaded and the MoE layers exchanging,
+    the model's own pad-mode predicate holds (no patch; `ConvoyMtpStepTest` runs on it),
+    and what is only safe with it on."""
+
+    def test_under_ep_a_pair_never_replays_or_captures_a_verify_graph(self):
+        """Item 7. Off the convoy (no agreement: the startup probe's road), a step of
+        pairs takes `forward`'s decode-only shortcut to `_decode_pairs` without
+        ``eager``. Under EP it still runs `_verify_rows` eagerly: the verify bank here
+        would replay (or capture) any bucket if asked, and is never asked."""
+        class Bank:
+            families: dict = {}
+
+            def can_replay(self, t):
+                return True
+
+            def bucket_for(self, B):
+                return B
+
+            def run(self, *a, **kw):
+                raise AssertionError("a verify graph replayed or captured under EP")
+        asked = []
+        real = v4.V4ForCausalLM._decode_pairs
+
+        def watch(self, *a, **kw):
+            asked.append(bool(kw.get("eager")))
+            return real(self, *a, **kw)
+        _, _, recs = convoy_step(["verify_only", "padded_only"], convoy=False, env_patches=[
+            mock.patch.object(v4.V4ForCausalLM, "_verify_graphs", Bank(), create=True),
+            mock.patch.object(v4.V4ForCausalLM, "_decode_pairs", watch)])
+        self.assertEqual([False, False], asked, "the shortcut does not ask for eager")
+        for rec in recs.values():
+            self.assertTrue(rec["model"].mtp_skips_load_decode_graphs())
+
+    def test_a_convoy_round_where_no_rank_prefills_stops_before_any_exchange(self):
+        """Item 7. Under pad mode every pair is prefill-class, so a convoy round with a
+        real row and no prefill is not reachable. If the agreement said so anyway, a rank
+        of pairs (the decode-only shortcut) and an idle rank (its prompt-shaped pad takes
+        it to the MTP convoy step) both raise, before any forward or dummy exchange."""
+        from tnd.models.deepseek_v4_moe import V4MoE
+        for names, where in ((["verify_only"], "_verify_only_step"),
+                             (["idle", "verify_only"], "ep_dummy_dispatch")):
+            with self.subTest(ranks=names):
+                ran = []
+                owner = V4MoE if where == "ep_dummy_dispatch" else v4.V4ForCausalLM
+                with self.assertRaisesRegex(RuntimeError, "where no rank prefills"):
+                    convoy_step(names, prefills=False, env_patches=[
+                        mock.patch.object(owner, where,
+                                          lambda *a, **kw: ran.append(1))])
+                self.assertEqual([], ran)
 
 
 def _gpu_ready() -> bool:

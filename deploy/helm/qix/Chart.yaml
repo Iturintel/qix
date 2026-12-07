@@ -1,0 +1,17 @@
+apiVersion: v2
+name: qix
+description: The qix inference server (OpenAI HTTP API) on one Kubernetes node with NVIDIA GPUs.
+type: application
+# The chart's own version. Raise it on every change to the chart.
+version: 0.1.0
+# The qix release the chart runs. The image tag defaults to "<appVersion>-cu12".
+appVersion: "0.1.0"
+home: https://github.com/Iturintel/qix
+sources:
+  - https://github.com/Iturintel/qix
+keywords:
+  - llm
+  - inference
+  - openai
+  - gpu
+  - nvidia

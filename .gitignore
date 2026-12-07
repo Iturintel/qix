@@ -2,6 +2,8 @@
 # Build artifacts
 # ============================================================================
 temp*
+# `temp*` also matches a Helm chart's templates/ folder; keep those.
+!deploy/helm/*/templates/
 .pi/
 deps/
 build/

@@ -120,24 +120,55 @@
     },
     {
       "when": {
+        "gpu_family": [
+          "b300"
+        ],
         "layout": [
-          "single",
           "replicas"
         ]
       },
       "key": "mtp-speculative",
-      "value": "off (auto)",
-      "reason": "no row turns MTP on: the plain-against-MTP matrix has not run (UNMEASURED). --mtp-speculative on runs it; on 2x B300 replicas it gave 1.171x-1.184x plain gen tok/s at 52 sessions, 0.561x at 60 sessions"
+      "value": "on (auto)",
+      "reason": "tnd.serve turns MTP on for a checkpoint with an MTP block on B300 as replicas, the case where MTP measured 1.14x plain gen tok/s at 90 coding sessions on 2x B300. --mtp-speculative off turns it off. The rest of the plain-against-MTP matrix has not run"
     },
     {
       "when": {
+        "gpu_family": [
+          "b300"
+        ],
         "layout": [
           "ep"
         ]
       },
       "key": "mtp-speculative",
+      "value": "on (auto) with 2 ranks per group; off (auto) with more",
+      "reason": "tnd.serve turns MTP on under expert parallelism on B300 with 2 ranks per group, the case where MTP measured 1.14x plain gen tok/s at 100 coding sessions on 2x B300; with more ranks per group it is UNMEASURED and stays off. Every rank runs the MTP step together (one MTP exchange per step, verify graphs captured at load). It is off by itself when the ragged forward is off. --mtp-speculative on or off overrides it"
+    },
+    {
+      "when": {
+        "gpu_family": [
+          "b300"
+        ],
+        "layout": [
+          "single"
+        ]
+      },
+      "key": "mtp-speculative",
       "value": "off (auto)",
-      "reason": "EP lockstep does not cover MTP drafting; --mtp-speculative on stops the rank at start"
+      "reason": "MTP has not been measured against plain decoding on one B300 alone (UNMEASURED), so tnd.serve leaves it off. --mtp-speculative on runs it"
+    },
+    {
+      "when": {
+        "gpu_family": [
+          "b200",
+          "h100",
+          "h200",
+          "other"
+        ]
+      },
+      "key": "mtp-speculative",
+      "value": "off (auto)",
+      "reason": "MTP has not been measured against plain decoding on {gpu_name} (UNMEASURED), so tnd.serve leaves it off. --mtp-speculative on runs it, except under tensor parallelism"
     }
   ]
 }

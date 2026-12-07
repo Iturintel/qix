@@ -42,6 +42,13 @@ struct EpRowShape {
   // the group's largest (convoy wire v7, csrc/distributed/lockstep_route.h).
   int32_t n_context_rows = 0;
   bool has_single = false;     // any 1-token row
+  // Under pad mode (pad_decode_rows, DeepSeek-V4 MTP): the decode-labelled
+  // 1-token rows the batch assembler pads to two positions (is_padded_row).
+  // 0 with pad mode off.
+  int32_t n_padded_rows = 0;
+  // T_r, the tokens this rank reports: sched.total_tokens plus one dead
+  // position per padded row, so it equals the assembler's real_tokens.
+  int32_t tokens = 0;
 };
 
 // The number of bands `ends` (context rows' end positions) splits into.
@@ -71,14 +78,35 @@ inline bool counts_as_prefill(const ScheduleResult &sched, int32_t k) {
   return sched.is_prefill[k] || sched.spec_k[k] > 0;
 }
 
+// Pad mode (BatchAssembler::set_pad_decode_rows, DeepSeek-V4 MTP): the
+// assembler gives every decode-labelled row of one scheduled token a dead
+// second position (batch_assembler.cpp, the per-row loop). This is the same
+// condition. Such a row reaches the model as a pair, beside the verify rows.
+inline bool is_padded_row(const ScheduleResult &sched, int32_t k,
+                          bool pad_decode_rows) {
+  return pad_decode_rows && !sched.is_prefill[k] &&
+         sched.num_scheduled_tokens[k] == 1;
+}
+
+// `pad_decode_rows`: the pad flag every rank holds alike (ServeLoop::
+// set_pad_decode_rows). On, a padded row is reported as the pair it becomes:
+// 2 tokens in `tokens` (T_r), prefill-class like a verify row (so its round
+// pads prefill-shaped, after every real row), a 2-token row in the multi-row
+// and context counts like a verify row, and not `has_single`. Off, every field
+// is what it was before pad mode reached the convoy, and `tokens` is
+// sched.total_tokens. No field of the convoy's wire changes meaning: each rank
+// applies the rule to its own rows before it reports.
 inline EpRowShape ep_row_shape(const ScheduleResult &sched,
-                               bool merge_context_rows) {
+                               bool merge_context_rows,
+                               bool pad_decode_rows = false) {
   EpRowShape s;
   std::vector<int64_t> context_ends;
   for (int32_t k = 0; k < sched.num_scheduled; ++k) {
-    if (counts_as_prefill(sched, k))
+    const bool padded = is_padded_row(sched, k, pad_decode_rows);
+    s.n_padded_rows += padded ? 1 : 0;
+    if (padded || counts_as_prefill(sched, k))
       ++s.n_prefill_rows;
-    const int32_t n = sched.num_scheduled_tokens[k];
+    const int32_t n = sched.num_scheduled_tokens[k] + (padded ? 1 : 0);
     if (n > 1) {
       const int32_t first = sched.num_computed_tokens[k];
       if (merge_context_rows && first > 0) {
@@ -97,6 +125,7 @@ inline EpRowShape ep_row_shape(const ScheduleResult &sched,
     s.n_multi_rows += bands;
     s.n_context_rows += bands;
   }
+  s.tokens = sched.total_tokens + s.n_padded_rows;
   return s;
 }
 

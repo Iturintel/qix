@@ -20,7 +20,7 @@ differences from the 43 main blocks:
 
 At position p it sees the main model's stream at p and the token that was
 emitted for p+1, and predicts the token at p+2. That is a DRAFT: the main
-model verifies it next step (`V4ForCausalLM._verify_paged`), so an MTP error
+model verifies it next step (`V4ForCausalLM._decode_pairs`), so an MTP error
 costs a rejected draft, never a wrong token.
 
 The block subclasses `V4Block`, so the checkpoint's ``mtp.0.<name>`` tensors
@@ -108,7 +108,11 @@ class V4MTPBlock(V4Block):
         ``keep`` (M1b): a device index ``[B]`` into the rows. ``attn_fn`` then
         returns the kept rows only, and everything after the attention (the
         residual mix, the FFN) runs on them. The rows before it, the mHC
-        pre-mix and the norm, run on every row: they feed the window write."""
+        pre-mix and the norm, run on every row: they feed the window write.
+
+        Mega MoE (``self.ffn._mega`` set): on the fused mHC branch the FFN half is
+        `MegaLayer.step`, as in the main layers' fused loops; on the other branch
+        ``self.ffn`` runs `MegaLayer.staged` (`V4MoE.forward`)."""
         if self._fused_hc(stream):
             from tnd.kernels.v4_mhc_fused import hc_step
             stream, x, post, comb = hc_step(
@@ -117,11 +121,22 @@ class V4MTPBlock(V4Block):
                 self.hc_eps, self.attn_norm_weight)
             x = attn_fn(x)
             stream, post, comb, ids = _kept(keep, stream, post, comb, ids)
-            stream, xn, post, comb = hc_step(
-                x, stream, post, comb, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
-                self.hc_mult, self.hc_sinkhorn_iters, self.norm_eps, self.hc_eps,
-                self.ffn_norm_weight)
-            x = self.ffn(xn, input_ids=ids)
+            mega = getattr(self.ffn, "_mega", None)
+            if mega is not None:
+                # TND_V4_FFN=mega: the FFN half as the main layers' fused loops run it
+                # (`MegaLayer.step`: mHC step, quantisation, gate, routed + shared experts
+                # in the mega kernels). ``path="decode"`` is what `staged` took: the
+                # caller's `prompt_side` mark picks P, no mark D (`buffer_for`).
+                from tnd.models.deepseek_v4_regions import region
+                with region("mtp: mega ffn"):
+                    stream, x, post, comb = mega.step(x, stream, post, comb, ids,
+                                                      path="decode")
+            else:
+                stream, xn, post, comb = hc_step(
+                    x, stream, post, comb, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
+                    self.hc_mult, self.hc_sinkhorn_iters, self.norm_eps, self.hc_eps,
+                    self.ffn_norm_weight)
+                x = self.ffn(xn, input_ids=ids)
             return hc_step(x, stream, post, comb, None, None, None, self.hc_mult, 0,
                            self.norm_eps, self.hc_eps, None)[0]
         residual = stream

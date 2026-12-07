@@ -67,7 +67,8 @@ class ExchangeLedger:
     Invariant while PLANNED: ``0 <= done <= planned``, and ``open`` implies
     ``done < planned``. Position ``k`` of the step (``0 <= k < planned``) is
     exchange unit ``units[k % len(units)]`` of forward ``k // len(units)``,
-    padded to that forward's segment's pad rows.
+    padded to that forward's segment's pad rows (that unit's entry when the
+    segment gives one pad per unit).
     """
 
     __slots__ = ("state", "units", "seg_ends", "seg_pads", "planned", "done",
@@ -110,7 +111,12 @@ class ExchangeLedger:
         """The step's exchanges: ``units`` are the exchange units of ONE
         forward, in the order the forward runs them; ``segments`` are
         ``(forwards, pad_rows)`` pairs in step order. An empty ``units`` means
-        the step exchanges nothing (EP world 1 with no forced exchange)."""
+        the step exchanges nothing (EP world 1 with no forced exchange).
+
+        ``pad_rows`` is one int for every unit of the segment's forwards, or a
+        tuple with one int per unit, in unit order: a forward whose units pad to
+        two widths (DeepSeek-V4 with MTP under the convoy: the main layers at
+        T_group, the MTP block's FFN at ``W_mtp``)."""
         if self.state == IDLE:
             return
         if self.state != UNPLANNED:
@@ -124,9 +130,20 @@ class ExchangeLedger:
                 return
             if f == 0:
                 continue
+            if isinstance(pad, (tuple, list)):
+                if len(pad) != len(units):
+                    # the model's plan arithmetic is wrong, not this step's count: no
+                    # drain is trusted again, and the log says so now, not at the next
+                    # out-of-memory
+                    self._distrust(f"a plan segment has {len(pad)} pads for {len(units)} units",
+                                   line="the model's plan is malformed")
+                    return
+                pad = tuple(int(p) for p in pad)
+            else:
+                pad = int(pad)
             n += f
             ends.append(n)
-            pads.append(int(pad))
+            pads.append(pad)
         self.units = tuple(units)
         self.seg_ends = tuple(ends)
         self.seg_pads = tuple(pads)
@@ -223,7 +240,8 @@ class ExchangeLedger:
             f = k // u
             while f >= self.seg_ends[seg]:
                 seg += 1
-            out.append((self.units[k % u], self.seg_pads[seg]))
+            pad = self.seg_pads[seg]
+            out.append((self.units[k % u], pad[k % u] if isinstance(pad, tuple) else pad))
         return out
 
     def _break(self, why: str) -> None:
@@ -231,18 +249,20 @@ class ExchangeLedger:
         self.open = False
         self.why = why
 
-    def _distrust(self, why: str) -> None:
+    def _distrust(self, why: str, line: str | None = None) -> None:
         # Mismatch path only: one error line the moment the count goes wrong,
         # so the log shows it here and not hours later when a drain refuses.
+        # ``line``: what went wrong, when it is not a count that ran short or long
+        # (a malformed plan).
         first = not self.distrust
         self.distrust = (f"the exchange count was wrong on an earlier step ({why}); "
                          "no drain runs in this process")
         if first:
+            what = line or f"the step planned {self.planned} exchanges and {self.done} ran"
             logging.getLogger(__name__).error(
-                "[TND-OOM] EP exchange ledger: the step planned %d exchanges and %d ran "
-                "(%s); no drain runs in this process from now on, so a forward "
-                "out-of-memory under the EP convoy stops the group",
-                self.planned, self.done, why)
+                "[TND-OOM] EP exchange ledger: %s (%s); no drain runs in this process "
+                "from now on, so a forward out-of-memory under the EP convoy stops the "
+                "group", what, why)
         self._break(why)
 
 

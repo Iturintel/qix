@@ -491,7 +491,7 @@ COMPACT_DECODE_ENTRIES = os.environ.get("TND_V4_COMPACT_DECODE_ENTRIES", "1") !=
 
 
 def compact_decode_entries(segs, off, flat: torch.Tensor, sel: torch.Tensor,
-                           ent_flat: torch.Tensor, dec_rows) -> tuple:
+                           ent_flat: torch.Tensor, dec_rows, dec_segs=None) -> tuple:
     """``(flat, sel)`` of a selecting ragged layer with the decode rows' entries cut to the
     ones they selected.
 
@@ -507,20 +507,30 @@ def compact_decode_entries(segs, off, flat: torch.Tensor, sel: torch.Tensor,
     (FlashMLA's workspace, the packed lane's unpack); ``ent_flat`` is unchanged. The rows attend
     the same entries in the same order.
 
-    Unchanged when there is no decode row, when a decode row sits after a multi-row segment
-    (the C++ BatchAssembler puts decode rows first), or when the decode rows' entries are no
-    more than their selections. ``segs``: host ``(lo, hi, start)`` per segment; ``off``: host
-    offset of each segment's entries in ``flat``; ``dec_rows``: device rows of the decode
-    segments, in segment order."""
-    multi = [i for i, (lo, hi, _p) in enumerate(segs) if hi - lo > 1]
-    dec = [i for i, (lo, hi, _p) in enumerate(segs) if hi - lo == 1]
+    A DECODE-REGION segment is a 1-token row or an MTP verify row (two rows: the emitted
+    token and its draft). Each of its rows keeps its own ``index_topk`` span, so a verify row
+    takes two spans. Every other segment (a prompt, a later chunk, of any length) keeps all its
+    entries.
+
+    Unchanged when there is no decode row, when a decode-region segment sits after another
+    segment (the C++ BatchAssembler puts the decode region first), or when the decode rows'
+    entries are no more than their selections. ``segs``: host ``(lo, hi, start)`` per segment;
+    ``off``: host offset of each segment's entries in ``flat``; ``dec_rows``: device rows of
+    the decode-region segments, every row of each, in segment order; ``dec_segs``: host
+    indices of those segments (None: the 1-row segments)."""
+    if dec_segs is None:
+        dec = [i for i, (lo, hi, _p) in enumerate(segs) if hi - lo == 1]
+    else:
+        dec = sorted(int(i) for i in dec_segs)
+    dset = set(dec)
+    multi = [i for i in range(len(segs)) if i not in dset]
     if not COMPACT_DECODE_ENTRIES or not dec or dec_rows is None:
         return flat, sel
     first = multi[0] if multi else len(segs)
     if dec[-1] > first:
         return flat, sel
     d_ent = int(off[first]) if multi else int(flat.numel())
-    nd, k = len(dec), int(sel.shape[1])
+    nd, k = int(dec_rows.numel()), int(sel.shape[1])
     if d_ent <= nd * k:
         return flat, sel
     n_rest = int(flat.numel()) - d_ent
@@ -550,10 +560,12 @@ class RaggedStep:
 
     A SEGMENT is ``s`` consecutive tokens ``p .. p + s - 1`` of one sequence whose
     arenas hold every position before ``p``: a fresh prompt (``p == 0``), a context
-    chunk (``p > 0``: chunk 2+, a prefix-cache suffix, a preempt replay) or a decode
-    row (``s == 1``). ``segs`` lists them as host ints ``(lo, hi, p)``: segment i
-    owns flat rows ``lo .. hi - 1``, block-table row i, and the segments tile the
-    rows in order. Two segments of one sequence are not allowed: the compressor
+    chunk (``p > 0``: chunk 2+, a prefix-cache suffix, a preempt replay), a decode
+    row (``s == 1``) or an MTP verify row (``s == 2``). One exception: an MTP verify
+    row of an async step may start at ``p - 1`` on the device (`first`); ``p`` is
+    then an upper bound for every host size. ``segs`` lists the segments as host
+    ints ``(lo, hi, p)``: segment i owns flat rows ``lo .. hi - 1``, block-table row
+    i, and the segments tile the rows in order. Two segments of one sequence are not allowed: the compressor
     feed would read a ring the other segment writes in the same launch.
 
     The host ints fix every shape; the device tensors carry the same numbers to the
@@ -568,12 +580,19 @@ class RaggedStep:
     ``spec``: a `RaggedDecodeRegion` when the model speculates (MTP), else None.
     It names the decode-region segments, whose compressor feed keeps the shadow
     rule (`V4Attention._feed_ragged`).
+
+    ``decode_segs``: host indices of the DECODE-REGION segments: each one a 1-token row
+    or an MTP verify row (two rows). None: the 1-row segments. Their rows (``dec_rows``,
+    every row of each, in segment order) take the decode step's per-row indexer selection
+    and entry compaction (`lane_plan`, `compact_decode_entries`); ``is_dec`` flags them
+    per segment on the device.
     """
 
     spec = None
 
     def __init__(self, segs, positions: torch.Tensor, block_rows: torch.Tensor,
-                 slots: torch.Tensor | None = None, trash_block: int | None = None):
+                 slots: torch.Tensor | None = None, trash_block: int | None = None,
+                 decode_segs=None):
         segs = [(int(lo), int(hi), int(p)) for lo, hi, p in segs]
         T = int(positions.numel())
         covered = 0
@@ -593,8 +612,13 @@ class RaggedStep:
         self.max_end = max(p + hi - lo for lo, hi, p in segs)
         dev = positions.device
         self.pos = positions.reshape(-1).long()
-        dec = [lo for lo, hi, _ in segs if hi - lo == 1]
-        # One copy for the four lists, each starting on a 16-byte boundary (`SEG_ALIGN`
+        if decode_segs is None:
+            self.dec_segs = [i for i, (lo, hi, _) in enumerate(segs) if hi - lo == 1]
+        else:
+            self.dec_segs = sorted(int(i) for i in decode_segs)
+        dset = set(self.dec_segs)
+        dec = [r for i in self.dec_segs for r in range(segs[i][0], segs[i][1])]
+        # One copy for the five lists, each starting on a 16-byte boundary (`SEG_ALIGN`
         # int64): Triton keys a compile on whether a pointer is 16-byte aligned. Packed end
         # to end, ``len`` and ``dec_rows`` sat at 8 * N bytes and were aligned only for an
         # even N; a step with an odd segment count compiled three new
@@ -604,10 +628,18 @@ class RaggedStep:
         Np = -(-N // SEG_ALIGN) * SEG_ALIGN
         pad = [0] * (Np - N)
         host = torch.tensor([lo for lo, _, _ in segs] + pad + [hi - lo for lo, hi, _ in segs]
-                            + pad + [p for _, _, p in segs] + pad + dec, dtype=torch.long)
+                            + pad + [p for _, _, p in segs] + pad
+                            + [int(i in dset) for i in range(N)] + pad + dec, dtype=torch.long)
         d = _to_device(host, dev)
         self.lo, self.len, self.start = d[:N], d[Np:Np + N], d[2 * Np:2 * Np + N]
-        self.dec_rows = d[3 * Np:] if dec else None      # the rows of the 1-row segments
+        self.is_dec = d[3 * Np:3 * Np + N].bool()      # per segment: in the decode region
+        # Each segment's TRUE first position, on the device. It equals ``start``
+        # except for an MTP verify row of an async step that the device did not move
+        # (`V4ForCausalLM._ragged_carry_in`): the host then passes the later start
+        # ``p + 1`` as an upper bound, and the row starts at ``p``. Host sizes come
+        # from ``start``; the values of the window and key lists come from ``first``.
+        self.first = self.pos.index_select(0, self.lo)
+        self.dec_rows = d[4 * Np:] if dec else None      # every row of the decode segments
         self.dec_rows_host = dec                         # the same, host ints
         self.n_dec = len(dec)
         if trash_block is not None and slots is not None:
@@ -637,7 +669,15 @@ class RaggedStep:
         builds them for one segment, over all segments: ``slot_tab`` is every
         segment's span of window slots (positions ``p - min(p, W - 1) .. p + s - 1``)
         end to end; ``idxs_win`` ``[T, W]`` are rows of ``slot_tab`` and ``idx1`` the
-        slots themselves (``-1`` before position 0)."""
+        slots themselves (``-1`` before position 0).
+
+        The span sizes come from the host start ``p`` (``start``), so ``n1`` is exact
+        against the host sum. The positions in a span come from the true first
+        position ``f`` (``first``): ``f - min(f, W - 1) .. ``. When ``p = f + 1`` (an
+        unmoved MTP verify row of an async step, `RaggedStep.first`) and ``p <= W - 1``
+        the span has one element more than the row needs: position ``f + s``, one
+        past the row, in a block the scheduler reserved. No row's window reaches it,
+        so nothing reads it."""
         key = ("win", W)
         if key in self.cache:
             return self.cache[key]
@@ -645,12 +685,12 @@ class RaggedStep:
         self.check_blocks(bs)
         n1 = sum(min(p, W - 1) + hi - lo for lo, hi, p in self.segs)
         dev = self.pos.device
-        n_prev = self.start.clamp(max=W - 1)
-        span = n_prev + self.len
+        span = self.start.clamp(max=W - 1) + self.len                            # host-sized
         span_off = torch.cumsum(span, 0) - span
+        n_prev = self.first.clamp(max=W - 1)                                     # true
         seg_sp = torch.repeat_interleave(torch.arange(self.N, device=dev), span, output_size=n1)
         k = torch.arange(n1, device=dev) - span_off[seg_sp]
-        pos_sp = self.start[seg_sp] - n_prev[seg_sp] + k
+        pos_sp = self.first[seg_sp] - n_prev[seg_sp] + k
         slot_tab = self.bt[seg_sp, pos_sp // bs] * bs + pos_sp % bs              # [n1]
         # window planes: the block's slot -> its plane's row (identity without)
         store = getattr(window, "store_slots", None)
@@ -659,7 +699,7 @@ class RaggedStep:
         sr = self.seg_of_row
         t = torch.arange(self.T, device=dev) - self.lo[sr]                       # row within its segment
         rel = t.view(-1, 1) + torch.arange(W, device=dev).view(1, -1) - (W - 1)   # abs - start
-        ok = (rel + self.start[sr].view(-1, 1)) >= 0
+        ok = (rel + self.first[sr].view(-1, 1)) >= 0
         tab = (rel + n_prev[sr].view(-1, 1)).clamp(min=0) + span_off[sr].view(-1, 1)
         neg = torch.full_like(tab, -1)
         out = (slot_tab, torch.where(ok, slot_tab[tab], neg), torch.where(ok, tab, neg))
@@ -727,13 +767,18 @@ class RaggedStep:
         """What the lightning indexer scores this step at ratio ``ent["r"]``, built
         once and shared by the ratio's CSA layers:
 
-          * ``multi``: ``[(segment, n)]`` for the multi-row segments past ``topk``
+          * ``multi``: ``[(segment, n)]`` for the segments outside the decode region (prompts,
+            later chunks) past ``topk``
             entries -- each scores ONE key table, its ``n`` entries
             (`select_blocks_shared_keys`, masked by each row's visible count; no
             ``[s, n]`` mask is built, V4 cold-TTFT work);
           * ``dec``: ``(rows, ids [Nd, Kd], valid)`` for the decode rows when any of
             them is past ``topk`` -- each row scores its own entries by flat id
-            (`select_blocks_decode_gathered`), as the selecting decode step does;
+            (`select_blocks_decode_gathered`), as the selecting decode step does. The
+            decode rows are every row of the decode-region segments (``dec_segs``: a
+            1-token row, or both rows of an MTP verify row); ``valid`` comes from each
+            row's true position, so an entry that exists only in an async row's upper
+            bound is never scored;
           * ``lane_flat``: the entries' flat ids in the indexer lane.
 
         KEY-COVERAGE REFUSAL, as on the chunk and decode roads: selection drops
@@ -745,11 +790,9 @@ class RaggedStep:
         n = ent["n"]
         dev = self.pos.device
         lane_flat = ent["blocks"] * icomp.entries_per_block + ent["j"] % icomp.entries_per_block
-        multi = []
-        for i, (lo, hi, _p) in enumerate(self.segs):
-            if hi - lo > 1 and n[i] > topk:
-                multi.append((i, int(n[i])))
-        kd = max((n[i] for i, (lo, hi, _p) in enumerate(self.segs) if hi - lo == 1), default=0)
+        dset = set(self.dec_segs)
+        multi = [(i, int(n[i])) for i in range(self.N) if i not in dset and n[i] > topk]
+        kd = max((n[i] for i in self.dec_segs), default=0)
         dec = None
         if kd > topk:
             rows = self.dec_rows
@@ -757,10 +800,13 @@ class RaggedStep:
             valid = js < ent["nv"][rows].view(-1, 1)
             at = (ent["off_row"][rows].view(-1, 1) + js).clamp(max=lane_flat.numel() - 1)
             dec = (rows, torch.where(valid, lane_flat[at], torch.full_like(at, -1)), valid)
-        scored = (self.len > 1) & (ent["n_dev"] > topk)
+        scored = ~self.is_dec & (ent["n_dev"] > topk)
         if dec is not None:
-            scored = scored | (self.len == 1)
-        miss = scored[ent["seg"]] & ~icomp.keyed(ent["blocks"])
+            scored = scored | self.is_dec
+        # an entry that exists only in the host upper bound (an unmoved MTP verify
+        # row, `RaggedStep.first`) is never visible, so its keys are not needed
+        real = ent["j"] < ((self.first + self.len) // ent["r"])[ent["seg"]]
+        miss = scored[ent["seg"]] & ~icomp.keyed(ent["blocks"]) & real
         # read when the step is collected, not here: no device sync in the launch
         refuse_later(miss.sum(), lambda n: (
             f"a ragged step scores compressed blocks past index_topk={topk}, but "
@@ -3112,10 +3158,13 @@ class V4Attention(nn.Module):
         * the entries: each segment's entries ``0 .. (p + s) // ratio - 1`` end to
           end in ``flat``; ``sel`` indexes that concatenation. A CSA layer whose
           segments all hold at most ``index_topk`` entries attends every visible
-          one; past it a multi-row segment scores its one key table
+          one; past it a prompt or chunk segment scores its one key table
           (`select_blocks_shared_keys`, as `_chunk_lists`) and the decode rows score
           their own entries by flat id (`select_blocks_decode_gathered`, as the
-          selecting decode step), in `_ragged_select`.
+          selecting decode step), in `_ragged_select`. The decode rows are every row
+          of the decode-region segments (`RaggedStep.dec_segs`: a 1-token row, or an
+          MTP verify row of two rows); `compact_decode_entries` then keeps only their
+          selected entries.
         """
         rg = paged["ragged"]
         T, W = x.shape[1], self.window_size
@@ -3164,7 +3213,7 @@ class V4Attention(nn.Module):
                 else:
                     sel, ent_flat = rg.rebase(ent, numbers)
                     flat, sel = compact_decode_entries(rg.segs, ent["off"], flat, sel, ent_flat,
-                                                       rg.dec_rows)
+                                                       rg.dec_rows, rg.dec_segs)
         return slot_tab, idx1, idxs_win, flat, sel, ent_flat
 
     def _ragged_select(self, x, qr, freqs_cis, f_tok, rg, ent: dict, icomp, row: int,

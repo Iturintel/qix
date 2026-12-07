@@ -1,0 +1,22 @@
+{{- if and .Values.cache.persistence.enabled (not .Values.cache.persistence.existingClaim) }}
+# The cache: model weights and the qix start-up, plan and kernel caches.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "qix.cacheClaim" . }}
+  labels:
+    {{- include "qix.labels" . | nindent 4 }}
+  {{- if .Values.cache.persistence.keep }}
+  annotations:
+    helm.sh/resource-policy: keep
+  {{- end }}
+spec:
+  accessModes:
+    {{- toYaml .Values.cache.persistence.accessModes | nindent 4 }}
+  {{- with .Values.cache.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.cache.persistence.size | quote }}
+{{- end }}

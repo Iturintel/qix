@@ -37,10 +37,14 @@ nav:
   - Home: index.md
   - Get started:
       - Installation: installation.md
+      - Install with one command: install-script.md
       - Linux packages (apt, dnf): linux-packages.md
       - Check a machine: doctor.md
       - Quickstart: quickstart.md
+      - Container: container.md
+      - Cloud images: cloud-images.md
       - Build from source: build-from-source.md
+      - Cloud recipes: cloud-recipes.md
   - Serve:
       - OpenAI server: openai-server.md
       - Configuration: configuration.md
@@ -48,6 +52,7 @@ nav:
       - Model validation: model-validation.md
   - Operate:
       - Operations: operations.md
+      - Kubernetes: kubernetes.md
       - Metrics: metrics.md
       - Trusted network: trusted-network.md
   - Extend:

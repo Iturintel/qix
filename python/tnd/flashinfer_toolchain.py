@@ -252,14 +252,27 @@ def _nvcc_archs(nvcc: str) -> Tuple[str, ...]:
     return tuple(out.split())
 
 
-def jit_can_build(cap: Cap) -> Tuple[bool, str]:
-    """Whether FlashInfer's JIT can compile for ``cap`` on this host: the nvcc it
-    would run (``FLASHINFER_NVCC``, else ``$cuda_home/bin/nvcc``, cpp_ext.py:268)
-    exists and lists ``compute_XY``."""
+def _nvcc_candidate() -> str:
+    """The nvcc FlashInfer's JIT would run (``FLASHINFER_NVCC``, else
+    ``$cuda_home/bin/nvcc``, cpp_ext.py:268), whether or not it exists; "" when
+    there is no CUDA home at all."""
     nvcc = os.environ.get("FLASHINFER_NVCC")
     if not nvcc:
         home = _cuda_home()
         nvcc = os.path.join(home, "bin", "nvcc") if home else ""
+    return nvcc
+
+
+def nvcc_path() -> Optional[str]:
+    """That nvcc when the file exists, else None: FlashInfer cannot compile here."""
+    nvcc = _nvcc_candidate()
+    return nvcc if nvcc and os.path.isfile(nvcc) else None
+
+
+def jit_can_build(cap: Cap) -> Tuple[bool, str]:
+    """Whether FlashInfer's JIT can compile for ``cap`` on this host: the nvcc it
+    would run exists and lists ``compute_XY``."""
+    nvcc = _nvcc_candidate()
     if not nvcc or not os.path.isfile(nvcc):
         return False, f"no prebuilt .so and no nvcc to JIT-compile it ({nvcc or 'no CUDA home'})"
     want = f"compute_{cap[0]}{cap[1]}"
@@ -287,6 +300,320 @@ def module_has_image(name: str, cap: Cap, directory: Optional[str] = None) -> Tu
     if ok is None:
         return True, f"{sm} not checked ({held}); a launch decides"
     return ok, (f"{sm} ok ({held})" if ok else f"{sm} missing from {path} ({held})")
+
+
+# ------------------------------------------------- serving with the driver only
+#
+# Where the serving path compiles code at run time (flashinfer-python 0.6.13,
+# torch 2.8.0+cu128, read 2026-12-03):
+#
+# * FlashInfer. Every op is a `JitSpec`; `build_and_load` (jit/core.py:307)
+#   loads `<aot_dir>/<op>/<op>.so` when it exists and otherwise runs nvcc
+#   through ninja (`build`, core.py:289). The prebuilt ops come from the
+#   `flashinfer-jit-cache` wheel. It is NOT on PyPI (pypi.org answers 404 for
+#   it), only on FlashInfer's own index, https://flashinfer.ai/whl/cu<NNN>/.
+#   0.6.13+cu128 holds 562 ops: batch decode / prefill for head sizes 64, 128
+#   and 256 with fp16, bf16 and fp8 KV, single decode / prefill, attention-sink
+#   prefill (head size 64), 4 MLA variants, sampling, norm, rope, page, topk,
+#   the MoE and GEMM families. An op outside that set (another head size, say)
+#   still needs nvcc.
+# * FlashInfer's trtllm-gen cubins. Without `flashinfer-cubin` (on PyPI,
+#   0.6.13 is its newest release, 458 MB) FlashInfer downloads them at first use.
+#   That needs network, not a compiler.
+# * Triton. It compiles its kernels with its own bundled ptxas, but builds a
+#   small C launcher (`cuda_utils.so`) with the host C compiler and Python.h at
+#   first use (scripts/deb/postinst installs python3-dev for this).
+# * torch's NVRTC (tnd/nvrtc_toolchain.py): a runtime library from a pip
+#   wheel; no toolkit.
+#
+# `startup_check` runs before the model class loads (tnd.models.get_model_class).
+# With no nvcc it refuses a start that would compile every FlashInfer op, and it
+# wraps `JitSpec.build` so that a single op missing from the prebuilt set fails
+# at once with the op's name and the fix, not inside a ninja/nvcc call.
+
+# "warn" turns the start-up refusal into a warning.
+JIT_CHECK_ENV = "TND_FLASHINFER_JIT_CHECK"
+# The index that holds flashinfer-jit-cache for one CUDA variant.
+JIT_CACHE_LINKS = "https://flashinfer.ai/whl/cu{variant}/flashinfer-jit-cache/"
+
+
+class KernelUnavailable(RuntimeError):
+    """A FlashInfer op is neither prebuilt nor compilable on this machine."""
+
+
+def _dist_version(dist: str) -> Optional[str]:
+    try:
+        from importlib.metadata import version
+        return version(dist)
+    except Exception:  # noqa: BLE001 -- not installed, or broken metadata
+        return None
+
+
+def torch_cuda_variant() -> Optional[int]:
+    """torch's CUDA as FlashInfer's index names it: ``2.8.0+cu128`` -> 128.
+    Read from the package metadata, so torch is not imported. None when torch
+    is absent or is not a CUDA build."""
+    v = _dist_version("torch") or ""
+    _, _, local = v.partition("+")
+    if local.startswith("cu") and local[2:].isdigit():
+        return int(local[2:])
+    return None
+
+
+def gpu_caps() -> List[Cap]:
+    """The visible GPUs' compute capabilities from ``nvidia-smi`` (part of the
+    driver); [] when it is absent or fails."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=20, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse_caps(out)
+
+
+def flashinfer_workspace_base() -> str:
+    """The ``FLASHINFER_WORKSPACE_BASE`` the server runs FlashInfer with: the variable when
+    set, else ``<QIX_CACHE_DIR>/flashinfer``, where `tnd.serve.main` points it
+    (`tnd.startup_cache.point_compiler_caches`) before any FlashInfer call. So
+    ``python -m tnd.flashinfer_toolchain prebuilt`` and ``qix-doctor``, which run without
+    that step, look where the server will."""
+    base = os.environ.get("FLASHINFER_WORKSPACE_BASE")
+    if base:
+        return base
+    from tnd import startup_cache  # noqa: PLC0415 -- light (no torch); only when the variable is unset
+    return os.path.join(startup_cache.cache_root(),
+                        dict(startup_cache.COMPILER_CACHES)["FLASHINFER_WORKSPACE_BASE"])
+
+
+def jit_dir_modules() -> List[str]:
+    """Ops FlashInfer already compiled on this machine for the installed
+    flashinfer-python, in its JIT cache (`flashinfer_workspace_base`, then
+    ``.cache/flashinfer/<version>/<archs>/cached_ops/<op>/<op>.so``,
+    jit/env.py). They load without nvcc (`install_jit_guard`). Ops another
+    flashinfer-python version compiled are not counted: FlashInfer never loads
+    them. [] when flashinfer-python is not installed."""
+    import glob
+    version = _dist_version("flashinfer-python")
+    if not version:
+        return []
+    base = flashinfer_workspace_base()
+    root = glob.escape(os.path.join(base, ".cache", "flashinfer", version))
+    # <archs> is empty when FlashInfer saw no GPU and no FLASHINFER_CUDA_ARCH_LIST.
+    found = glob.glob(os.path.join(root, "*", "cached_ops", "*", "*.so"))
+    found += glob.glob(os.path.join(root, "cached_ops", "*", "*.so"))
+    return sorted({os.path.basename(os.path.dirname(p)) for p in found})
+
+
+def pip_install(python: str, *, has_pip: Optional[bool] = None,
+                uv: Optional[str] = None) -> Tuple[List[str], str]:
+    """How to install into ``python``'s environment: (lines to run first, the
+    install command). A venv made by ``uv venv`` has no pip, so
+    ``python -m pip`` fails there: use ``uv pip install --python`` when uv is
+    on PATH, else bootstrap pip with ``ensurepip``. ``has_pip`` and ``uv``
+    default to this interpreter's pip and ``shutil.which("uv")``."""
+    if has_pip is None:
+        has_pip = importlib.util.find_spec("pip") is not None
+    if has_pip:
+        return [], f"{python} -m pip install"
+    if uv is None:
+        uv = shutil.which("uv")
+    if uv:
+        return [], f"uv pip install --python {python}"
+    return [f"{python} -m ensurepip --upgrade"], f"{python} -m pip install"
+
+
+def prebuilt_commands(python: str, installed: Optional[str], cu: Optional[int],
+                      caps: Sequence[Cap],
+                      installer: Optional[Tuple[List[str], str]] = None) -> List[str]:
+    """The commands that install FlashInfer's prebuilt kernels into this
+    environment. ``installed`` is the flashinfer-python version, ``cu`` torch's
+    CUDA variant (128), ``caps`` the visible GPUs. [] when no published
+    jit-cache fits this torch.
+
+    The jit-cache must carry the same version as flashinfer-python
+    (jit/env.py `_get_aot_dir` raises otherwise), so the installed release is
+    kept when a jit-cache is published for it; else `choose_release` picks one.
+    ``installer`` is `pip_install`'s answer, computed for ``python`` when None."""
+    if cu is None:
+        return []
+    want = None
+    if installed:
+        base = ".".join(installed.split("+")[0].split(".")[:3])
+        # Every release from 0.6.13 to 0.6.18 has a published jit-cache (`_PUBLISHED`
+        # keys the variants), so any of them is kept. Before 2026-12-06 only 0.6.13 and
+        # 0.6.18 were: the wheel's default 0.6.17 was told to move to 0.6.13 on a Hopper
+        # and to 0.6.18 on a B300, outside the wheel's `flashinfer-python<0.6.18`
+        # (setup.py CUDA_DEPENDENCIES).
+        span = sorted(_PUBLISHED, key=_version_tuple)
+        if _version_tuple(span[0]) <= _version_tuple(base) <= _version_tuple(span[-1]):
+            variant, _ = choose_jit_cache_variant(cu, caps, base)
+            if variant is not None:
+                want = base
+    if want is None:
+        want, _ = choose_release(cu, caps)
+    variant, _ = choose_jit_cache_variant(cu, caps, want)
+    if variant is None or variant not in _PUBLISHED[_published_key(want)]:
+        return []
+    cubin = cubin_for(want)
+    first, pip = installer if installer is not None else pip_install(python)
+    lines = list(first) + [
+             f'{pip} "flashinfer-python=={want}" "flashinfer-cubin=={cubin}"',
+             f'{pip} "flashinfer-jit-cache=={want}" --no-index '
+             f'--find-links {JIT_CACHE_LINKS.format(variant=variant)}']
+    if cubin != want:
+        # flashinfer-cubin has no release newer than 0.6.13; FlashInfer refuses
+        # a version mismatch unless told not to check (jit/env.py `_get_cubin_dir`).
+        lines.append("export FLASHINFER_DISABLE_VERSION_CHECK=1")
+    return lines
+
+
+def _fix_text(commands: Sequence[str]) -> str:
+    steps = []
+    if commands:
+        steps.append("install FlashInfer's prebuilt kernels:\n      " + "\n      ".join(commands))
+    steps.append("or install a CUDA toolkit with nvcc that matches torch's CUDA and set "
+                 "CUDA_HOME (FlashInfer then compiles each missing kernel once and caches it)")
+    return "Fix: " + "\n    ".join(steps)
+
+
+def missing_kernel_message(name: str, commands: Sequence[str], jit_cache: Optional[str]) -> str:
+    where = (f"flashinfer-jit-cache {jit_cache} does not include it" if jit_cache
+             else "flashinfer-jit-cache is not installed")
+    cmds = [] if jit_cache else commands
+    return (f"FlashInfer kernel '{name}' is not prebuilt ({where}), and this machine has no "
+            f"CUDA compiler (nvcc) to build it.\n    {_fix_text(cmds)}")
+
+
+@dataclasses.dataclass
+class StartupVerdict:
+    """What `startup_check` found. ``level`` is "ok", "warn" or "fail"."""
+    level: str
+    lines: List[str]
+    nvcc: Optional[str] = None
+    commands: List[str] = dataclasses.field(default_factory=list)
+
+
+def startup_check(env: Optional[Dict[str, str]] = None) -> StartupVerdict:
+    """Can this machine run FlashInfer's kernels without compiling them?
+
+    * FlashInfer not installed, or an nvcc found: "ok".
+    * No nvcc and flashinfer-jit-cache installed: "ok"; an op outside the cache
+      fails at first use with its name (`install_jit_guard`).
+    * No nvcc, no jit-cache, but ops already compiled in FlashInfer's JIT cache:
+      "warn"; those ops load, any other fails at first use.
+    * No nvcc, no jit-cache, nothing compiled: "fail", unless
+      ``TND_FLASHINFER_JIT_CHECK=warn``.
+
+    A Triton install with no C compiler adds a warning line. CPU only."""
+    env = os.environ if env is None else env
+    lines: List[str] = []
+    level = "ok"
+    if importlib.util.find_spec("triton") is not None:
+        cc = env.get("CC") or shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            level = "warn"
+            lines.append("auto-config: triton = no C compiler (CC, gcc, clang): Triton builds "
+                         "its launcher with one at first use. Fix: install gcc and the Python "
+                         "headers (Debian/Ubuntu: apt-get install gcc python3-dev)")
+    if importlib.util.find_spec("flashinfer") is None:
+        return StartupVerdict(level, lines)
+    nvcc = nvcc_path()
+    if nvcc:
+        lines.append(f"auto-config: flashinfer kernels = prebuilt where installed; "
+                     f"nvcc {nvcc} compiles the rest")
+        return StartupVerdict(level, lines, nvcc=nvcc)
+    jit_cache = _dist_version("flashinfer-jit-cache")
+    installed = _dist_version("flashinfer-python")
+    commands = prebuilt_commands(sys.executable, installed, torch_cuda_variant(), gpu_caps())
+    if jit_cache:
+        lines.append(f"auto-config: flashinfer kernels = flashinfer-jit-cache {jit_cache}, no nvcc: "
+                     "a kernel outside it stops the server at first use, naming the kernel")
+        return StartupVerdict(level, lines, commands=commands)
+    compiled = jit_dir_modules()
+    if compiled:
+        lines.append(f"auto-config: flashinfer kernels = {len(compiled)} compiled earlier in "
+                     "FlashInfer's JIT cache, no jit-cache, no nvcc: any other kernel stops the "
+                     f"server at first use. {_fix_text(commands)}")
+        return StartupVerdict("warn", lines, commands=commands)
+    msg = ("no prebuilt FlashInfer kernels (flashinfer-jit-cache is not installed) and no "
+           f"CUDA compiler (nvcc), so FlashInfer cannot load its attention kernels. {_fix_text(commands)}")
+    if (env.get(JIT_CHECK_ENV) or "").strip().lower() == "warn":
+        lines.append(f"auto-config: flashinfer kernels = {msg} ({JIT_CHECK_ENV}=warn: starting anyway)")
+        return StartupVerdict("warn", lines, commands=commands)
+    lines.append(f"auto-config: flashinfer kernels = {msg}\n    To start anyway: {JIT_CHECK_ENV}=warn")
+    return StartupVerdict("fail", lines, commands=commands)
+
+
+_GUARD_INSTALLED = False
+
+
+def install_jit_guard(commands: Sequence[str] = ()) -> bool:
+    """Wrap FlashInfer's ``JitSpec.build`` so that, with no nvcc, an op that is
+    neither prebuilt nor already compiled raises `KernelUnavailable` naming it,
+    instead of failing inside ninja, and an op compiled earlier loads its .so
+    without the build step (which needs nvcc even when nothing is stale). ``build`` runs only when the op is not in
+    the AOT dir (core.py:307), so a prebuilt op never reaches the wrapper.
+    Imports FlashInfer (and so torch). False when FlashInfer cannot be imported."""
+    global _GUARD_INSTALLED
+    if _GUARD_INSTALLED:
+        return True
+    try:
+        from flashinfer.jit import core
+    except Exception:  # noqa: BLE001 -- the import guard elsewhere reports it
+        return False
+    original = core.JitSpec.build
+    cmds = list(commands)
+
+    def build(self, *args, **kwargs):
+        if nvcc_path() is None:
+            if os.path.isfile(str(self.jit_library_path)):
+                # Compiled earlier on this machine. FlashInfer's own build always
+                # writes the ninja file first, and that asks for nvcc
+                # (`write_ninja` -> `generate_ninja_build_for_op` -> `get_cuda_path`,
+                # v0.6.13), so it is skipped: `build_and_load` then loads the .so.
+                return None
+            raise KernelUnavailable(missing_kernel_message(
+                self.name, cmds, _dist_version("flashinfer-jit-cache")))
+        return original(self, *args, **kwargs)
+
+    build.__wrapped__ = original  # type: ignore[attr-defined]
+    core.JitSpec.build = build
+    _GUARD_INSTALLED = True
+    return True
+
+
+def require_kernels(log: logging.Logger = logger) -> None:
+    """Run `startup_check` once per process, on a machine with a CUDA GPU, and
+    log its lines. Raise `KernelUnavailable` on "fail"; install the JIT guard
+    when there is no nvcc.
+
+    Called only where FlashInfer will load, so a model served without it starts
+    as before: the attach of the decode / MLA runners (`model_runner_base`), the
+    gpt-oss sink runners, a DeepSeek-V4 / V4.1 model (`tnd.models.get_model_class`)
+    and auto-config's fp8 paged-prefill probe (`tnd.serve._fp8_paged_prefill_verdict`).
+    A (head_dim, page) outside `FLASHINFER_SUPPORTED`, or ``TND_DISABLE_FLASHINFER=1``,
+    reaches none of them."""
+    global _CHECKED
+    if _CHECKED:
+        return
+    torch = sys.modules.get("torch")
+    try:
+        if torch is None or not torch.cuda.is_available():
+            return
+    except Exception:  # noqa: BLE001
+        return
+    _CHECKED = True
+    verdict = startup_check()
+    for line in verdict.lines:
+        log.log(logging.ERROR if verdict.level == "fail" else
+                logging.WARNING if verdict.level == "warn" else logging.INFO, "%s", line)
+    if verdict.level == "fail":
+        raise KernelUnavailable("\n".join(verdict.lines))
+    if verdict.nvcc is None and importlib.util.find_spec("flashinfer") is not None:
+        install_jit_guard(verdict.commands)
+
+
+_CHECKED = False
 
 
 # ---------------------------------------------------------- one launch, once
@@ -732,7 +1059,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     k.add_argument("--dir", required=True)
     k.add_argument("--caps", default="")
     k.add_argument("--ops", default=" ".join(V4_ROUTE_MODULES))
+    sub.add_parser("prebuilt", help="say whether FlashInfer can load its kernels here without "
+                   "nvcc, and print the commands that install the prebuilt ones; exit 1 when "
+                   "a server would refuse to start")
     a = ap.parse_args(argv)
+    if a.cmd == "prebuilt":
+        verdict = startup_check()
+        for ln in verdict.lines or ["auto-config: flashinfer = not installed"]:
+            print(ln)
+        cmds = verdict.commands
+        if not cmds and _dist_version("flashinfer-jit-cache") is None:
+            cmds = prebuilt_commands(sys.executable, _dist_version("flashinfer-python"),
+                                     torch_cuda_variant(), gpu_caps())
+        if cmds:
+            print("Prebuilt kernels for this environment:")
+            for ln in cmds:
+                print(f"  {ln}")
+        return 1 if verdict.level == "fail" else 0
     if a.cmd == "choose":
         v, why = choose_jit_cache_variant(a.cu, parse_caps(a.caps), a.version)
         if v is None:

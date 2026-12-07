@@ -1,14 +1,15 @@
-"""A mixed MTP step hands the rows that do not verify their OWN host rows.
+"""A mixed MTP step's rows that do not verify read their OWN host positions.
 
 TERMS. The model runner hands DeepSeek-V4 host (numpy) copies of the step's row
 offsets and positions (`V4ForCausalLM._host_rows`, `takes_host_rows`), so
 `_forward_paged` reads each multi-token row's first position without a device
 read. A VERIFY row (MTP, K = 1) is a running request's last emitted token plus
-one draft. A MIXED step holds verify rows and other rows; `_forward_spec` runs
-the other rows first as a SUB-BATCH through `_forward_paged`, then the verify
-rows through `_verify_paged`.
+one draft. A MIXED step holds verify rows and other rows. Since 2026-11-30 it is
+one `_forward_paged` over the whole step with the whole step's host rows: the
+other rows first, then the verify rows through `_pairs_into` -> `_decode_pairs`.
 
-THE BUG THIS PINS (plan M0 step 10). `_forward_spec` left the WHOLE step's host
+THE BUG THIS PINS (plan M0 step 10). `_forward_spec` (deleted since) ran the
+other rows as a sub-batch and left the WHOLE step's host
 rows in place for the sub-batch call, which indexed them with the sub-batch's
 own offsets. A prompt that came after a verify row in the batch took the verify
 row's position as its start and was prefilled at the wrong place. On a B200,
@@ -19,7 +20,7 @@ prefill (slot 1). D, a 20-token prompt in blocks [6, 7] (slot 0), is prefilled
 too, so it can take a 1-token decode row. Every step here sets the host rows
 the way `ModelRunner._forward_impl` does, and clears them after.
 
-THE ORACLE. The same model state running the sub-batch's rows alone, as an
+THE ORACLE. The same model state running the other rows alone, as an
 ordinary step (no verify row), with that step's own host rows. Logits and the
 draft each row seeds must match the mixed step's exactly.
 
@@ -53,7 +54,7 @@ torch.set_grad_enabled(False)
 
 from test_v4_decode_indexer import VOCAB  # noqa: E402
 import test_v4_mtp_mixed_step_slots as mixed  # noqa: E402
-from tnd.models.deepseek_v4_runner import host_rows_for, slice_host_rows  # noqa: E402
+from tnd.models.deepseek_v4_runner import host_rows_for  # noqa: E402
 
 BT_C, SLOT_C, LEN_C = [4, 5], 2, 24     # a new prompt
 BT_D, SLOT_D, LEN_D = [6, 7], 0, 20     # a running request that takes a decode row
@@ -102,6 +103,12 @@ def row_d():
     return ([fixture()["tok_d"]], LEN_D, BT_D, SLOT_D, False)
 
 
+#: This class pins the per-kind road of a mixed step (prompt rows, then `_pairs_into`):
+#: the ragged forward, which a mixed step takes by default, is off for it.
+PER_KIND = {"TND_V4_RAGGED": "0"}
+
+
+@mock.patch.dict(os.environ, PER_KIND)
 class SubBatchHostRowsTest(unittest.TestCase):
 
     def _check(self, others):
@@ -113,7 +120,7 @@ class SubBatchHostRowsTest(unittest.TestCase):
         alone = copy.deepcopy(base)
         out_alone = step(alone, others)
         # Each request's last row only: a mixed step returns no other row of a
-        # request that does not verify (`_forward_spec`), and a later chunk
+        # request that does not verify (`_forward_paged`), and a later chunk
         # writes no other row even alone. The rows before it are unwritten memory.
         last = torch.tensor(np.cumsum([len(r[0]) for r in others]) - 1)
         torch.testing.assert_close(out[2 + last], out_alone[last], rtol=0, atol=0)
@@ -135,7 +142,7 @@ class SubBatchHostRowsTest(unittest.TestCase):
     def test_decode_row_alone_beside_a_verify_row(self):
         self._check([row_d()])
 
-    def test_host_rows_restored_after_the_sub_batch(self):
+    def test_forward_paged_gets_the_whole_steps_host_rows(self):
         m = copy.deepcopy(fixture()["base"])
         rows = [mixed.row_a(), row_c()]
         whole = host_rows(rows)
@@ -149,15 +156,12 @@ class SubBatchHostRowsTest(unittest.TestCase):
         with mock.patch.object(type(m), "_forward_paged", spy):
             mixed._call(m, rows)
         self.assertIs(whole, m._host_rows)
-        self.assertEqual(1, len(seen))
-        np.testing.assert_array_equal([0, LEN_C], seen[0][0])
-        np.testing.assert_array_equal(np.arange(LEN_C), seen[0][1])
+        self.assertEqual([whole], seen)
 
     def test_mixed_step_reads_no_rows_from_the_device(self):
         """With host rows the mixed step makes two `.tolist()` reads fewer than
-        without: the offsets (`forward`) and the sub-batch's first positions
-        (`_forward_paged`). Hiding the host rows from the sub-batch would make
-        it one fewer."""
+        without: the offsets (`forward`) and the other rows' first positions
+        (`_forward_paged`)."""
         rows = [mixed.row_a(), row_d(), row_c()]
         base = fixture()["base"]
         reads = {"host": 0, "device": 0}
@@ -175,15 +179,6 @@ class SubBatchHostRowsTest(unittest.TestCase):
 
 
 class HostRowsGuardTest(unittest.TestCase):
-
-    def test_slice_takes_the_rows_positions(self):
-        qsl = np.asarray([0, 2, 5, 6], dtype=np.int32)
-        host = (qsl, np.asarray([130, 131, 0, 1, 2, 20], dtype=np.int64))
-        sub_qsl, sub_pos = slice_host_rows(host, qsl.tolist(), [1, 2], [0, 3, 4])
-        np.testing.assert_array_equal([0, 3, 4], sub_qsl)
-        self.assertEqual(np.int32, sub_qsl.dtype)
-        np.testing.assert_array_equal([0, 1, 2, 20], sub_pos)
-        self.assertIsNone(slice_host_rows(None, qsl.tolist(), [1], [0, 3]))
 
     def test_matching_rows_pass(self):
         host = host_rows([mixed.row_a(), row_c()])

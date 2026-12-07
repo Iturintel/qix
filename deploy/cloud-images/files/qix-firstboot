@@ -1,0 +1,329 @@
+#!/bin/sh
+# qix-firstboot: the boot-time half of a qix cloud image (deploy/cloud-images/README.md).
+#
+#   qix-firstboot configure    settle /etc/qix/qix.env: check the one cloud-init wrote, or write it from the
+#                              instance user-data (plain KEY=value lines). Either way, write the accepted lines in
+#                              plain KEY=value form to /run/qix/qix.env, the only file docker and systemd read.
+#                              Exit 1 when there is no usable setting.
+#   qix-firstboot doctor       run qix-doctor inside the qix container and print its report. Never blocks the start.
+#   qix-firstboot wait-ready   poll /health until it answers 200, then print one READY line. Exit 1 on timeout.
+#   qix-firstboot parse        read user-data on stdin, print the accepted lines on stdout, warnings on stderr.
+#                              Exit 3 when the input is a cloud-init document (cloud-init handles those).
+#
+# The systemd units send stdout to the journal and to the console, so every line printed here is on the serial
+# console too: `aws ec2 get-console-output`, the serial port 1 page on Google Cloud, Azure boot diagnostics.
+#
+# Only QIX_* and HF_* keys are accepted. A value is never printed (HF_TOKEN may be one).
+#
+# Environment for tests and for unusual hosts (never read from user-data):
+#   QIX_FIRSTBOOT_ETC       settings directory (default /etc/qix)
+#   QIX_FIRSTBOOT_RUN       directory of the normalised settings file (default /run/qix)
+#   QIX_FIRSTBOOT_CLOUD     aws | google | azure (default: $ETC/cloud, written when the image was built)
+#   QIX_FIRSTBOOT_METADATA  base URL of the metadata service (default: the cloud's link-local address)
+#   QIX_FIRSTBOOT_TRIES     attempts per metadata request (default 10, 3 s apart)
+#   QIX_FIRSTBOOT_READY_TIMEOUT  seconds wait-ready waits (default 7200: a large model downloads first)
+set -u
+
+ETC=${QIX_FIRSTBOOT_ETC:-/etc/qix}
+ENV_FILE=$ETC/qix.env
+IMAGE_FILE=$ETC/image.env
+RUN_DIR=${QIX_FIRSTBOOT_RUN:-/run/qix}
+# What qix.service (EnvironmentFile and docker --env-file), doctor and wait-ready read. docker --env-file takes each
+# line literally (no quote removal, no `export`, no trimming), so only parse's output may go in it.
+RUN_ENV=$RUN_DIR/qix.env
+MARK='# Written by qix-firstboot from the instance user-data. Change the user-data, not this file.'
+CR=$(printf '\r')
+
+say() { printf 'qix: %s\n' "$*"; }
+warn() { printf 'qix: %s\n' "$*" >&2; }
+
+trim() {  # $1 without leading and trailing blanks
+    t=${1#"${1%%[![:space:]]*}"}
+    printf '%s' "${t%"${t##*[![:space:]]}"}"
+}
+
+# The last value of KEY in FILE, or nothing.
+value_of() {
+    [ -r "$2" ] || return 0
+    sed -n "s/^$1=//p" "$2" | tail -n 1
+}
+
+# ---------------------------------------------------------------------------------------------------- parse
+# An IPv4 literal (digits and dots) or an IPv6 literal (hex digits and colons, with at least one colon).
+is_ip() {
+    case $1 in
+        '' | *[!0-9A-Fa-f:.]*) return 1 ;;
+        *:*) return 0 ;;
+        *[!0-9.]* | .* | *. | *..* | *.*.*.*.*) return 1 ;;
+        *.*.*.*) return 0 ;;
+    esac
+    return 1
+}
+
+parse() {
+    n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line=${line%"$CR"}
+        if [ "$n" = 1 ]; then
+            case $line in
+                '#cloud-config'* | '#!'* | '#include'* | '#cloud-boothook'* | '#part-handler'* | \
+                    'Content-Type:'* | 'MIME-Version:'*) return 3 ;;
+            esac
+        fi
+        line=$(trim "$line")
+        case $line in '' | '#'*) continue ;; esac
+        case $line in 'export '*) line=$(trim "${line#export }") ;; esac
+        case $line in
+            *=*) ;;
+            *) warn "user-data line $n has no '=': ignored"; continue ;;
+        esac
+        key=$(trim "${line%%=*}")
+        val=$(trim "${line#*=}")
+        case $key in
+            '' | [0-9]* | *[!A-Za-z0-9_]*) warn "user-data line $n: '$key' is not a setting name: ignored"; continue ;;
+        esac
+        case $key in
+            QIX_* | HF_*) ;;
+            *) warn "user-data line $n: $key ignored (only QIX_* and HF_* settings are read)"; continue ;;
+        esac
+        case $val in
+            \"*\") val=${val#\"}; val=${val%\"} ;;
+            \'*\') val=${val#\'}; val=${val%\'} ;;
+        esac
+        case $val in
+            *[\"\'\\\$\`]*)
+                warn "user-data line $n: $key holds a quote, backslash, \$ or backtick: ignored"
+                continue ;;
+        esac
+        case $key in
+            QIX_PORT)
+                case $val in
+                    '' | *[!0-9]*) warn "user-data line $n: QIX_PORT must be a number: ignored"; continue ;;
+                esac
+                if [ "$val" -lt 1 ] || [ "$val" -gt 65535 ]; then
+                    warn "user-data line $n: QIX_PORT must be 1-65535: ignored"; continue
+                fi ;;
+            QIX_HOST)
+                # docker -p takes an IP literal only, not a host name.
+                [ "$val" = localhost ] && val=127.0.0.1
+                if ! is_ip "$val"; then
+                    warn "user-data line $n: QIX_HOST must be an IPv4 or IPv6 address: ignored"; continue
+                fi ;;
+        esac
+        printf '%s=%s\n' "$key" "$val"
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------------------------------- user-data
+cloud() {
+    if [ -n "${QIX_FIRSTBOOT_CLOUD:-}" ]; then
+        printf '%s\n' "$QIX_FIRSTBOOT_CLOUD"
+    elif [ -s "$ETC/cloud" ]; then
+        head -n 1 "$ETC/cloud"
+    else
+        vendor=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)
+        product=$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)
+        case "$vendor $product" in
+            *Amazon*) echo aws ;;
+            *Google*) echo google ;;
+            *Microsoft*) echo azure ;;
+            *) echo unknown ;;
+        esac
+    fi
+}
+
+# curl with retries while the network comes up. Exit 22 (an HTTP error such as 404: no user-data) is not retried.
+get() {
+    tries=${QIX_FIRSTBOOT_TRIES:-10}
+    i=1
+    while :; do
+        curl --noproxy '*' -fsS -m 10 "$@" && return 0
+        rc=$?
+        [ "$rc" = 22 ] && return 22
+        [ "$i" -ge "$tries" ] && return "$rc"
+        i=$((i + 1))
+        sleep 3
+    done
+}
+
+# The raw user-data on stdout. Exit non-zero when the instance has none or the metadata service did not answer.
+fetch_user_data() {
+    case $(cloud) in
+        aws)
+            base=${QIX_FIRSTBOOT_METADATA:-http://169.254.169.254}
+            token=$(get -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' "$base/latest/api/token") || return 1
+            get -H "X-aws-ec2-metadata-token: $token" "$base/latest/user-data" ;;
+        google)
+            base=${QIX_FIRSTBOOT_METADATA:-http://metadata.google.internal}
+            get -H 'Metadata-Flavor: Google' "$base/computeMetadata/v1/instance/attributes/user-data" ;;
+        azure)
+            base=${QIX_FIRSTBOOT_METADATA:-http://169.254.169.254}
+            b64=$(get -H 'Metadata: true' \
+                "$base/metadata/instance/compute/userData?api-version=2021-01-01&format=text") || return 1
+            [ -n "$b64" ] || return 1
+            printf '%s' "$b64" | base64 -d ;;
+        *)
+            warn "cannot tell which cloud this is; write /etc/qix/qix.env yourself"
+            return 1 ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------------------------------- configure
+configure() {
+    mkdir -p "$ETC" || return 1
+    rm -f "$RUN_ENV"
+    umask 077
+    mkdir -p "$RUN_DIR" || return 1
+    if [ -f "$ENV_FILE" ] && [ "$(head -n 1 "$ENV_FILE")" != "$MARK" ]; then
+        say "settings: $ENV_FILE (written by cloud-init or by hand)"
+        if ! parse <"$ENV_FILE" >"$RUN_ENV.new" 2>"$RUN_DIR/.parse-warnings"; then
+            rm -f "$RUN_ENV.new" "$RUN_DIR/.parse-warnings"
+            say "$ENV_FILE is not KEY=value lines; qix does not start"
+            return 1
+        fi
+        if [ -s "$RUN_DIR/.parse-warnings" ]; then
+            sed "s#user-data line#$ENV_FILE line#" "$RUN_DIR/.parse-warnings"
+            rm -f "$RUN_ENV.new" "$RUN_DIR/.parse-warnings"
+            say "fix the lines above in $ENV_FILE; qix does not start"
+            return 1
+        fi
+        rm -f "$RUN_DIR/.parse-warnings"
+    else
+        raw=$ETC/.user-data
+        if ! fetch_user_data >"$raw" || [ ! -s "$raw" ]; then
+            rm -f "$raw" "$ENV_FILE"
+            say "no settings: the instance has no user-data and $ENV_FILE does not exist"
+            say "launch with user-data that holds at least QIX_MODEL=<model> (examples/user-data.env)"
+            return 1
+        fi
+        parse <"$raw" >"$raw.env"
+        rc=$?
+        if [ "$rc" = 3 ]; then
+            rm -f "$raw" "$raw.env" "$ENV_FILE"
+            say "the user-data is a cloud-init document, and cloud-init wrote no $ENV_FILE"
+            if [ "$(cloud)" = azure ]; then
+                say "on Azure, cloud-init reads custom data only: pass the #cloud-config with --custom-data, not --user-data"
+            fi
+            say "add a write_files entry for $ENV_FILE (examples/cloud-config.yaml), without defer"
+            return 1
+        fi
+        { printf '%s\n' "$MARK"; cat "$raw.env"; } >"$ENV_FILE.new" && mv "$ENV_FILE.new" "$ENV_FILE"
+        chmod 600 "$ENV_FILE"
+        mv "$raw.env" "$RUN_ENV.new"
+        rm -f "$raw"
+        say "settings: $ENV_FILE (from the $(cloud) instance user-data)"
+    fi
+    mv "$RUN_ENV.new" "$RUN_ENV" || return 1
+
+    if [ -z "$(value_of QIX_MODEL "$RUN_ENV")" ]; then
+        say "QIX_MODEL is not set; qix does not start. Set QIX_MODEL=<Hugging Face id or local path>."
+        rm -f "$RUN_ENV"
+        return 1
+    fi
+    keys=$(sed -n 's/^\([A-Za-z0-9_]*\)=.*/\1/p' "$RUN_ENV" | sort -u | tr '\n' ' ')
+    say "settings read: ${keys% }"
+    host=$(value_of QIX_HOST "$RUN_ENV")
+    port=$(value_of QIX_PORT "$RUN_ENV")
+    host=${host:-127.0.0.1}
+    port=${port:-8000}
+    say "model $(value_of QIX_MODEL "$RUN_ENV"), listening on $host:$port"
+    case $host in
+        127.* | ::1) ;;
+        *)
+            say "WARNING: qix has no authentication. Anyone who can reach $host:$port can use it."
+            say "WARNING: allow only your own addresses to that port in the cloud firewall." ;;
+    esac
+    return 0
+}
+
+# ---------------------------------------------------------------------------------------------------- doctor
+image() {
+    img=$(value_of QIX_IMAGE "$RUN_ENV")
+    [ -n "$img" ] || img=$(value_of QIX_IMAGE "$IMAGE_FILE")
+    printf '%s\n' "${img:-ghcr.io/iturintel/qix:latest}"
+}
+
+doctor() {
+    if ! command -v docker >/dev/null 2>&1; then
+        say "doctor: docker is not installed; skipped"
+        return 0
+    fi
+    if [ ! -r "$RUN_ENV" ]; then
+        say "doctor: $RUN_ENV is missing (qix-firstboot configure writes it); skipped"
+        return 0
+    fi
+    img=$(image)
+    say "doctor: checking the machine with $img"
+    status=$ETC/.doctor-status
+    {
+        # shellcheck disable=SC2016  # the $ belong to the shell inside the container
+        docker run --rm --gpus all --ipc=host --env-file "$RUN_ENV" \
+            -e QIX_CACHE_DIR=/cache/qix -e HF_HOME=/cache/huggingface -v /var/lib/qix:/cache \
+            --entrypoint sh "$img" -c \
+            'if command -v qix-doctor >/dev/null 2>&1; then exec qix-doctor; else echo "qix-doctor is not in this image: skipped"; fi' \
+            2>&1
+        echo "$?" >"$status"
+    } | sed 's/^/qix-doctor: /'
+    rc=$(cat "$status" 2>/dev/null || echo 1)
+    rm -f "$status"
+    if [ "$rc" != 0 ]; then
+        say "doctor: the check above found a problem (exit $rc). qix starts anyway; the report names the fix."
+    else
+        say "doctor: no problem found"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------------------------------- wait-ready
+wait_ready() {
+    host=$(value_of QIX_HOST "$RUN_ENV")
+    port=$(value_of QIX_PORT "$RUN_ENV")
+    host=${host:-127.0.0.1}
+    port=${port:-8000}
+    case $host in
+        0.0.0.0 | '::') probe=127.0.0.1 ;;
+        *:*) probe="[$host]" ;;
+        *) probe=$host ;;
+    esac
+    case $host in *:*) shown="[$host]" ;; *) shown=$host ;; esac
+    timeout=${QIX_FIRSTBOOT_READY_TIMEOUT:-7200}
+    start=$(date +%s)
+    next_note=60
+    restarts=0
+    while :; do
+        if curl --noproxy '*' -fsS -m 5 -o /dev/null "http://$probe:$port/health" 2>/dev/null; then
+            say "READY http://$shown:$port model $(value_of QIX_MODEL "$RUN_ENV") ($(($(date +%s) - start)) s)"
+            return 0
+        fi
+        waited=$(($(date +%s) - start))
+        if [ "$waited" -ge "$timeout" ]; then
+            say "NOT READY after $waited s. Last container log lines:"
+            docker logs --tail 30 qix 2>&1 | sed 's/^/qix: log: /'
+            say "more: journalctl -u qix -u qix-firstboot; docker logs qix"
+            return 1
+        fi
+        if [ "$waited" -ge "$next_note" ]; then
+            state=$(docker inspect -f '{{.State.Status}} {{.RestartCount}}' qix 2>/dev/null || echo 'absent 0')
+            now=${state##* }
+            say "waiting for /health on $shown:$port ($waited s, container ${state% *}, $now restarts)"
+            if [ "$now" -gt "$restarts" ]; then
+                docker logs --tail 10 qix 2>&1 | sed 's/^/qix: log: /'
+                restarts=$now
+            fi
+            next_note=$((waited + 60))
+        fi
+        sleep 5
+    done
+}
+
+case ${1:-} in
+    configure) configure ;;
+    doctor) doctor ;;
+    wait-ready) wait_ready ;;
+    parse) parse ;;
+    *)
+        echo "usage: qix-firstboot configure|doctor|wait-ready|parse" >&2
+        exit 2 ;;
+esac

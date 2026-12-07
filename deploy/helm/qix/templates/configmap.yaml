@@ -1,0 +1,20 @@
+{{- include "qix.validate" . }}
+{{- $env := dict "QIX_MODEL" .Values.model "QIX_HOST" "0.0.0.0" "QIX_PORT" (toString .Values.port) "QIX_CACHE_DIR" "/cache/qix" "HF_HOME" "/cache/huggingface" }}
+{{- if .Values.skipDoctor }}
+{{- $_ := set $env "QIX_SKIP_DOCTOR" "1" }}
+{{- end }}
+{{- range $k, $v := .Values.env }}
+{{- $_ := set $env $k (toString $v) }}
+{{- end }}
+# The settings every qix channel shares (docs/user/kubernetes.md). The image's entrypoint turns them into
+# qix-serve flags; a flag in `args` wins over them. A name in values `env` replaces the chart's value.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "qix.fullname" . }}-env
+  labels:
+    {{- include "qix.labels" . | nindent 4 }}
+data:
+  {{- range $k := keys $env | sortAlpha }}
+  {{ $k }}: {{ get $env $k | quote }}
+  {{- end }}

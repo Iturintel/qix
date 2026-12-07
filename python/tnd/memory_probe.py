@@ -104,7 +104,7 @@ def prefill_reserve_with_footprint(live_reserve: int, footprints, walk_peaks=(),
 
 
 def mixed_step_shape(walked: int, rows: int, max_rows: int, token_cap: int, pool_blocks: int,
-                     block_size: int, pool_tokens: int) -> tuple | None:
+                     block_size: int, pool_tokens: int, decode_tokens: int = 1) -> tuple | None:
     """``(prompt end, decode rows, decode context)`` of the startup probe's mixed step, or
     None when the walk pool cannot hold one (`mixed_batch` builds it).
 
@@ -118,11 +118,13 @@ def mixed_step_shape(walked: int, rows: int, max_rows: int, token_cap: int, pool
       (1 KB a ratio-4 entry, `kernels.v4_flashmla_prefill.gather_workspace`). The rows'
       contexts together cannot exceed the KV pool, so the context is ``pool_tokens``
       (the most the pool can hold) shared out over the rows, at most the walked depth.
+    * ``decode_tokens``: the tokens of one decode row, 2 when the server runs MTP pairs
+      (`mixed_batch` ``pairs``); the token cap then holds half as many decode rows.
 
     1x B200, V4-Flash: 28 decode rows at 883,584 tokens each beside 16,384 prompt rows held
     11.58 GiB live against 5.74 GiB with one (measured 2026-11-23)."""
     bs = int(block_size)
-    d = min(int(max_rows) - 1, int(token_cap) - int(rows))
+    d = min(int(max_rows) - 1, (int(token_cap) - int(rows)) // max(1, int(decode_tokens)))
     if d < 1 or rows <= 0 or rows % bs:
         return None
     room = (int(pool_blocks) - d - int(rows) // bs) * bs
@@ -134,14 +136,16 @@ def mixed_step_shape(walked: int, rows: int, max_rows: int, token_cap: int, pool
 
 
 def mixed_batch(rows: int, prompt_end: int, decodes: int, decode_ctx: int, block_size: int,
-                max_blocks_per_seq: int, vocab_size: int, dec_base: int, pp_base: int) -> dict:
+                max_blocks_per_seq: int, vocab_size: int, dec_base: int, pp_base: int,
+                pairs: bool = False) -> dict:
     """One dummy mixed step on a walked prefix, as the C++ BatchAssembler publishes it
-    (decode rows first). Blocks ``0 .. prompt_end / block_size - 1`` hold the walk's
-    sequence (live KV).
+    (decode rows first, `_row_batch`). Blocks ``0 .. prompt_end / block_size - 1`` hold the
+    walk's sequence (live KV).
 
     * ``decodes`` decode rows: each reads the first ``decode_ctx`` tokens of the prefix and
       writes its token at position ``decode_ctx``, the first slot of its own block
-      ``dec_base + r``. Request slots ``0 .. decodes - 1``.
+      ``dec_base + r``. With ``pairs`` (MTP) each also writes its draft at
+      ``decode_ctx + 1``, in the same block. Request slots ``0 .. decodes - 1``.
     * The prompt part: ``rows`` tokens from position ``prompt_end - rows``, reading prefix
       blocks ``0 .. (prompt_end - rows) / block_size - 1`` and writing blocks ``pp_base ..``.
       Request slot ``decodes``.
@@ -156,40 +160,13 @@ def mixed_batch(rows: int, prompt_end: int, decodes: int, decode_ctx: int, block
     if decode_ctx // bs + 1 > int(max_blocks_per_seq):
         raise ValueError(f"mixed_batch: a decode row at {decode_ctx} tokens needs "
                          f"{decode_ctx // bs + 1} blocks, the table holds {max_blocks_per_seq}")
-    spec = []           # (block ids, first position, tokens)
-    for r in range(decodes):
-        spec.append((list(range(decode_ctx // bs)) + [int(dec_base) + r], decode_ctx, 1))
+    prefix = list(range(decode_ctx // bs))
+    spec = [(decode_ctx, 1, prefix + [int(dec_base) + r]) for r in range(decodes)]
     start = prompt_end - rows
-    spec.append((list(range(start // bs)) + list(range(int(pp_base), int(pp_base) + rows // bs)),
-                 start, rows))
-    nr = len(spec)
-    T = decodes + rows
-    bt = np.zeros((nr, int(max_blocks_per_seq)), dtype=np.int32)
-    pos, slots, lens = [], [], []
-    for i, (blocks, p0, n) in enumerate(spec):
-        bt[i, :len(blocks)] = blocks
-        p = np.arange(p0, p0 + n, dtype=np.int64)
-        pos.append(p)
-        slots.append(bt[i, p // bs].astype(np.int64) * bs + p % bs)
-        lens.append(p0 + n)
-    qsl = np.zeros(nr + 1, dtype=np.int32)
-    qsl[1:] = np.cumsum([n for _, _, n in spec])
-    return {
-        # spread over the vocabulary, so the MoE routes like text (`prompt_batch`)
-        "token_ids": ((np.arange(T, dtype=np.int64) * 7919 + 13) % max(1, int(vocab_size))
-                      ).astype(np.int32),
-        "positions": np.concatenate(pos).astype(np.int32),
-        "slot_mapping": np.concatenate(slots).astype(np.int32),
-        "block_table": bt,
-        "seq_lens": np.asarray(lens, dtype=np.int32),
-        "query_start_loc": qsl,
-        "sample_indices": (qsl[1:] - 1).astype(np.int32),
-        "req_ids": np.arange(nr, dtype=np.uint64),
-        "req_indices": np.arange(nr, dtype=np.int32),
-        "num_reqs": nr, "num_tokens": T,
-        "num_decodes": decodes, "num_prefills": 1,
-        "max_seq_len": int(max(lens)),
-    }
+    spec.append((start, rows,
+                 list(range(start // bs)) + list(range(int(pp_base), int(pp_base) + rows // bs))))
+    return _row_batch(spec, decodes, bs, int(max_blocks_per_seq), vocab_size, pairs=pairs,
+                      first_req_id=0)
 
 
 def probe_rungs(rows: int, block_size: int) -> list:
@@ -310,11 +287,24 @@ def serve_margin(probe_margin: int, costs) -> tuple[int, int, int]:
 
 
 def _row_batch(rows: list, decodes: int, block_size: int, max_blocks_per_seq: int,
-               vocab_size: int) -> dict:
+               vocab_size: int, *, pairs: bool = False, first_req_id: int = 1) -> dict:
     """One step's dict, as the C++ BatchAssembler publishes it, from
     ``rows = [(start, tokens, [block ids])]``. The first ``decodes`` rows are decode rows
     (one token each); the rest are prompt rows. Decode rows come first, as in the
-    BatchAssembler."""
+    BatchAssembler. ``first_req_id``: the first row's request id (the rows count up).
+
+    ``pairs``: every decode row is an MTP pair, laid out as the assembler lays out a decode
+    row with one draft (csrc/core/batch_assembler.cpp `assemble`, `place_decode_rows`):
+    positions ``start`` and ``start + 1`` (the emitted token and the draft), both written to
+    the KV, ``seq_len`` ``start + 2``, the draft's token 0 (`zero_draft_slots`; the model
+    reads the draft from its own store), sampled at its last position. The step carries
+    ``spec_k`` (1 on a pair, 0 on a prompt row), ``num_spec_rows`` and ``num_decode_tokens``,
+    as the bridge hands them. It carries no ``spec_slots``: the model runner then gives
+    every row the trash slot of the speculative state (`model_runner.spec_slots_host`), so
+    the step's draft, reject, shift and shadow writes land where no request reads."""
+    if pairs:
+        assert all(t == 1 for _, t, _ in rows[:decodes]), "a pair is built from a 1-token decode row"
+        rows = [(s, 2, b) for s, _, b in rows[:decodes]] + list(rows[decodes:])
     n = len(rows)
     bt = np.zeros((n, max_blocks_per_seq), dtype=np.int32)
     pos, slots, lens, qsl = [], [], [], [0]
@@ -330,8 +320,9 @@ def _row_batch(rows: list, decodes: int, block_size: int, max_blocks_per_seq: in
         qsl.append(qsl[-1] + tokens)
     qsl = np.asarray(qsl, dtype=np.int32)
     T = int(qsl[-1])
-    return {
-        "token_ids": ((np.arange(T, dtype=np.int64) * 7919 + 13) % max(1, vocab_size)
+    out = {
+        # spread over the vocabulary, so the MoE routes like text, not one id
+        "token_ids": ((np.arange(T, dtype=np.int64) * 7919 + 13) % max(1, int(vocab_size))
                       ).astype(np.int32),
         "positions": np.concatenate(pos).astype(np.int32),
         "slot_mapping": np.concatenate(slots).astype(np.int32),
@@ -339,16 +330,23 @@ def _row_batch(rows: list, decodes: int, block_size: int, max_blocks_per_seq: in
         "seq_lens": np.asarray(lens, dtype=np.int32),
         "query_start_loc": qsl,
         "sample_indices": (qsl[1:] - 1).astype(np.int32),
-        "req_ids": np.arange(1, n + 1, dtype=np.uint64),
+        "req_ids": np.arange(first_req_id, first_req_id + n, dtype=np.uint64),
         "req_indices": np.arange(n, dtype=np.int32),
         "num_reqs": n, "num_tokens": T,
         "num_decodes": int(decodes), "num_prefills": n - int(decodes),
         "max_seq_len": int(max(lens)),
     }
+    if pairs:
+        out["token_ids"][qsl[1:decodes + 1] - 1] = 0         # the draft positions
+        out["spec_k"] = (np.arange(n) < decodes).astype(np.int32)
+        out["num_spec_rows"] = int(decodes)
+        out["num_decode_tokens"] = int(qsl[decodes])
+    return out
 
 
 def serve_steps(rows: int, decodes: int, block_size: int, max_blocks_per_seq: int,
-                vocab_size: int, max_tokens: int, blocks: int, depth: int = 0) -> list:
+                vocab_size: int, max_tokens: int, blocks: int, depth: int = 0,
+                pairs: bool = False) -> list:
     """``[(label, batch)]``: the serving steps whose memory `GenerationModelRunner.
     _measure_serve_step` measures before the KV pool grows, in the order they must run.
 
@@ -366,52 +364,61 @@ def serve_steps(rows: int, decodes: int, block_size: int, max_blocks_per_seq: in
 
     Every row reads only positions an earlier step wrote. Row ``j`` owns blocks
     ``j * k .. j * k + k - 1`` (``k`` blocks hold 3 tokens); the prompt owns the blocks
-    after all ``D`` rows; the deep sequence owns the blocks after the prompt."""
+    after all ``D`` rows; the deep sequence owns the blocks after the prompt.
+
+    ``pairs``: the server runs MTP pairs, so every decode row above is a pair
+    (`_row_batch`), as the assembler builds it in pad mode. A pair writes one token more
+    than a one-token row: row ``j`` owns blocks for 4 tokens, the deep walk keeps room for
+    2, and step 4 counts 2 tokens per decode row against ``max_tokens``."""
     bs = int(block_size)
-    k = -(-3 // bs)
+    w = 2 if pairs else 1                   # tokens of one decode row
+    k = -(-(2 + w) // bs)
     kp = -(-int(rows) // bs)
     if kp > blocks:
         raise ValueError(f"a {rows}-token prompt needs {kp} blocks, the pool maps {blocks}")
     d = max(0, min(int(decodes), (int(blocks) - kp) // k))
     prompt_blocks = list(range(d * k, d * k + kp))
     own = [list(range(j * k, (j + 1) * k)) for j in range(d)]
+    kind = " (MTP pairs)" if pairs else ""
     steps = [(f"prompt of {rows} tokens",
               _row_batch([(0, rows, prompt_blocks)], 0, bs, max_blocks_per_seq, vocab_size))]
     steps += _deep_steps(rows, depth, bs, max_blocks_per_seq, vocab_size,
-                         blocks - d * k - kp, d * k + kp)
+                         blocks - d * k - kp, d * k + kp, pairs=pairs)
     if d < 1:
         return steps
     steps.append((f"{d} one-token prompts",
                   _row_batch([(0, 1, b) for b in own], 0, bs, max_blocks_per_seq, vocab_size)))
-    steps.append((f"decode at {d} rows",
-                  _row_batch([(1, 1, b) for b in own], d, bs, max_blocks_per_seq, vocab_size)))
-    dm = min(d - 1, int(max_tokens) - int(rows))
+    steps.append((f"decode at {d} rows{kind}",
+                  _row_batch([(1, 1, b) for b in own], d, bs, max_blocks_per_seq, vocab_size,
+                             pairs=pairs)))
+    dm = min(d - 1, (int(max_tokens) - int(rows)) // w)
     if dm >= 1:
-        steps.append((f"{dm} decode rows beside a prompt of {rows} tokens",
+        steps.append((f"{dm} decode rows{kind} beside a prompt of {rows} tokens",
                       _row_batch([(2, 1, b) for b in own[:dm]] + [(0, rows, prompt_blocks)],
-                                 dm, bs, max_blocks_per_seq, vocab_size)))
+                                 dm, bs, max_blocks_per_seq, vocab_size, pairs=pairs)))
     return steps
 
 
 def _deep_steps(rows: int, depth: int, bs: int, max_blocks_per_seq: int, vocab_size: int,
-                spare: int, block0: int) -> list:
+                spare: int, block0: int, pairs: bool = False) -> list:
     """The context walk of `serve_steps` step 5: chunks of ``rows`` from position 0 up to
     one that starts at ``depth`` (cut to what ``spare`` blocks from ``block0`` hold), then
-    one decode row at the end. Empty when not even two chunks fit."""
+    one decode row at the end (a pair with ``pairs``). Empty when not even two chunks fit."""
     if depth <= 0 or rows <= 0:
         return []
-    # chunks c = 0..last, plus the decode token: (last + 1) * rows + 1 tokens
-    fit = min(int(spare) * bs, int(max_blocks_per_seq) * bs) - 1
+    w = 2 if pairs else 1                   # tokens of the decode row
+    # chunks c = 0..last, plus the decode row: (last + 1) * rows + w tokens
+    fit = min(int(spare) * bs, int(max_blocks_per_seq) * bs) - w
     last = min(int(depth) // int(rows), fit // int(rows) - 1)
     if last < 1:
         return []
     end = (last + 1) * rows
-    own = list(range(block0, block0 + -(-(end + 1) // bs)))
+    own = list(range(block0, block0 + -(-(end + w) // bs)))
     out = [(f"prompt chunk of {rows} tokens from position {c * rows}",
             _row_batch([(c * rows, rows, own)], 0, bs, max_blocks_per_seq, vocab_size))
            for c in range(last + 1)]
-    out.append((f"decode at position {end}",
-                _row_batch([(end, 1, own)], 1, bs, max_blocks_per_seq, vocab_size)))
+    out.append((f"decode at position {end}" + (" (an MTP pair)" if pairs else ""),
+                _row_batch([(end, 1, own)], 1, bs, max_blocks_per_seq, vocab_size, pairs=pairs)))
     return out
 
 

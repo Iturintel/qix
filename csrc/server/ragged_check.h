@@ -31,7 +31,24 @@ inline void check_ragged_fits(int64_t tokens, int64_t capacity) {
     throw std::runtime_error("forward bridge: a speculative result holds " +
                              std::to_string(tokens) + " tokens; the buffer holds " +
                              std::to_string(capacity) +
-                             " (max_num_seqs x (K + 1)); refusing to overrun it");
+                             " (its rows x (K + 1): max_num_seqs rows, or a whole batch "
+                             "under the EP convoy); refusing to overrun it");
+  }
+}
+
+// A speculative result of `rows` rows is about to be written into the per-row
+// buffers: `rows` accepted counts into a buffer of `row_capacity` ints, and
+// `rows + 1` offsets into one of `row_capacity + 1`. One check covers both.
+// row_capacity < 0: not known (the synchronous crossing), not checked. Under
+// the EP convoy a collect returns the convoy's pad rows too, so the async
+// loop's buffers hold a whole batch (ServeLoop::size_async_buffers).
+inline void check_ragged_rows(int64_t rows, int64_t row_capacity) {
+  if (row_capacity >= 0 && (rows < 0 || rows > row_capacity)) {
+    throw std::runtime_error("forward bridge: a speculative result holds " +
+                             std::to_string(rows) + " rows; the accepted counts hold " +
+                             std::to_string(row_capacity) + " and the offsets " +
+                             std::to_string(row_capacity + 1) +
+                             "; refusing to overrun them");
   }
 }
 

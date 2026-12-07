@@ -23,8 +23,8 @@ Pinned here, on the toy V4 (fp32, CSA ratio 4, index_topk 2, so
 * the decode rows' logits equal the eager step's, and the chunk row's logits
   are untouched;
 * the decode rows make no device->host read;
-* a caller that passes no `max_seq_len` (`_forward_spec`, the MTP verify
-  path) keeps the eager step it had.
+* a step that passes no `max_seq_len` to its 1-token rows (`_forward_paged`
+  beside MTP rows of two positions) keeps the eager step it had.
 
 The bank's CUDA steps (warm-up stream, capture, replay) are eager runs of the
 same static buffers, as in `tests/test_v4_select_graphs_ep.py`.
@@ -158,7 +158,7 @@ class MixedStepDecodeReplayTest(unittest.TestCase):
         self.assertEqual(1, a._select_graphs.replays)
 
     def test_no_max_seq_len_keeps_the_eager_step(self):
-        """`_forward_spec` (MTP verify steps) calls `_forward_paged` without a
+        """`_forward_paged` beside MTP rows of two positions runs its 1-token rows without a
         bound. The rows then decide selection from the plan, as before."""
         with mock.patch.dict(os.environ, SELECT_ENV):
             a = self._model(bank=True)

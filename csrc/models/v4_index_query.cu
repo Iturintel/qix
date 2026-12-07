@@ -1,5 +1,4 @@
 // V4 decode: the lightning indexer's query, and its head weights, in one launch, one warp per (token, head).
-// plan: (row 2).
 //
 // Layout from SGLang 0.5.23 (Apache-2.0): `fused_q_indexer_rope_hadamard_quant` in
 // sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope.cuh -- a warp per (token, head), 4 dims a lane, the

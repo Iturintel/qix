@@ -1,5 +1,4 @@
 // V4 mHC step (hc_post, then hc_pre + the block's RMSNorm) in two CUDA launches.
-// plan
 //
 // What one step computes, per row (token), with hc = 4 copies of a D-wide stream:
 //   new_k  = post[k] * x + sum_j comb[j, k] * res_j            (bf16; the hc_post half)

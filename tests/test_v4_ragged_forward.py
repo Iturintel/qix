@@ -420,11 +420,15 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(0, self._ragged_calls([], [(0, 0, 40), (1, 0, 33)], ON))
         self.assertEqual(0, self._ragged_calls([[(0, 0, 97)]], [(0, 97, 150)], ON))
 
-    def test_mtp_keeps_the_per_kind_route(self):
+    def test_mtp_mixed_step_takes_the_ragged_route(self):
+        """With MTP on, a step of a decode row and a prompt chunk takes the same ONE
+        ragged forward as with MTP off (the unified decode road). Like its sibling
+        route tests it counts ragged forwards only; `_check` pins that no per-kind
+        forward runs beside one."""
         with mock.patch.dict(os.environ, {"TND_V4_MTP": "1"}):
             m = road._model()
         self.assertTrue(m.spec_active)
-        self.assertEqual(0, self._ragged_calls([[(0, 0, 30)], [(1, 0, 20)]],
+        self.assertEqual(1, self._ragged_calls([[(0, 0, 30)], [(1, 0, 20)]],
                                                [(1, 20, 21), (0, 30, 60)], ON, model=m))
 
 

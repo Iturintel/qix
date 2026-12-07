@@ -934,7 +934,8 @@ int GraphPlanner::claim(uint8_t fam, int32_t n, uint8_t route, const PlanEntry& 
 // The verify part: the entry read for nv verify rows, its price, the no-lock-in
 // flip and a ring slot. The sample is marked clean: the runner clears it when
 // the verify forward shared the GPU (the two-stream split). The planner's
-// overlap rule is not used, since an async verify step never splits.
+// overlap rule does not price the verify replay: plan_step adds decode_pred_ms
+// to the prompt graph price under the split and never verify_pred_ms.
 void GraphPlanner::verify_part(uint8_t vf, int32_t nv, const PlanEntry& e, const float* costs,
                                StepPlan& sp) {
   sp.verify_fam = vf;
@@ -968,9 +969,9 @@ void GraphPlanner::plan_step(int32_t nd, int32_t nr, int32_t max_seq_len, const 
   }
   // Rows that carry drafts (verify rows) sit between the 1-token decode rows
   // and the multi-token rows. They have more than one token, but they are not
-  // chunks: the runner runs them in one forward of their own (or, under
-  // TND_V4_MTP_RAGGED=1, one ragged forward that reads no row plan), whichever
-  // road the prompt rows take. Counted as chunks, each one added the price of
+  // chunks: the runner runs them in one forward of their own (or, when the step
+  // goes ragged, inside the one ragged forward, which reads no row plan),
+  // whichever road the prompt rows take. Counted as chunks, each one added the price of
   // a chunk replay to the graph road: on a 1xB200, 2026-11-22, 12 of them
   // beside one 485-row chunk priced the graphs at 14.9 ms against 14.7 ms
   // eager, and the chunk ran eager at 15.3 ms of host wall time. The planner

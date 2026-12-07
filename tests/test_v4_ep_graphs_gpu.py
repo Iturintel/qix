@@ -104,6 +104,14 @@ def _step(models, rows, plan, n_dec, n_pf, max_seq_len, dev):
     return outs
 
 
+def _key_order(key):
+    """Sort order of a ``[batch bucket, lane width]`` key: by bucket, the non-selecting
+    lane (width None) first, then the selecting widths ascending. A plain sort fails
+    on None beside an int."""
+    bb, w = key
+    return (bb, w is not None, w or 0)
+
+
 def _worker(rank: int, world: int, out_dir: str) -> None:
     _rank_env(rank, world)
     os.environ.update(TND_EP_WORLD_SIZE=str(world), TND_EP_RANK=str(rank),
@@ -131,7 +139,7 @@ def _worker(rank: int, world: int, out_dir: str) -> None:
         a.prepare_for_graph_capture(BUCKETS)
         a.capture_select_graphs()              # 1. at load, every rank, one order
         bank = a._select_graphs
-        rep["keys"] = sorted([k[0], k[1]] for k in bank._graphs)
+        rep["keys"] = sorted(([k[0], k[1]] for k in bank._graphs), key=_key_order)
 
         # 2. decode-only: rank 0 replays, rank 1 runs eagerly (bank hidden)
         nxt = torch.randint(0, 64, (MAX_SEQS,), generator=g).tolist()
@@ -170,7 +178,14 @@ def _worker(rank: int, world: int, out_dir: str) -> None:
 @unittest.skipUnless(_EP_OK, _EP_SKIP)
 class V4DecodeGraphsUnderEp(unittest.TestCase):
     def _check(self, reports, world):
-        want_keys = sorted([bb, w] for bb in BUCKETS for w in (4, 16, 96))
+        # Every batch bucket holds the non-selecting lane (None, contexts up to
+        # graph_ctx_limit), which `select_graph_keys` lists first and
+        # `capture_select_graphs` captures at load whenever it captures at all (under
+        # EP it does, without MTP), then the selecting widths: CTX's buckets past the
+        # toy's graph_ctx_limit of 11, each // the indexed ratio of 4 (16, 64, 384 ->
+        # 4, 16, 96).
+        want_keys = sorted(([bb, w] for bb in BUCKETS for w in (None, 4, 16, 96)),
+                           key=_key_order)
         for r in reports:
             rank = r["rank"]
             self.assertEqual(want_keys, r["keys"], f"rank {rank}: keys captured at load")

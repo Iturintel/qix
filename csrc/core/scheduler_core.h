@@ -924,6 +924,16 @@ public:
     // setter today; the serve loop does not call it. Asserts that no drafting
     // request exists when the value changes.
     void set_spec_overlap_ok(bool ok);
+    // BatchAssembler::set_pad_decode_rows: a 1-token row costs two tokens of the
+    // step's token budget (the per-token buffers hold the pad); nothing else counts it.
+    // Refused below a 2-token budget: a padded row could then never run.
+    void set_pad_decode_rows(bool on) {
+        if (on && max_batched_tokens_ < 2)
+            throw std::invalid_argument(
+                "pad decode rows need max_num_batched_tokens >= 2 (a padded decode row "
+                "costs two tokens); it is " + std::to_string(max_batched_tokens_));
+        pad_decode_rows_ = on;
+    }
     // Every GENERATE request takes a speculative-state slot, also one that
     // does not draft (see spec_admit_cap_). Set before the first request.
     void set_spec_slot_every_request(bool on) { spec_slot_every_request_ = on; }
@@ -2461,6 +2471,7 @@ private:
     bool deadline_due_(const RequestState& req, int64_t now_ns) const;
     bool overlap_mode_ = false;  // #3 P2: num_computed advances at schedule (commit) time
     bool spec_overlap_ok_ = false;  // see set_spec_overlap_ok
+    bool pad_decode_rows_ = false;  // see set_pad_decode_rows
     bool spec_slot_every_request_ = false;  // see set_spec_slot_every_request
     bool short_reservation_for_test_ = false;  // see set_short_reservation_for_test
     // max_blocks_per_seq * block_size: the longest a request may grow. A row

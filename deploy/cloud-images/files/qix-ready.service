@@ -1,0 +1,16 @@
+# Prints one READY line on the serial console once qix answers GET /health (or NOT READY on timeout).
+# Type=exec, so the boot does not wait for the model to load.
+# Installed by deploy/cloud-images/files/install.sh.
+[Unit]
+Description=qix: report on the console when /health answers
+Requires=qix.service
+After=qix.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/qix-firstboot wait-ready
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

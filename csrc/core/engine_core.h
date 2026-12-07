@@ -155,7 +155,9 @@ public:
     // --- EP Phase 1 convoy seam ---
     // step_raw split around the step-edge rendezvous: the serve driver folds +
     // schedules WITHOUT assembling, rendezvouses on the schedule's shape
-    // (T_r = total_tokens, n_prefill_rows = count of is_prefill), then
+    // (csrc/server/ep_row_shape.h: T_r = total_tokens, plus one dead position
+    // per padded row under pad mode; n_prefill_rows = rows labelled prefill,
+    // with drafts, or padded under pad mode), then
     // assembles padded to the group-agreed T_group. The engine lock is
     // released between the two calls (no network under the lock); nothing else
     // mutates the engine between them (admission/cancel run on the same driver
@@ -241,6 +243,13 @@ public:
     void set_spec_overlap_ok(bool ok) {
         std::lock_guard<std::mutex> lk(engine_mu_);
         scheduler_.set_spec_overlap_ok(ok);
+    }
+
+    // BatchAssembler / SchedulerCore::set_pad_decode_rows. Before the first request.
+    void set_pad_decode_rows(bool on) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.set_pad_decode_rows(on);
+        assembler_.set_pad_decode_rows(on);
     }
 
     // The model's trash block id for the async verify rows' block-table

@@ -358,12 +358,16 @@ class ModelDraftProposer:
     """
 
     needs_context = False
+    #: The K it drafts: one MTP block, one token. A verify row holds K + 1 tokens; the EP
+    #: convoy's bucket cap reads it (`tnd.serve.export_convoy_buckets`).
+    NUM_SPEC_TOKENS = 1
 
-    def __init__(self, num_spec_tokens: int = 1, eos_token_ids=None):
-        if int(num_spec_tokens) != 1:
+    def __init__(self, num_spec_tokens: int = NUM_SPEC_TOKENS, eos_token_ids=None):
+        if int(num_spec_tokens) != self.NUM_SPEC_TOKENS:
             raise ValueError(
-                f"the model-draft proposer supports K=1 (one MTP block), got {num_spec_tokens}")
-        self.num_spec_tokens = 1
+                f"the model-draft proposer supports K={self.NUM_SPEC_TOKENS} (one MTP block), "
+                f"got {num_spec_tokens}")
+        self.num_spec_tokens = self.NUM_SPEC_TOKENS
         self.eos_token_ids = eos_token_ids
 
     def free_request(self, req_id: int) -> None:  # parity no-op
