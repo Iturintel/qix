@@ -342,12 +342,24 @@ class TestLockstepRunner:
         _run_step(rec, runner, lockstep=True)
         assert all(b.ffn._ep_pad_rows is None for b in runner.stack.blocks)
 
-    def test_mtp_is_refused_under_lockstep(self, rec):
+    def test_mtp_is_refused_under_lockstep(self, rec, monkeypatch):
+        """MTP with pad mode off. Since the last E3b piece of
+        the model's pad-mode predicate holds under EP with peers whenever MTP is loaded
+        (the MTP convoy step runs: tests/test_v4_ragged_spec.py, `ConvoyMtpStepTest`).
+        The raise stays as the guard of an inconsistent start (a TP group beside it,
+        which tnd.serve refuses): with the predicate False the step raises before any
+        exchange, as before E3b."""
+        from tnd.models.deepseek_v4_runner import V4ForCausalLM
         stack = _Stack()
         stack.mtp = object()
         runner = _runner(stack)
-        with pytest.raises(RuntimeError, match="MTP"):
+        assert runner.spec_active and runner.mtp_skips_load_decode_graphs()
+        assert runner._mtp_convoy_on()
+        monkeypatch.setattr(V4ForCausalLM, "mtp_skips_load_decode_graphs", lambda self: False)
+        assert not runner._mtp_convoy_on()
+        with pytest.raises(RuntimeError, match="EP lockstep does not cover MTP drafting"):
             _run_step(rec, runner, lockstep=True)
+        assert rec.calls == {}
 
 
 # A decode-only rank already at T_group gets no pad rows, so its own batch says

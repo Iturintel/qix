@@ -111,6 +111,28 @@ class TestLedgerArithmetic:
         got = [(u.idx, pad) for u, pad in led.remaining()]
         assert got == [(1, 8), (2, 8), (0, 4), (1, 4), (2, 4)]
 
+    def test_a_segment_may_give_one_pad_per_unit(self, caplog):
+        """A forward whose units pad to two widths (DeepSeek-V4 MTP under the convoy:
+        the main layers at T_group, the MTP FFN at W_mtp): the segment's pad is a tuple,
+        one per unit, and `remaining` hands each unit its own. A tuple of the wrong
+        length is a malformed plan: the count breaks, no drain is trusted again in the
+        process, and one ``[TND-OOM] EP exchange ledger`` error line says so at once."""
+        import logging
+        led, _, layers = make_rank()
+        led.step_begin(True)
+        led.plan(layers, [(1, (8, 8, 5))])
+        assert led.state == PLANNED and led.planned == 3
+        layers[0].exchange(8)
+        assert [(u.idx, pad) for u, pad in led.remaining()] == [(1, 8), (2, 5)]
+        led.step_begin(True)
+        with caplog.at_level(logging.ERROR, logger="tnd._ep_ledger"):
+            led.plan(layers, [(1, (8, 5))])
+        assert led.state == BROKEN and led.remaining() is None
+        assert "2 pads for 3 units" in led.distrust
+        lines = [r.getMessage() for r in caplog.records
+                 if "[TND-OOM] EP exchange ledger" in r.getMessage()]
+        assert len(lines) == 1 and "the model's plan is malformed" in lines[0]
+
     def test_a_replay_counts_one_whole_forward(self):
         led, _, layers = make_rank()
         led.step_begin(True)
@@ -462,14 +484,22 @@ class TestV4Lockstep:
         assert len(moes) == _LAYERS and segs == [(1, 4)]
 
     def test_mtp_refuses(self, rec, monkeypatch):
+        """MTP with pad mode off: no plan, the same refusal as before E3b of
+        . Since the last E3b piece the predicate holds under
+        EP with peers whenever MTP is loaded, and the plan holds the MTP FFN at ``W_mtp``
+        (tests/test_v4_ragged_spec.py, `ConvoyMtpStepTest`); pad mode off is then only an
+        inconsistent start (a TP group beside it), forced here."""
         from tnd._ep_runner import EpLockstepPlan
         from tnd.models.deepseek_v4_runner import V4ForCausalLM
         monkeypatch.setattr(V4ForCausalLM, "spec_active", property(lambda self: True))
         runner = _runner(_Stack())
+        assert runner.mtp_skips_load_decode_graphs()
+        monkeypatch.setattr(V4ForCausalLM, "mtp_skips_load_decode_graphs", lambda self: False)
         LEDGER.step_begin(True)
         got = runner.ep_exchange_plan(EpLockstepPlan(8, 1, True, True, frozenset()),
                                       {"num_tokens": 8, "num_prefills": 1, "num_decodes": 0})
-        assert got is None and "MTP" in LEDGER.why
+        assert got is None
+        assert LEDGER.why == "DeepSeek-V4 MTP under EP: its exchanges are not in the plan"
 
 
 # ----------------------------------------------------------------------

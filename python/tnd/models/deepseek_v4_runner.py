@@ -75,6 +75,7 @@ from tnd.graph_pool import (capture as graph_capture, group_of, renew_shared_poo
 from tnd.models import deepseek_v4_env as _v4_env
 from tnd.models.deepseek_v4_chunk_profile import CHUNK_PROFILE, DECODE_PROFILE
 from tnd.models.deepseek_v4_attention import _to_device
+from tnd.models.deepseek_v4_mega import prompt_side
 
 __all__ = ["V4ForCausalLM", "bucket_size"]
 
@@ -109,8 +110,9 @@ def _is_v4_paged(cache) -> bool:
 _PREFILL_BATCH_TOKENS = int(os.environ.get("TND_V4_PREFILL_BATCH_TOKENS", "8192"))
 _PREFILL_PAD_TOKENS = int(os.environ.get("TND_V4_PREFILL_PAD_TOKENS", "512"))
 
-# TND_V4_SPEC_PROFILE=1 (default off): `_forward_spec` waits for the device
-# before and after its prompt forward and its verify forward. Then
+# TND_V4_SPEC_PROFILE=1 (default off): an MTP step (`_forward_paged` with rows of two
+# positions, `_verify_only_step`) waits for the device before and after its prompt
+# forward and its verify forward. Then
 # `v4_spec_prompt` and `v4_spec_verify` record GPU time, not host enqueue time.
 # The syncs slow every MTP step, so a headline run never sets it. It needs
 # TND_STEP_PROFILE=1 and is ignored otherwise.
@@ -118,7 +120,7 @@ _SPEC_PROFILE_SYNC = os.environ.get("TND_V4_SPEC_PROFILE", "0") == "1"
 
 
 def _spec_mark() -> float:
-    """One `_forward_spec` profile mark: STEP_PROFILE's clock, after a device
+    """One MTP step profile mark: STEP_PROFILE's clock, after a device
     sync when TND_V4_SPEC_PROFILE=1. Called only when TND_STEP_PROFILE=1."""
     if _SPEC_PROFILE_SYNC and torch.cuda.is_available():
         torch.cuda.synchronize()
@@ -127,7 +129,7 @@ def _spec_mark() -> float:
 
 def _record_split_step(t0: float, t1: float, rows: tuple, ms: tuple) -> None:
     """`_record_spec_step` for the decode half of a mixed step the model runner
-    split over two streams (`_forward_overlap`, ``TND_MTP_OVERLAP=1``): its
+    split over two streams (`_forward_overlap`): its
     prompts run in the other half, whose forward records them as
     `v4_prefill_graph` / `v4_prefill`, so this step is `v4_spec_step_split`
     (rows = verify request rows; ``rows[1]`` counts the 1-token rows beside
@@ -139,7 +141,7 @@ def _record_split_step(t0: float, t1: float, rows: tuple, ms: tuple) -> None:
 
 
 def _record_spec_step(t0: float, t1: float, rows: tuple, ms: tuple) -> None:
-    """Record one `_forward_spec` step by kind. ``rows`` is (verify request
+    """Record one MTP step by kind. ``rows`` is (verify request
     rows, prompt token rows); ``ms`` is (prompt forward, verify forward).
 
     A step with no prompt rows is `v4_spec_step_verify_only` (rows = verify
@@ -159,9 +161,21 @@ def _record_spec_step(t0: float, t1: float, rows: tuple, ms: tuple) -> None:
         _trace_spec_step(t0, t1, "SM" if n_prompt else "SV", n_verify, n_prompt, ms)
 
 
+def _record_verify_step(t0: float, t_v: float, n_verify: int, n_prompt: int,
+                        split: bool) -> None:
+    """One MTP step's records: `v4_spec_prompt` (``n_prompt`` token rows, when
+    any), `v4_spec_verify` (``n_verify`` rows, from ``t_v``) and the step's kind."""
+    t1 = _spec_mark()
+    ms = ((t_v - t0) * 1e3 if n_prompt else 0.0, (t1 - t_v) * 1e3)
+    if n_prompt:
+        STEP_PROFILE.record("v4_spec_prompt", n_prompt, ms[0])
+    STEP_PROFILE.record("v4_spec_verify", n_verify, ms[1])
+    (_record_split_step if split else _record_spec_step)(t0, t1, (n_verify, n_prompt), ms)
+
+
 def _trace_spec_step(t0: float, t1: float, kind: str, n_verify: int,
                      n_other: int, ms: tuple) -> None:
-    """One `_forward_spec` call's MTP line in the TND_STEP_TRACE file
+    """One MTP step's line in the TND_STEP_TRACE file
     (`StepProfile.trace_mtp_step`, columns `_TRACE_MTP_COLUMNS`). ``n_other``
     is the token rows of the requests that are not verify rows; ``ms`` is
     (their forward, the verify forward); ``t1 - t0`` is the whole call."""
@@ -174,24 +188,12 @@ def _trace_spec_step(t0: float, t1: float, kind: str, n_verify: int,
 # The model runner hands the model host (numpy) copies of the step's row offsets
 # and positions: ``(query_start_loc [n_rows + 1], positions [n_tokens])``, for
 # the WHOLE step, in batch order. `_forward_paged` reads its rows' first
-# positions from them instead of from the device. A caller that runs a SUBSET
-# of the step's rows through `_forward_paged` (`_forward_spec`: the rows that
-# do not verify) must hand it that subset's host rows, sliced like its tensors.
-# Until M0 step 10 (2026-11-12) it handed the whole step's, and a prompt
-# admitted while other requests verified took another row's position as its
-# start.
-
-
-def slice_host_rows(host, qsl, rows, sub_qsl):
-    """The host rows of the sub-batch made of step rows ``rows`` (in that
-    order), or None when the step has none. ``qsl``: the step's row offsets;
-    ``sub_qsl``: the sub-batch's own offsets, built by the caller from the
-    same rows. Host-side only: no device read."""
-    if host is None:
-        return None
-    pos = host[1]
-    sub_pos = np.concatenate([pos[int(qsl[i]):int(qsl[i + 1])] for i in rows])
-    return np.asarray(sub_qsl, dtype=host[0].dtype), sub_pos
+# positions from them instead of from the device. `_forward_paged` always runs
+# the whole step, MTP rows of two positions included, so the host rows it reads
+# are always the whole step's. (Until 2026-11-30 an MTP step ran its rows that
+# did not verify as a sub-batch and sliced the host rows to match; until
+# 2026-11-12 it did not slice them, and a prompt admitted while other requests
+# verified took another row's position as its start.)
 
 
 def host_rows_for(host, qsl, n_tokens: int):
@@ -206,8 +208,8 @@ def host_rows_for(host, qsl, n_tokens: int):
             f"host rows describe another batch: {host[0].shape[0] - 1} rows, "
             f"{host[1].shape[0]} tokens, offsets {host[0].tolist()[:8]}; the "
             f"forward got {len(qsl) - 1} rows, {n_tokens} tokens, offsets "
-            f"{[int(v) for v in qsl][:8]}. A caller that runs a subset of the "
-            f"step's rows must slice the host rows too (`slice_host_rows`).")
+            f"{[int(v) for v in qsl][:8]}. The forward must be given the whole "
+            f"step the host rows describe.")
     return host
 
 
@@ -283,14 +285,27 @@ def context_batch_on() -> bool:
 _RAGGED_WARNED: set = set()
 
 
-def ragged_on() -> bool:
-    """``TND_V4_RAGGED=1`` with ``TND_V4_FEED_FUSED=1``. With the first flag alone
-    the route stays per kind and one warning says why."""
-    if os.environ.get("TND_V4_RAGGED", "1") != "1":
-        return False
+def ragged_off_by() -> str | None:
+    """The variable that switches the ragged forward off, as ``NAME='value'``, or None when
+    it is on. The one reading `ragged_on` and the EP start-up agreement share
+    (`GenerationModelRunner._agree_ep_start`), so they cannot drift."""
+    v = os.environ.get("TND_V4_RAGGED", "1")
+    if v != "1":
+        return f"TND_V4_RAGGED={v!r}"
     from tnd.kernels.v4_compress_prefill import feed_fused_on
-    if feed_fused_on():
+    if not feed_fused_on():
+        return f"TND_V4_FEED_FUSED={os.environ.get('TND_V4_FEED_FUSED')!r}"
+    return None
+
+
+def ragged_on() -> bool:
+    """``TND_V4_RAGGED=1`` with ``TND_V4_FEED_FUSED=1`` (`ragged_off_by`). With the first
+    flag alone the route stays per kind and one warning says why."""
+    why = ragged_off_by()
+    if why is None:
         return True
+    if why.startswith("TND_V4_RAGGED"):
+        return False
     if "feed" not in _RAGGED_WARNED:
         _RAGGED_WARNED.add("feed")
         logger.warning("TND_V4_RAGGED=1 is ignored: the ragged forward feeds every segment's "
@@ -299,21 +314,11 @@ def ragged_on() -> bool:
     return False
 
 
-def mtp_ragged_on() -> bool:
-    """``TND_V4_MTP_RAGGED=1``: a speculating (MTP) model runs a step that has verify
-    rows and prompt or later-chunk rows as ONE ragged forward, and lets its other
-    mixed steps take the ragged route too (phase G of
-    verify rows in the merged step). DEFAULT OFF: the merged MTP
-    step is written and CPU-tested only; turning it on in the served path is that
-    plan's phase L. Read once, when the model is built (`V4ForCausalLM.spec_ragged`)."""
-    return os.environ.get("TND_V4_MTP_RAGGED", "0") == "1"
-
-
 def _verify_spec_k(qsl, n_seqs: int, verify_rows) -> list:
     """Each row's draft count (``spec_k``) for a step whose verify rows are
     ``verify_rows``. A verify row is one confirmed token and K drafts; the V4
     verify path supports K = 1 only, so a verify row of any other length raises,
-    as `_forward_spec` does."""
+    as `_check_verify_row_lengths` does."""
     spec_k = [0] * n_seqs
     for i in verify_rows:
         n = int(qsl[i + 1]) - int(qsl[i])
@@ -324,6 +329,20 @@ def _verify_spec_k(qsl, n_seqs: int, verify_rows) -> list:
                 f"rows={verify_rows}")
         spec_k[i] = n - 1
     return spec_k
+
+
+def _check_verify_row_lengths(qsl, verify_rows) -> None:
+    """Raise unless every decode row of two positions of a step (`V4ForCausalLM.forward`)
+    has two tokens: the emitted one and K = 1 draft."""
+    for i in verify_rows:
+        if int(qsl[i + 1]) - int(qsl[i]) != 2:
+            raise ValueError(
+                f"verify row {i} has {int(qsl[i + 1]) - int(qsl[i])} tokens; the MTP "
+                f"verify step is two rows per sequence (K=1). query_start_loc="
+                f"{[int(v) for v in qsl]}, verify rows={verify_rows} -- a row that "
+                f"is not a K+1 decode step was flagged as verify (a stale "
+                f"is_spec_verify mask on a reused batch dict, or a prefill chunk "
+                f"of length K+1)")
 
 
 def _moved_rows(moved, rows) -> np.ndarray:
@@ -372,13 +391,26 @@ def _host_mask(spec_verify_mask, host=None):
 
 
 class _SpecCarry(NamedTuple):
-    """An async verify step's shift carry, as `_verify_paged` takes it
+    """An async verify step's shift carry, as `_decode_pairs` takes it
     (the async MTP reserve-for-accept fix-up). ``write``: write
     `_spec_shift` after the forward (every async verify step). ``rows``: None, or
     ``[B]`` int64 0 / 1 on the device, 1 for a verify row behind a verify frame,
     which `_shift_from_carry` moves before the forward."""
     write: bool
     rows: torch.Tensor | None
+
+
+def _carry_flags(host, verify_rows):
+    """The host flags of a step's verify rows: ``host`` is the runner's carry
+    (`V4ForCausalLM._spec_carry`, ``(write, row_shift_from_carry)``), ``verify_rows``
+    step rows or a slice. Returns int64 numpy, 1 for a row the device may move by
+    one, or None when there is no carry or no verify row is flagged. Host data only:
+    `spec_carry_host` hands the assembler's numpy array over before the forward."""
+    if host is None or host[1] is None:
+        return None
+    sel = verify_rows if isinstance(verify_rows, slice) else list(verify_rows)
+    f = np.asarray(host[1])[sel].astype(np.int64)
+    return f if f.any() else None
 
 
 class _Rows(NamedTuple):
@@ -424,18 +456,22 @@ class _SpecSegments:
     """The segments of a speculating model's ragged step, by kind (host lists of
     segment indices, in segment order; phase G):
 
-    * ``plain``: 1-token rows. The split step runs them as `_decode_paged(groups=1)`.
-    * ``verify``: rows with drafts (``spec_k > 0``). The split step runs them as the
-      verify step (`_verify_paged`).
+    * ``plain``: 1-token rows, a padded row's live row included (`_forward_ragged`
+      leaves its dead position out). The per-kind road runs a 1-token row as
+      `_decode_paged(groups=1)`.
+    * ``verify``: rows with drafts (``spec_k > 0``). The per-kind road runs them as the
+      verify step (`_decode_pairs`).
     * ``decode``: both, the decode region. Their compressor feed keeps the shadow
       rule (`RaggedDecodeRegion`).
     * ``seeded``: prompts and later chunks (several tokens, no drafts). The MTP
       block seeds each one's first draft (`_spec_seed`).
 
-    ``spec_slots``: the rows' draft-store slots as the caller passed them."""
+    ``spec_slots``: the rows' draft-store slots as the caller passed them.
+    ``orig``: None, or per flat row of the step its row in the caller's full result
+    (`out_rows`)."""
 
-    def __init__(self, segs, spec_k, spec_slots=None):
-        self.segs, self.spec_slots = segs, spec_slots
+    def __init__(self, segs, spec_k, spec_slots=None, orig=None):
+        self.segs, self.spec_slots, self.orig = segs, spec_slots, orig
         self.k = max(spec_k, default=0)
         by = {"verify": [], "plain": [], "seeded": []}
         for i, (lo, hi, _p) in enumerate(segs):
@@ -453,6 +489,55 @@ class _SpecSegments:
         step's logits: segment i at row i of the short result (`sampled_rows_only`),
         else at its last flat row -- `_out_last` per segment."""
         return [i if short else self.segs[i][1] - 1 for i in idx]
+
+    def out_rows(self, flat) -> list:
+        """The rows of the full ``[T, vocab]`` result that the step's flat rows
+        ``flat`` write: the same rows, or through ``orig`` when the ragged forward
+        left rows out (a padded row's dead position, `_forward_ragged`)."""
+        return list(flat) if self.orig is None else [self.orig[f] for f in flat]
+
+
+def _without_rows(arrays, qsl, dead):
+    """``(arrays, qsl, orig)`` of a step with the flat rows ``dead`` left out (a padded
+    row's dead second position, `V4ForCausalLM._forward_ragged`). ``arrays``: the
+    per-row tensors ``[T]``, each cut by one ``index_select`` on a host list;
+    ``qsl``: the host row offsets after the cut; ``orig``: per row left, its row in
+    the step as given. Host ints in, no device read. A sequence must keep a row."""
+    qsl = np.asarray([int(v) for v in qsl], np.int64)
+    gone = np.unique(np.asarray([int(r) for r in dead], np.int64))
+    keep = np.ones(int(qsl[-1]), bool)
+    keep[gone] = False
+    orig = np.flatnonzero(keep)
+    new = qsl - np.searchsorted(gone, qsl)          # each offset less the dead rows before it
+    empty = np.flatnonzero(new[1:] == new[:-1])
+    if empty.size:
+        i = int(empty[0])
+        raise ValueError(f"dead rows {gone.tolist()} leave sequence {i} (rows "
+                         f"{int(qsl[i])}..{int(qsl[i + 1]) - 1}) without a row")
+    idx = _host_ints(orig, arrays[0].device)
+    return tuple(a.index_select(0, idx) for a in arrays), new.tolist(), orig.tolist()
+
+
+class _MtpPart(NamedTuple):
+    """One kind of row's share of a ragged step's ONE MTP pass (`_mtp_one_pass`).
+
+    ``kind``: ``plain``, ``verify`` or ``seeded`` (`_SpecSegments`). ``flat``: host
+    list, the step's flat rows the MTP block runs on, in this part's order (a verify
+    part group-major, as `_decode_paged` lays it out). ``segs``: host list, each of
+    those rows' segment, whose block-table row it reads. ``next_ids`` ``[len(flat)]``:
+    the token after each row (the head's argmax for a decode row; the segment's next
+    token for a prompt or chunk row, the head's argmax at its last row). ``keep``
+    ``[k]``: device index into this part's rows, the rows whose draft is used. ``keys``
+    ``[k]``: their draft-store keys. ``groups``: 1 stores the draft and clears the
+    reject flag (`_store_drafts`, as `_spec_seed` does); 2 stores the draft only (the
+    accept decision set the flag)."""
+    kind: str
+    flat: list
+    segs: list
+    next_ids: torch.Tensor
+    keep: torch.Tensor
+    keys: torch.Tensor
+    groups: int
 
 
 def ragged_step_wanted(n_prompts: int, n_context: int, n_decode: int) -> bool:
@@ -1251,6 +1336,17 @@ def _check_sample_rows(sample_indices, want: int) -> None:
             f"{int(sample_indices.shape[0])} rows")
 
 
+def _pick_decode_rows(logits, B: int, nv: int, short: bool):
+    """The sampled rows of B two-position decode rows, interleaved ``[2B, V]``: the
+    first ``B - nv`` padded (their first row), the last ``nv`` verify rows (``short``:
+    their second row; compact: both). With no padded row, views."""
+    p = B - nv
+    v = logits.view(B, 2, -1)
+    if short:
+        return v[:, 1] if p == 0 else torch.cat([v[:p, 0], v[p:, 1]])
+    return logits if p == 0 else torch.cat([v[:p, 0], logits[2 * p:]])
+
+
 def _out_last(qsl, i: int, compact: bool) -> int:
     """Where request ``i``'s sampled row lands in a step's logits: row ``i`` of the
     compact result, else its last flat row ``qsl[i+1] - 1``."""
@@ -1408,15 +1504,28 @@ def lockstep_graph_shapes(bound: int, s_buckets=None) -> list:
 @contextlib.contextmanager
 def _pad_rows(model, pad):
     """Set ``_ep_pad_rows = pad`` on every EP MoE for the duration (a capture's
-    warmups and recording), restoring None after."""
-    moes = model._ep_moes() if pad is not None else []
+    warmups and recording), restoring None after.
+
+    With MTP under expert parallelism the MTP block's FFN exchanges too
+    (`V4ForCausalLM._ep_mtp_moe`). It pads to ``W_mtp = _decode_pad(pad)``, as the
+    MTP convoy step pads it (`_lockstep_mtp_step`), so a verify graph captured at
+    ``pad = 2 Bb`` holds the same two widths an eager verify forward at
+    ``T_group = 2 Bb`` uses (E4 of). Without an
+    exchanging MTP FFN (MTP off, one GPU) nothing changes."""
+    moes = list(model._ep_moes()) if pad is not None else []
+    mtp_of = getattr(model, "_ep_mtp_moe", None)
+    mtp = mtp_of() if (pad is not None and moes and callable(mtp_of)) else None
     for m in moes:
         m._ep_pad_rows = pad
+    if mtp is not None:
+        mtp._ep_pad_rows = model._decode_pad(pad)
     try:
         yield
     finally:
         for m in moes:
             m._ep_pad_rows = None
+        if mtp is not None:
+            mtp._ep_pad_rows = None
 
 
 def fi_warm_shapes(buckets, top_k: int, spec_active: bool, ep_world: int,
@@ -1445,7 +1554,8 @@ def fi_warm_shapes(buckets, top_k: int, spec_active: bool, ep_world: int,
     functional entry records its allocations in the capture's pool and has no
     workspace to exceed, so the caller passes ``bounded`` only for the wrapper.
     """
-    tokens = {int(b) for b in buckets}
+    base = {int(b) for b in buckets}
+    tokens = set(base)
     if spec_active:
         tokens |= {2 * t for t in tokens}
     shapes = {(t, int(top_k)) for t in tokens}
@@ -1455,11 +1565,17 @@ def fi_warm_shapes(buckets, top_k: int, spec_active: bool, ep_world: int,
         if bounded:
             too_wide = sorted(r for r in ep_rows if r > int(max_tokens))
             if too_wide:
+                t = too_wide[0] // (int(ep_world) * int(top_k))
+                # Under MTP a verify step runs two rows per sequence, so the packet of a
+                # bucket b is the packet of 2b tokens (pairs; MTP under EP, E3b of
+                #). Name that cause when it is the one.
+                why = (f"bucket {t // 2} doubled by MTP's verify rows (two rows per "
+                       f"sequence) = {t} tokens"
+                       if spec_active and t not in base else f"bucket {t}")
                 raise ValueError(
-                    f"EP packet of {too_wide[0]} rows (ep_world={ep_world} x bucket "
-                    f"{too_wide[0] // (int(ep_world) * int(top_k))} x top_k={top_k}) exceeds "
-                    f"TND_V4_MOE_FI_MAX_TOKENS={max_tokens}; raise it or shrink the "
-                    f"largest decode bucket")
+                    f"EP packet of {too_wide[0]} rows (ep_world={ep_world} x {why} x "
+                    f"top_k={top_k}) exceeds TND_V4_MOE_FI_MAX_TOKENS={max_tokens}; raise it "
+                    f"or shrink the largest decode bucket")
         shapes |= {(r, 1) for r in ep_rows}
     return sorted(shapes)
 
@@ -1549,7 +1665,7 @@ class V4ForCausalLM(nn.Module):
     # The async verify step's shift carry as the runner hands it
     # (`spec_carry_host`, model_runner.py): ``(write, row_shift_from_carry)``,
     # or None on every other step (the async MTP
-    # reserve-for-accept fix-up). Read by `_forward_spec` (`_verify_carry`).
+    # reserve-for-accept fix-up). Read by `_pairs_into` and `_verify_only_step` (`_verify_carry`).
     _spec_carry = None
     # A pure-decode step's block table may come with only the columns up to each row's
     # last block current (`model_runner.narrow_bt_on`): every decode reader here takes a
@@ -1565,7 +1681,7 @@ class V4ForCausalLM(nn.Module):
     # prompt-step transient the KV pool gives up. A caller that does not set it (tests,
     # benchmarks) gets the full layout. Under MTP every step takes the short result: a
     # verify request's row is its last (the draft row), the row the batch assembler
-    # names in ``sample_indices`` (`_forward_spec`, `_forward_merged_spec`). The accept
+    # names in ``sample_indices`` (`_pairs_into`, `_ragged_spec_rows`). The accept
     # decision never reads the result: it comes from `take_spec_accept`.
     supports_sampled_rows = True
     sampled_rows_only = False
@@ -1578,7 +1694,8 @@ class V4ForCausalLM(nn.Module):
     # `_forward_paged` reads it on every step, so a runner built without
     # `__init__` (the EP lockstep tests) must find None, not AttributeError.
     _chunk_graphs = None
-    # Selecting decode graphs (`TND_V4_SELECT_GRAPHS=1`): built by
+    # This model's decode graphs (`_SelectGraphs`): the non-selecting lane, plus the
+    # selecting lanes with `TND_V4_SELECT_GRAPHS=1`. Built by
     # `prepare_for_graph_capture`; every key captured at load
     # (`capture_select_graphs`), a key missed there on first use.
     _select_graphs = None
@@ -1586,8 +1703,6 @@ class V4ForCausalLM(nn.Module):
     # replays for its 1-token rows, captured with Mega MoE buffer P (`_make_select_graphs_p`)
     _select_graphs_p = None
     _mega_ctx = None
-    # TND_V4_MTP_RAGGED (`mtp_ragged_on`), read once in __init__; off by default
-    spec_ragged = False
     _mega_decode_rows = 0
     # The pinned host copy of the indexer lane's `select_faults`, queued behind
     # every selecting replay (`_queue_select_faults`); None until the first.
@@ -1607,7 +1722,7 @@ class V4ForCausalLM(nn.Module):
     # (`TND_V4_MTP=1`, `tnd.serve --mtp-speculative`) the model drafts for
     # itself: every step ends with the MTP block over its rows, and the draft
     # for each sequence's next step waits on the device (`_spec_draft`, indexed
-    # by the request's slot, `_spec_key`). The verify step is `_verify_paged`:
+    # by the request's slot, `_spec_key`). The verify step is `_decode_pairs`:
     # two rows per sequence -- the emitted token and the draft -- in ONE
     # forward of the stack, row group 0 restoring the compressor accumulators
     # when `_spec_reject[slot]` is set (the shadow rows of
@@ -1709,6 +1824,28 @@ class V4ForCausalLM(nn.Module):
         kmax = self.select_kmax_for(max_seq_len)
         return (kmax is not None and self._comps is not None and "index" in self._comps), kmax
 
+    def _decode_graph_kmax(self, max_seq_len: int):
+        """``(replay, kmax)``: the `_SelectGraphs` lane for a step of 1-token decode
+        rows whose longest context is ``max_seq_len``. Host-side, no sync.
+
+        ``0 < max_seq_len <= graph_ctx_limit``: the non-selecting lane (``kmax``
+        None). ``max_seq_len`` 0 means the caller gave no bound (`warm_decode_eager`,
+        the 1-token rows beside MTP rows in `_forward_paged`): no lane, the step runs
+        eagerly. A missing key would otherwise be captured on first use
+        (`_SelectGraphs.run`). With MTP on and pad mode (`mtp_skips_load_decode_graphs`:
+        one GPU, or EP with peers) the non-selecting lane is never captured
+        at load, and a 1-token row under the limit runs eagerly instead of
+        capturing one mid-serving. Past the limit: the selecting lane
+        `select_kmax_for` gives, which needs the indexer's lane bound."""
+        n = int(max_seq_len)
+        if n > 0 and self.plain_graph_ctx_ok(n):
+            # MTP off reads one attribute here; the layer walk runs only with MTP on
+            if self.spec_active and self.mtp_skips_load_decode_graphs():
+                return False, None
+            return True, None
+        kmax = self.select_kmax_for(n)
+        return (kmax is not None and self._comps is not None and "index" in self._comps), kmax
+
     def select_kmax_for(self, max_seq_len: int) -> int | None:
         """The indexer lane's static width for a captured SELECTING step, or
         None when the step must stay eager. Host-side, no sync.
@@ -1808,7 +1945,6 @@ class V4ForCausalLM(nn.Module):
         if max_seq_len is None:
             max_seq_len = int(v4_field(config, "max_position_embeddings", 4096))
         self._config = config
-        self.spec_ragged = mtp_ragged_on()
         self.stack = build_v4_stack(config, max_seq_len=max_seq_len, dtype=dtype,
                                     packed_experts=packed_experts)
         self.rope_seq_len = max_seq_len
@@ -2180,6 +2316,55 @@ class V4ForCausalLM(nn.Module):
         return [blk.ffn for blk in self.stack.blocks
                 if callable(getattr(blk.ffn, "ep_exchanges", None)) and blk.ffn.ep_exchanges()]
 
+    def _ep_mtp_moe(self):
+        """The MTP block's FFN when it exchanges tokens with peer ranks, else None.
+
+        Under expert parallelism the MTP block's 256 experts are split across the
+        ranks like a main layer's (design S), so each
+        MTP pass is one more exchange. It is not in `_ep_moes`: the main layers pad
+        to T_group, the MTP FFN to ``W_mtp`` (`_decode_pad`), and every caller of
+        `_ep_moes` keeps its meaning. The MTP convoy step (`_lockstep_mtp_step`), the
+        idle rank's dummy and the exchange ledger's plan (`ep_exchange_plan`) name it
+        here."""
+        mtp = getattr(self.stack, "mtp", None)
+        ffn = getattr(mtp, "ffn", None)
+        if callable(getattr(ffn, "ep_exchanges", None)) and ffn.ep_exchanges():
+            return ffn
+        return None
+
+    def _mtp_convoy_on(self) -> bool:
+        """Does this model run MTP convoy steps (`_lockstep_mtp_step`)? Only when MTP is
+        loaded AND pad mode is on for it: every decode row a pair (a verify row, or a
+        row without a draft padded to two positions), so every rank's step is one
+        forward with one MTP pass. Pad mode is the model's own predicate,
+        `mtp_skips_load_decode_graphs` (serve.py turns the assembler's pad mode on by it;
+        under EP its inputs are agreed at load, `GenerationModelRunner._agree_ep_start`). Since
+        the last E3b piece of the predicate holds under
+        expert parallelism with peers, so this is True there. False with MTP on only
+        with a TP group (refused by serve) or at EP world 1 (no convoy step runs there):
+        `_forward_paged_lockstep` and `ep_exchange_plan` then refuse, as before E3b."""
+        return bool(self.spec_active and self.mtp_skips_load_decode_graphs())
+
+    def _refuse_mtp_decode_round(self, T: int) -> None:
+        """Raise when this is a convoy step where no rank prefills, with MTP loaded, under
+        expert parallelism with peers, and the step holds rows (``T > 0``).
+
+        With pad mode every decode row is a pair and every pair is prefill-class, so every
+        convoy round with a real row has ``has_prefill`` set, and a round with no real row
+        anywhere is idle (``T_group`` 0, the C++ loop runs nothing). This round is not
+        reachable. If it were, `forward`'s decode-only shortcut would run it at this rank's
+        own width, and the exchange ledger has no plan for it (`ep_exchange_plan`
+        refuses). The agreement is the group's, so every rank meets this check in the
+        same step, the shortcut or `_lockstep_mtp_step`, and stops before any exchange."""
+        plan = self._ep_plan
+        if (plan is None or plan.has_prefill or int(T) <= 0 or not self.spec_active
+                or not self._ep_moes()):
+            return
+        raise RuntimeError(
+            f"EP lockstep: a convoy step of {int(T)} tokens where no rank prefills, with "
+            "MTP: under pad mode every round with a real row is prefill-class, so the "
+            "convoy and this rank disagree on the round (is pad mode on on every rank?)")
+
     def _decode_pad(self, T_pad: int) -> int:
         """The pad target of the 1-token forward of a convoy step that prefills.
 
@@ -2187,12 +2372,31 @@ class V4ForCausalLM(nn.Module):
         are the step's 1-token rows: at most `max_num_seqs` per rank, the
         scheduler's per-step sequence budget. The model runner gives the model
         that number through `set_spec_slot_space` before any forward
-        (`model_runner.py`), so it is the same on every rank. The forward pads
+        (`model_runner.py`). Under EP with peers the bound is the group's smallest
+        (`set_ep_pad_bound`, agreed at load by `GenerationModelRunner._agree_ep_start`),
+        so it is the same on every rank even when the ranks' own slot spaces differ;
+        the slot space itself (arrays, the slot check, Mega MoE's decode buffer) keeps
+        the rank's own value. The MTP convoy step pads the MTP FFN's exchange to it too
+        (``W_mtp``, `_lockstep_mtp_step`). The forward pads
         to min(T_pad, max_num_seqs) instead of the prefill-sized T_pad: on the
         SWE-bench contract each dispatch then carries 128 x top_k rows per peer
         instead of 2,176 x top_k. 0 (never told) keeps T_pad, as before."""
-        bound = int(self._spec_slot_space or 0)
+        bound = int(self._ep_pad_bound or self._spec_slot_space or 0)
         return min(int(T_pad), bound) if bound > 0 else int(T_pad)
+
+    #: The group's smallest request-slot count, the bound of every exchange pad
+    #: `_decode_pad` gives (`set_ep_pad_bound`); 0 until agreed (no EP peers: the rank's
+    #: own `_spec_slot_space` is the bound, as before).
+    _ep_pad_bound: int = 0
+
+    def set_ep_pad_bound(self, n: int) -> None:
+        """The EP group's smallest pre-load ``max_num_seqs``, agreed at load
+        (`GenerationModelRunner._agree_ep_start`), as the bound `_decode_pad` applies to an
+        exchange pad: ``W_mtp`` and the per-kind convoy route's 1-token forward. Only the
+        pad reads it. With the MTP block built, real rows never exceed it: the server caps
+        the engine's agreed ``max_num_seqs`` at it (`tnd.serve.cap_ep_max_num_seqs`), since
+        ``--max-num-seqs auto`` with no decode graph captured can come out above it."""
+        self._ep_pad_bound = int(n or 0)
 
     def _lockstep_pads(self, plan, moes) -> tuple:
         """``(T_pad, single_pad)`` of a convoy step on the per-kind lockstep route:
@@ -2225,15 +2429,32 @@ class V4ForCausalLM(nn.Module):
         * no rank prefills but this batch is not pure decode: the per-kind route
           with no multi-token forward, so the 1-token forward alone.
 
-        Refused under MTP: the MTP block's exchanges are not in the convoy's
-        agreement (`_forward_paged_lockstep` refuses it too)."""
+        Under MTP with pad mode on (`_mtp_convoy_on`) a step where the group
+        prefills is the MTP convoy step (`_lockstep_mtp_step`): ONE forward, whose
+        units are the main layers at T_group and then the MTP block's FFN at
+        ``W_mtp = _decode_pad(T_group)`` (`_ep_mtp_moe`), one pad per unit. Every
+        rank makes those, a pairs-only rank, a rank with a prompt row and an idle
+        rank alike. Refused under MTP otherwise: with pad mode off the MTP block's
+        exchanges are not in the convoy's agreement (`_forward_paged_lockstep`
+        refuses that step too), and a step where no rank prefills never reaches the
+        MTP convoy step (under pad mode every round with a real row is
+        prefill-class)."""
         moes = self._ep_moes()
         T = int(plan.tokens)
         if not moes:
             return (), [(1, T)]
         if self.spec_active:
-            _LEDGER.refuse("DeepSeek-V4 MTP under EP: its exchanges are not in the plan")
-            return None
+            if not self._mtp_convoy_on():
+                _LEDGER.refuse("DeepSeek-V4 MTP under EP: its exchanges are not in the plan")
+                return None
+            if not plan.has_prefill:
+                _LEDGER.refuse("DeepSeek-V4 MTP under EP: a convoy step where no rank "
+                               "prefills is not an MTP convoy step")
+                return None
+            mtp = self._ep_mtp_moe()
+            if mtp is None:
+                return moes, [(1, T)]
+            return [*moes, mtp], [(1, (T,) * len(moes) + (self._decode_pad(T),))]
         if lockstep_ragged_wanted(plan):
             return moes, [(1, T)]
         nt = int(batch.get("num_tokens", 0) or 0)
@@ -2311,17 +2532,21 @@ class V4ForCausalLM(nn.Module):
         LOCKSTEP_REFUSALS.record(why)
         if counts[why] == 1:
             g = self._select_graphs
-            have = sorted(k for k in g._graphs if k[0] == pad) if g is not None else []
+            have = (sorted((k for k in g._graphs if k[0] == pad), key=g.key_order)
+                    if g is not None else [])
             logger.info(
                 "V4 lockstep 1-token forward runs eagerly: %s (B=%d, pad=%d, slot space=%d, "
-                "max_seq_len=%d, block table %s %s, key=%s; keys captured at this pad: %s)",
+                "max_seq_len=%d, block table %s %s, key=%s; keys captured at this pad: %s; "
+                "EP pad bound %d)",
                 why, int(B), int(pad), int(self._spec_slot_space or 0), int(max_seq_len),
-                tuple(block_table.shape), block_table.dtype, key, have)
+                tuple(block_table.shape), block_table.dtype, key, have,
+                int(self._ep_pad_bound or 0))
         return None
 
     def _forward_paged_lockstep(self, moes, token_ids, positions, slot_mapping,
                                 block_table, qsl, n_seqs, dev, dtype, max_seq_len: int = 0,
-                                compact: bool = False):
+                                compact: bool = False, spec_slots=None, pairs=(), nv: int = 0,
+                                full: bool = False):
         """`_forward_paged` under the EP convoy: the same dispatches on every rank.
 
         `_forward_paged` runs one forward per prompt GROUP, one per context
@@ -2353,20 +2578,36 @@ class V4ForCausalLM(nn.Module):
         1). Every road heads the sampled row alone. The head runs after every MoE
         layer, so the result's shape differs between ranks while the dispatches
         do not; each rank samples its own rows.
+
+        UNDER MTP the step is the MTP convoy step (`_lockstep_mtp_step`): one forward
+        per rank, chosen by the rank's rows, with one MTP exchange. Only with pad mode
+        on (`_mtp_convoy_on`); with it off this raises, as it did before E3b.
+        ``spec_slots``, ``pairs``, ``nv`` and ``full`` are `_forward_paged`'s, for that
+        step; the per-kind and ragged roads below never see MTP.
         """
         from tnd._ep_runner import schedule
         self._check_select_faults()
         plan = self._ep_plan
-        if self.spec_active:
+        if self.spec_active and not self._mtp_convoy_on():
+            # A guard for an inconsistent start: under EP with peers the pad-mode
+            # predicate holds whenever MTP is loaded, except with a TP group beside it
+            # (which tnd.serve refuses), so a correctly started server never gets here.
             raise RuntimeError(
-                "EP lockstep does not cover MTP drafting: the MTP block adds "
-                "dispatches to some forwards and not others. Serve V4 under "
-                "expert parallelism without TND_V4_MTP.")
+                "EP lockstep does not cover MTP drafting with pad mode off: without "
+                "it the MTP block adds dispatches to some forwards and not others. The "
+                "model's pad-mode predicate (mtp_skips_load_decode_graphs) is False here "
+                "although MTP is loaded and the MoE layers exchange; a TP group is "
+                "attached, or the model was built outside tnd-serve.")
         T = int(token_ids.shape[0])
         if T != plan.tokens:
             raise RuntimeError(
                 f"EP lockstep: the batch carries {T} tokens but the convoy "
                 f"padded this step to {plan.tokens}")
+        if self.spec_active:
+            return self._lockstep_mtp_step(moes, token_ids, positions, slot_mapping,
+                                           block_table, qsl, n_seqs, dev, dtype, max_seq_len,
+                                           compact=compact, spec_slots=spec_slots,
+                                           pairs=pairs, nv=nv, full=full)
         if lockstep_ragged_wanted(plan):
             return self._lockstep_ragged(moes, token_ids, positions, slot_mapping,
                                          block_table, qsl, n_seqs, dev, dtype, max_seq_len,
@@ -2375,7 +2616,7 @@ class V4ForCausalLM(nn.Module):
         first = [0] * n_seqs
         multi_idx = [i for i in range(n_seqs) if lens[i] > 1]
         if multi_idx:
-            got = positions[[int(qsl[i]) for i in multi_idx]].tolist()
+            got = self._first_positions(positions, qsl, multi_idx)
             for i, p in zip(multi_idx, got):
                 first[i] = int(p)
         plan_rows = schedule(lens, first, plan, merge_context=context_batch_on())
@@ -2557,7 +2798,7 @@ class V4ForCausalLM(nn.Module):
                                               max_seq_len).to(out.dtype)
                 phase = "v4_lockstep_ragged_decode"
             else:
-                firsts = positions[[int(qsl[i]) for i in range(n_real)]].tolist()
+                firsts = self._first_positions(positions, qsl, range(n_real))
                 GRAPH_HITS.record("mixed", False, Tr, "lockstep_ragged")
                 # the step's shape (context bin, fill) and its device time,
                 # read on a later step: no sync (`merged_step_shape`)
@@ -2587,6 +2828,127 @@ class V4ForCausalLM(nn.Module):
         out[n_real if compact else Tr:].zero_()
         if _prof and phase is not None:
             STEP_PROFILE.record(phase, n_real, (STEP_PROFILE.now() - _t) * 1e3)
+        return out
+
+    def _first_positions(self, positions, qsl, rows) -> list:
+        """The first position of each step row in ``rows``, from the model runner's
+        host rows when it handed them over (`takes_host_rows`, `host_rows_for`), else
+        one device read (`.tolist()`), as `_forward_paged` reads them. Under the async
+        serve loop a device read waits for the previous step's kernels."""
+        idx = [int(qsl[i]) for i in rows]
+        host = host_rows_for(self._host_rows, qsl, int(positions.shape[0]))
+        if host is not None:
+            return [int(p) for p in np.asarray(host[1])[idx]]
+        return [int(p) for p in positions[idx].tolist()]
+
+    def _lockstep_mtp_step(self, moes, token_ids, positions, slot_mapping, block_table,
+                           qsl, n_seqs, dev, dtype, max_seq_len: int = 0,
+                           compact: bool = False, spec_slots=None, pairs=(), nv: int = 0,
+                           full: bool = False):
+        """THE MTP CONVOY STEP (E3b of): ONE forward per
+        rank, chosen by the kinds of this rank's real rows, never by their token count.
+        Reached from `_forward_paged_lockstep` only with pad mode on (`_mtp_convoy_on`),
+        after its checks; ``T == plan.tokens`` there.
+
+        Pad mode makes every decode row a PAIR: a verify row (``spec_k = 1``) or a
+        padded row (one token and a dead second position). ``pairs`` are the step rows
+        of two positions, padded rows first, the last ``nv`` verify (`forward`). Every
+        other real row is a prompt or chunk row, a one-token admission included (a
+        request admitted with one token is labelled prefill and is not padded).
+
+        * no real row: the dummy. Each main layer's `ep_dummy_dispatch` at T_group,
+          then the MTP FFN's at ``W_mtp``. Also on a round where every peer replays a
+          verify graph (E4): the replay makes the same 44 exchanges at the same two
+          widths, so the idle rank needs no graph of its own.
+        * only pairs: the verify forward (`_pairs_into` -> `_decode_pairs`) at the
+          group's width (``ep_tokens = T_group``). It replays the verify graph of
+          ``T_group / 2`` rows when this rank holds that key (E4, the EP replay rule of
+          `_decode_pairs`), else it runs eagerly; it never captures. The async shift
+          carry runs as on one GPU.
+        * any prompt or chunk row, one-token admissions included: one
+          `_forward_ragged` over every real row, its verify rows passed as ``spec``,
+          its padded rows' dead positions as ``dead``. A one-token admission is a
+          1-token segment of it (a ``plain`` segment, as on one GPU), not a separate
+          1-token forward.
+
+        Every main layer's exchange pads to T_group (``_ep_pad_rows``); the MTP FFN's
+        to ``W_mtp = _decode_pad(T_group)``, ``min(T_group, max_num_seqs)``: a pass
+        keeps one row per real sequence, at most ``max_num_seqs`` and at most
+        ``T_r <= T_group`` (`_ep_mtp_moe`). So every rank makes the main exchanges at
+        T_group, in layer order, then exactly one MTP exchange at ``W_mtp``, which is
+        what `ep_exchange_plan` gives the ledger. Under Mega MoE both pads choose the
+        buffer (`MegaLayer._pad`), so every rank picks the same one.
+
+        The convoy's pad rows (prompt-shaped, slot -1, after every real row) are left
+        out of every forward, and their outputs are zeros. The sampled rows are the
+        one-GPU roads': ``[n_seqs, vocab]`` with row i sequence i's sampled row (a
+        padded row's LIVE row, a verify row's draft row) in the short layout
+        (`sampled_rows_only`, not ``full``); else ``[T_group, vocab]`` by flat row, a
+        padded row's logits at its live row ``qsl[i]``, a verify row's at both. First
+        positions come from the runner's host rows (`_first_positions`)."""
+        plan = self._ep_plan
+        T = int(token_ids.shape[0])
+        self._refuse_mtp_decode_round(T)
+        n_real = n_seqs - len(plan.pad_rows)
+        if any(i in plan.pad_rows for i in range(n_real)):
+            raise RuntimeError("EP lockstep: a convoy pad row sits before a real row; "
+                               "the one-forward step needs the real rows first")
+        pairs = list(pairs)
+        if any(i >= n_real for i in pairs):
+            raise RuntimeError(f"EP lockstep: rows {pairs} of two positions reach past the "
+                               f"{n_real} real rows; a convoy pad row is never a pair")
+        # The ragged forward is the only one-forward road of a step with a prompt row. Under
+        # EP the ranks agree it at load and a server with it off stops there, on every rank
+        # (`GenerationModelRunner._agree_ep_start`, `tnd.config.mtp_under_ep_refusal`), so
+        # this raise is reached only by a caller past both (a test, a hand-built model);
+        # with the flag agreed, every rank raises here, before any exchange.
+        if not ragged_on():
+            raise RuntimeError(
+                "EP lockstep: the MTP convoy step needs the ragged forward, and "
+                f"TND_V4_RAGGED={os.environ.get('TND_V4_RAGGED', '1')!r} / "
+                f"TND_V4_FEED_FUSED={os.environ.get('TND_V4_FEED_FUSED', '1')!r} turn it "
+                "off; no other road keeps every rank at one MTP exchange per step")
+        Tr = int(qsl[n_real])
+        short = not full and (bool(compact) or bool(self.sampled_rows_only))
+        out = torch.empty(n_seqs if short else T, self.vocab_size, device=dev, dtype=dtype)
+        mtp = self._ep_mtp_moe()
+        units = [*moes, mtp] if mtp is not None else list(moes)
+        for m in moes:
+            m._ep_pad_rows = T
+        if mtp is not None:
+            mtp._ep_pad_rows = self._decode_pad(T)
+        qr = [int(qsl[i]) for i in range(n_real + 1)]
+        slots_r = None if spec_slots is None else spec_slots[:n_real]
+        step = (token_ids[:Tr], positions[:Tr], slot_mapping[:Tr], block_table[:n_real])
+        _prof = STEP_PROFILE.enabled
+        _t = STEP_PROFILE.now() if _prof else 0.0
+        try:
+            if n_real == 0:
+                for m in units:
+                    m.ep_dummy_dispatch()
+                if _prof:
+                    STEP_PROFILE.record("v4_lockstep_mtp_dummy", 0,
+                                        (STEP_PROFILE.now() - _t) * 1e3)
+            elif len(pairs) == n_real:
+                self._pairs_into(out, step, qr, pairs, nv, max_seq_len, slots_r, short,
+                                 _spec_mark() if _prof else None, ep_tokens=T)
+            else:
+                verify, padded = pairs[len(pairs) - nv:], pairs[:len(pairs) - nv]
+                firsts = self._first_positions(positions, qsl, range(n_real))
+                spec_k = _verify_spec_k(qr, n_real, verify) if verify else None
+                # counted as "mixed" like `_lockstep_ragged`'s step, also for a rank of
+                # prompt rows only or one-token admissions only
+                GRAPH_HITS.record("mixed", False, Tr, "lockstep_ragged")
+                self._forward_ragged(*step, qr, n_real, firsts, out, dev,
+                                     spec=(slots_r, spec_k), compact=short,
+                                     dead=[qr[i] + 1 for i in padded])
+                if pairs:
+                    self._last_verify_graph = self._last_decode_graph = False
+        finally:
+            for m in units:
+                m._ep_pad_rows = None
+        # past the real rows (the convoy's pads) the sampler reads zeros
+        out[n_real if short else Tr:].zero_()
         return out
 
     # ---- per-sequence state -------------------------------------------------
@@ -2941,7 +3303,7 @@ class V4ForCausalLM(nn.Module):
 
     def _replay_alone(self) -> None:
         """Before a captured replay on the overlap split's prefill side: wait for the
-        decode half's stream, where a selecting graph is replaying. TND assumes one
+        decode half's stream, where a decode graph of this model may be replaying. TND assumes one
         captured graph at a time (`v4_fi_sparse_decode._buffers`: every captured
         call shares one workspace set; `model_runner` STREAM CHOICE). A GPU-side
         wait: the host keeps enqueueing."""
@@ -3332,19 +3694,27 @@ class V4ForCausalLM(nn.Module):
             # The verify step's graphs. Captured at load once the decode warmup
             # has bound the arenas (`capture_verify_graphs`, M1c).
             self._verify_graphs = _VerifyGraphs(sorted({int(x) for x in buckets}))
-        if select_graphs_on() and self.supports_cuda_graph:
-            # Past the context limit: the same batch buckets, one graph per
-            # (batch, context bucket) -- all captured at load
-            # (`capture_select_graphs`).
+        if self.supports_cuda_graph:
+            # This model's own decode graphs, on the runner's batch buckets: the
+            # non-selecting lane (contexts up to the limit) always, and with
+            # `TND_V4_SELECT_GRAPHS` on one selecting lane per context bucket past
+            # the limit. All captured at load (`capture_select_graphs`), except when
+            # `mtp_skips_load_decode_graphs` holds (MTP on, no TP group; one GPU or EP
+            # with peers): none at load (one GPU: a key on first use).
             self._select_graphs = _SelectGraphs(buckets)
-            logger.info("V4 selecting decode graphs on: batch buckets %s, context buckets %s",
-                        self._select_graphs.buckets, select_ctx_buckets())
+            logger.info("V4 decode graphs on: batch buckets %s, the non-selecting lane, "
+                        "selecting context buckets %s", self._select_graphs.buckets,
+                        list(select_ctx_buckets()) or "none (TND_V4_SELECT_GRAPHS=0)")
+        if select_graphs_on() and self.supports_cuda_graph:
             self._select_graphs_p = self._make_select_graphs_p(buckets)
         kernel = moe_kernel_name()
+        if self._warm_sm12x_if_chosen(buckets, kernel):
+            return
         if kernel not in ("fi", "trtllm"):
             return
-        # TND_V4_FFN=mega frees the converted layers' TRT-LLM experts; only a layer
-        # that kept them (the MTP block) has anything to tune
+        # TND_V4_FFN=mega frees the converted layers' TRT-LLM experts. Since M1d the MTP
+        # block converts with the main layers, so with Mega MoE on no layer keeps them and
+        # this finds none and returns (CPU only, not run on a GPU, branch not on develop)
         mtp = getattr(self.stack, "mtp", None)
         moe = next((getattr(b, "ffn", None)
                     for b in list(self.stack.blocks) + ([mtp] if mtp is not None else [])
@@ -3399,6 +3769,48 @@ class V4ForCausalLM(nn.Module):
         logger.info("V4 fused-MoE warm: %d shapes in %.1f s%s", len(shapes),
                     time.perf_counter() - t_all,
                     ("; shapes over 2 s: " + ", ".join(slow)) if slow else "")
+
+    def _warm_sm12x_if_chosen(self, buckets, kernel: str) -> bool:
+        """`_warm_fi_sm12x` when the experts' route is `fi-sm12x`, and only then; True when it ran."""
+        if kernel != "fi-sm12x":
+            return False
+        self._warm_fi_sm12x(buckets)
+        return True
+
+    def _warm_fi_sm12x(self, buckets) -> None:
+        """Before any capture, for FlashInfer's sm_120 expert GEMM (`fi-sm12x`): every
+        layer's scale grids go to the kernel's layout (`_fi_sm12x_scales`, refused inside a
+        capture), then one layer runs each decode shape eagerly so the CuTe DSL compiles
+        every tile those shapes pick (`select_tile` keys on rows per expert) here and not
+        inside a capture. The shapes are `fi_warm_shapes`' (the same rule as `fi`)."""
+        from tnd.models.deepseek_v4 import v4_field
+        mtp = getattr(self.stack, "mtp", None)
+        stacks = [getattr(getattr(b, "ffn", None), "experts_stacked", None)
+                  for b in list(self.stack.blocks) + ([mtp] if mtp is not None else [])]
+        stacks = [se for se in stacks if se is not None and se.w13_packed.is_cuda]
+        if not stacks:
+            return
+        for se in stacks:
+            se._fi_sm12x_scales()
+        moe = next(b.ffn for b in list(self.stack.blocks) + ([mtp] if mtp is not None else [])
+                   if getattr(getattr(b, "ffn", None), "experts_stacked", None) is stacks[0])
+        top_k = int(v4_field(self._config, "num_experts_per_tok", 6) or 6)
+        ep_attached = getattr(moe, "_ep_dispatcher", None) is not None
+        ep_world = int(getattr(moe, "ep_world", 1)) if ep_attached else 1
+        from tnd.models.deepseek_v4_stacked_experts import _FI_MAX_TOKENS
+        shapes = fi_warm_shapes(buckets, top_k, self.spec_active, ep_world, _FI_MAX_TOKENS,
+                                ep_attached=ep_attached, bounded=False)
+        se = stacks[0]
+        t0 = time.perf_counter()
+        for rows, k in shapes:
+            x = torch.zeros(rows, se.dim, dtype=torch.bfloat16, device=se.w13_packed.device)
+            ids = (torch.arange(rows * k, device=x.device) % se.n_experts).view(rows, k)
+            wts = torch.full((rows, k), 1.0 / k, device=x.device)
+            se.forward(x, ids.to(torch.int32), wts)
+        torch.cuda.synchronize()
+        logger.info("V4 fi-sm12x warm before capture: %d layers' scales in FlashInfer's layout; "
+                    "%d shapes %s in %.1f s", len(stacks), len(shapes), shapes,
+                    time.perf_counter() - t0)
 
     def unbind_kv_cache(self) -> None:
         """Forget the arenas and graphs bound to the runner's current KV cache, so
@@ -3480,6 +3892,14 @@ class V4ForCausalLM(nn.Module):
             why = "the arenas are not bound yet (no forward has run)"
         elif self._bt_like is None:
             why = "no forward with a block table has run yet"
+        elif self.spec_active and self._ep_moes():
+            # E3b of, §2.4 row 33: under EP every
+            # prompt-bearing MTP step is one eager ragged forward (`_lockstep_mtp_step`), so
+            # no prefill or chunk graph would replay, and each recording would hold the MTP
+            # FFN's exchange at the recording's own width, not at W_mtp.
+            why = ("MTP under expert parallelism: every prompt-bearing convoy step is one "
+                   "eager ragged forward (the MTP convoy step), so no prefill or chunk graph "
+                   "would replay")
         if why is not None:
             logger.warning("V4 prefill graphs NOT captured: %s; prefill runs eager", why)
             return
@@ -3553,25 +3973,46 @@ class V4ForCausalLM(nn.Module):
         for the decode rows, so every dense GEMM, router and MoE launch runs
         twice and each MoE layer reads its experts twice.
 
-        Refused (the split stays): MTP speculation, expert parallelism (the
-        convoy plans its own forwards), no ragged forward (`ragged_on`), and a
-        prefill part too small to keep the GPU busy (`merged_step_wanted`)."""
-        if self.spec_active or self._ep_plan is not None or self._ep_moes():
+        Under MTP the rule is the same. Its decode rows have two positions each,
+        so the prefill part is the step's tokens past the decode region's
+        (`num_decode_tokens`), not past one token per decode row.
+
+        Refused (the split stays): expert parallelism (the convoy plans its own
+        forwards), no ragged forward (`ragged_on`), and a prefill part too small to
+        keep the GPU busy (`merged_step_wanted`)."""
+        if self._ep_plan is not None or self._ep_moes():
             return False
         nt, nd = int(batch.get("num_tokens", 0)), int(batch.get("num_decodes", 0))
+        if int(batch.get("num_spec_rows", 0) or 0):
+            nd = int(batch.get("num_decode_tokens", nd))
         return ragged_on() and merged_step_wanted(nt - nd)
 
     def mixed_route_free(self, batch: dict) -> bool:
         """May the runner's chooser (`tnd.mixed_route`) send this mixed step either way?
-        No under MTP speculation or expert parallelism: those keep the rule of
-        `merges_mixed_step` (the convoy plans its own forwards; MTP's verify rows are
-        measured with the split refused)."""
-        return not (self.spec_active or self._ep_plan is not None or self._ep_moes())
+        No under expert parallelism: the convoy plans its own forwards.
+
+        Under MTP yes, as with MTP off. The load-time price builds its decode rows as
+        MTP pairs when this model serves pairs (`mtp_skips_load_decode_graphs`, the
+        assembler's pad mode), so it times the decode half a served step runs."""
+        return not (self._ep_plan is not None or self._ep_moes())
+
+    def verify_capture_missing(self, rows: int, max_seq_len: int):
+        """The `_VerifyGraphs` key a step of ``rows`` MTP pairs at ``max_seq_len`` would
+        capture on first use (`_VerifyGraphs.run`), or None when it replays a graph captured
+        at load or runs eagerly. Host-side. The load-time mixed-route price asks it: a dummy
+        step must not capture a graph the KV pool was not sized for."""
+        g = getattr(self, "_verify_graphs", None)
+        bb = g.bucket_for(int(rows)) if g is not None else None
+        if bb is None:
+            return None
+        replay, kmax = self._verify_graph_kmax(int(max_seq_len))
+        key = (int(bb), None if kmax is None else int(kmax))
+        return key if replay and key not in g._graphs else None
 
     def register_graph_families(self, host) -> None:
         """Register this model's graph families with the C++ graph planner
-        (`tnd.graph_family.PlannerHost`): one per selecting decode lane width
-        (`_SelectGraphs.register`), one per chunk context bucket
+        (`tnd.graph_family.PlannerHost`): one per decode lane width, the
+        non-selecting lane included (`_SelectGraphs.register`), one per chunk context bucket
         (`_ChunkGraphSet.register`) and, under MTP, one per verify lane width
         (`_VerifyGraphs.register`). The model keeps only its shapes, captures
         and replays; the planner decides which recordings each step replays, and
@@ -3583,7 +4024,9 @@ class V4ForCausalLM(nn.Module):
 
         A family the load-time captures already registered (``host`` passed to
         `capture_select_graphs` / `capture_prefill_graphs`, `graph_family.capture_at_load`)
-        is not registered twice."""
+        is not registered twice. Under EP with MTP the verify families register too
+        (E4 of), unpriced; serving replays them by the EP
+        replay rule, not by a plan."""
         g = self._select_graphs
         if g is not None and g._graphs and not g.lanes:
             g.register(self, host)
@@ -3594,7 +4037,13 @@ class V4ForCausalLM(nn.Module):
         # It fails closed on its own: a raise here leaves the verify steps on the
         # smallest-bucket rule and the planner still starts for the families above
         # (2026-11-22: one raise here turned the planner off for every family).
-        # Safe per rank: MTP does not run under EP, so no other rank must agree.
+        # Under EP (E4 of) the keys were captured on every
+        # rank in one agreed order and a key lost on any rank was dropped on all
+        # (`_VerifyGraphs.capture_agreed`), so every rank registers the same families.
+        # They are bookkeeping there: rank 0's convoy plan has no verify part
+        # (`GraphPlanner::convoy_plan`), and `_decode_pairs` replays by the EP rule
+        # (`_ep_verify_key`), never by a plan. No price was measured under EP, so the
+        # recordings are unpriced.
         vg = getattr(self, "_verify_graphs", None)
         if vg is not None and vg._graphs and not vg.families:
             try:
@@ -3604,12 +4053,81 @@ class V4ForCausalLM(nn.Module):
                                "(%s: %s); verify steps keep the smallest-bucket rule",
                                type(e).__name__, e)
 
+    def mtp_skips_load_decode_graphs(self) -> bool:
+        """Does this model serve MTP PAIRS, every decode row two positions? MTP is on, no
+        TP group is attached, and either no MoE layer has an EP dispatcher attached or the
+        layers exchange with peer ranks (`_ep_moes`, EP world above 1).
+
+        When it holds, pad mode is on (serve.py, llm.py: the C++ assembler pads a decode
+        row without a draft to two positions), and this model's own decode graphs
+        (`capture_select_graphs`, both the non-selecting lane and the selecting lanes) are
+        not captured at load: under MTP with pad mode no 1-token decode row is left to
+        replay them.
+
+        * One GPU: a 1-token row past `graph_ctx_limit` (none in pad mode) would capture
+          its selecting key on first use.
+        * Expert parallelism with peers (E3b of): every
+          decode row is a pair, so every round with a real row is an MTP convoy step
+          (`_lockstep_mtp_step`). No selecting key is captured on first use there either:
+          `_decode_rows` replays one under EP only with MTP off (`_ep_replay_ok`), and a
+          pair never captures under EP (`_decode_pairs` replays only keys captured at
+          load, by the EP replay rule of E4, else runs eagerly).
+        * EP world 1 (a dispatcher attached, no peer: `_ep_moes` is empty): False, as
+          before E3b. The convoy is not attached there by default, the step takes the
+          one-GPU paths, and the decode family captures at load as with MTP off.
+        * A TP group: False (TP refuses speculation, `tnd.serve`).
+
+        The runner attaches the dispatcher (`maybe_attach_ep_dispatcher`) and the TP group
+        (`attach_tp_group`) before any graph capture, so the answer is final by then."""
+        if not self.spec_active or getattr(self, "_tp_group", None) is not None:
+            return False
+        if not any(getattr(getattr(b, "ffn", None), "_ep_dispatcher", None) is not None
+                   for b in self.stack.blocks):
+            return True
+        return bool(self._ep_moes())
+
+    def plain_decode_graphs_skip(self) -> str | None:
+        """Why the model runner records none of its own decode graphs (`CUDAGraphRunner`,
+        one per batch bucket) for this model, or None when it records them.
+
+        Whenever this model can capture (`supports_cuda_graph`) it records its own:
+        `_SelectGraphs` holds a non-selecting lane (contexts up to `graph_ctx_limit`) on
+        the same batch buckets, captured by `capture_select_graphs`. A decode step reaches
+        it through the eager forward (`_decode_rows`). Those graphs hold the forward
+        only, so the model runner samples outside them. When the model cannot capture,
+        the model runner builds no graph runner, so nothing is recorded either way.
+
+        With MTP on and pad mode (`mtp_skips_load_decode_graphs`) the
+        non-selecting lane is not captured at load either. The model runner runs one eager
+        forward instead (`warm_decode_eager`): it binds the arenas that
+        `capture_prefill_graphs`, `capture_select_graphs` and `capture_verify_graphs` need."""
+        if not self.supports_cuda_graph:
+            return None
+        if self.mtp_skips_load_decode_graphs():
+            return ("DeepSeek-V4 records its own decode graphs (the non-selecting lane of "
+                    "its decode family); with MTP on and pad mode (no TP group; one GPU or "
+                    "EP with peers) it does not capture them, and a 1-token row runs "
+                    "eagerly (0 of 88,186 "
+                    "decode-only steps "
+                    "held a 1-token row on K = 1 traffic, 1x B300, 2026-11-27, "
+                    "results/vast_b300_2026-11-27_agent_sessions_c30_mtp)")
+        return ("DeepSeek-V4 records its own decode graphs (the non-selecting lane of its "
+                "decode family, captured at load by capture_select_graphs); the sampler "
+                "runs outside them")
+
     def decode_lane_families(self, cols: int, block_size: int) -> int:
-        """How many selecting lane widths `select_graph_keys` captures for a block table of
-        ``cols`` blocks: each captures every decode batch bucket, so the model runner prices
-        an added bucket at ``1 + this`` graphs (`tnd.cuda_graph.decode_graph_buckets`). 0 when
-        the family is off or the model cannot capture. Host arithmetic only."""
+        """How many selecting lane widths `select_graph_keys` captures at load for a block
+        table of ``cols`` blocks: each captures every decode batch bucket. The model runner
+        prices an added bucket at ``1 + this`` graphs (`tnd.cuda_graph.decode_graph_buckets`,
+        which uses it only in its reason line, under the EP convoy); the ``1`` is the
+        non-selecting lane, which takes the place of the runner's own decode graphs. 0 when
+        the selecting family is off, the model cannot capture, or
+        `mtp_skips_load_decode_graphs` holds: there `capture_select_graphs` captures nothing
+        at load (one GPU: a key on first use; EP with peers, MTP: none at all). Host
+        arithmetic only."""
         if not (select_graphs_on() and self.supports_cuda_graph):
+            return 0
+        if self.mtp_skips_load_decode_graphs():
             return 0
         max_ctx = int(cols) * int(block_size)
         n = 0
@@ -3622,33 +4140,63 @@ class V4ForCausalLM(nn.Module):
         return n
 
     def captured_decode_buckets(self) -> list:
-        """The batch buckets each selecting lane width captured at load, one sorted list per
-        lane width (`capture_select_graphs`); [] before the captures or with the family off.
-        The serve path intersects them with the model runner's own decode buckets for the EP
-        convoy's bucket list (`tnd.cuda_graph.convoy_bucket_export`)."""
+        """The batch buckets each lane width of this model's decode family captured, one
+        sorted list per lane width, the non-selecting lane first (`capture_select_graphs`);
+        [] before the captures or without the family. The serve path intersects them with
+        the model runner's own decode buckets (none for this model) for the EP convoy's
+        bucket list (`tnd.cuda_graph.convoy_bucket_export`)."""
         g = self._select_graphs
         if g is None or not g._graphs:
             return []
         per_lane: dict = {}
         for key in g._graphs:
-            per_lane.setdefault(int(key[1]), set()).add(int(key[0]))
-        return [sorted(v) for _, v in sorted(per_lane.items())]
+            per_lane.setdefault(key[1], set()).add(int(key[0]))
+        return [sorted(per_lane[k]) for k in sorted(per_lane, key=_lane_rank)]
+
+    def plain_decode_buckets(self) -> list:
+        """The batch buckets the non-selecting lane holds now, ascending: the decode
+        graphs that serve contexts up to `graph_ctx_limit`, in place of the model
+        runner's own. [] before the captures, without the family, or when none
+        captured. Host only."""
+        g = self._select_graphs
+        if g is None:
+            return []
+        return sorted({int(k[0]) for k in g._graphs if k[1] is None})
+
+    def plain_decode_pad_prices(self) -> dict:
+        """``{batch bucket: ms}``: the all-dummy-row replay price of each non-selecting
+        lane graph measured at load (`_SelectGraphs.measure`, or the planner's load
+        capture), the counterpart of `CUDAGraphRunner.measure_replay_costs`. {} when
+        none was measured."""
+        g = self._select_graphs
+        if g is None:
+            return {}
+        out: dict = {}
+        for w, pts in g.points.items():
+            if w[0] is None:
+                out.update({int(b): float(ms) for b, ms in pts.get("pad", {}).items()})
+        return out
 
     def select_graph_keys(self, cols: int, block_size: int) -> list:
         """The ``(batch bucket, lane width)`` pairs a decode step can need when its
         block table has ``cols`` blocks of ``block_size`` tokens, largest first.
 
-        Lane widths come from the context buckets past `graph_ctx_limit`
+        First the non-selecting lane (``None``, contexts up to `graph_ctx_limit`)
+        at every batch bucket, then for each batch bucket the selecting lane
+        widths, widest first. The non-selecting lane comes first because it
+        replaces the model runner's decode graphs, which were recorded first: the
+        most-used decode lane gets the room first. The selecting widths come from the context buckets past `graph_ctx_limit`
         (`select_kmax_for` picks the smallest bucket >= the context), up to the
         first bucket that holds ``cols * block_size`` tokens: a wider one is
-        unreachable. Pure arithmetic over static values, so every EP rank
-        computes the same list in the same order."""
+        unreachable. None of them with `TND_V4_SELECT_GRAPHS=0`. Pure arithmetic
+        over static values, so every EP rank computes the same list in the same
+        order."""
         g = self._select_graphs
         if g is None:
             return []
-        widths = self._select_lane_widths(cols, block_size)
-        return [(Bb, w) for Bb in sorted(g.buckets, reverse=True)
-                for w in sorted(widths, reverse=True)]
+        widths = sorted(self._select_lane_widths(cols, block_size), reverse=True)
+        bbs = sorted(g.buckets, reverse=True)
+        return [(Bb, None) for Bb in bbs] + [(Bb, w) for Bb in bbs for w in widths]
 
     def _select_lane_widths(self, cols: int, block_size: int) -> list:
         """The indexer lane widths a selecting step can need with a block table of
@@ -3682,6 +4230,40 @@ class V4ForCausalLM(nn.Module):
             widths += sorted(self._select_lane_widths(cols, block_size), reverse=True)
         return [(Bb, w) for Bb in sorted(g.buckets, reverse=True) for w in widths]
 
+    def _ep_load_exchange(self):
+        """The EP dispatcher's byte all-to-all for load-time agreements
+        (`tnd._ep_load_agree.load_exchange`), or None without a peer."""
+        from tnd._ep_load_agree import load_exchange
+        moes = self._ep_moes()
+        return load_exchange(getattr(moes[0], "_ep_dispatcher", None)) if moes else None
+
+    def _agreed_verify_keys(self, cols: int, block_size: int, exchange) -> list:
+        """`verify_graph_keys`, made the same list in the same order on every EP rank:
+        the buckets every rank holds (`agree_buckets`), and the selecting lane widths
+        every rank reaches (the shortest list: each rank's widths are a prefix of one
+        ladder, `_select_lane_widths`, cut where its block table ends). Without
+        ``exchange`` (no peer) this rank's own list. Two small collectives."""
+        g = self._verify_graphs
+        mine = self.verify_graph_keys(cols, block_size)
+        if exchange is None or g is None:
+            return mine
+        from tnd import _ep_load_agree as la
+        dev = self.stack.lm_head.weight.device
+        buckets = la.agree_buckets(exchange, sorted({int(b) for b in g.buckets}), dev)
+        widths = sorted({int(w) for _, w in mine if w is not None})
+        n = la.agree_min(exchange, len(widths), dev)
+        lanes = [None] + sorted(widths[:n], reverse=True)
+        return [(Bb, w) for Bb in sorted(buckets, reverse=True) for w in lanes]
+
+    def captured_verify_widths(self) -> list:
+        """The convoy widths (``2 Bb`` tokens) the verify graphs captured, one sorted list
+        per lane width (`_VerifyGraphs.token_widths`); [] without them. Under expert
+        parallelism with MTP the serve path hands them to the convoy as its bucket list
+        (`tnd.serve.export_convoy_buckets`), so ``T_group`` rounds to a width every rank
+        can replay at ``T_group / 2`` rows."""
+        g = getattr(self, "_verify_graphs", None)
+        return g.token_widths() if g is not None and g._graphs else []
+
     def _arenas_bound(self) -> bool:
         """Have the window, the compressors and the trash block been bound to the
         KV cache (the first forward does it, `_window`)?"""
@@ -3690,9 +4272,11 @@ class V4ForCausalLM(nn.Module):
         return all(v is not None for v in bound) and bool(bound[1])
 
     def _verify_capture_refusal(self) -> str | None:
-        """Why the MTP verify graphs cannot be captured at load, or None."""
-        if self._ep_moes():
-            return "expert parallelism (it refuses MTP)"
+        """Why the MTP verify graphs cannot be captured at load, or None. Expert
+        parallelism is no reason since E4 of the keys are
+        captured on every rank in one agreed order, with the MTP exchange inside
+        (`capture_verify_graphs`). The reasons left read this rank's own state; under EP
+        `capture_verify_graphs` agrees them, so every rank captures or none does."""
         if not self._arenas_bound():
             return "the arenas are not bound yet (no forward has run)"
         if getattr(self, "_bt_like", None) is None:
@@ -3719,18 +4303,79 @@ class V4ForCausalLM(nn.Module):
         startup memory probe (`GenerationModelRunner._measure_memory`) runs
         this on the probe pool too, so the graphs' memory is in the reserve the
         pool is sized against. The lazy capture in `_VerifyGraphs.run` stays as
-        a safety net. Without MTP there is no `_VerifyGraphs` and this returns."""
+        a safety net. Without MTP there is no `_VerifyGraphs` and this returns.
+
+        Under expert parallelism with peers and MTP on, the first agreement runs even on a
+        rank without `_VerifyGraphs` (``TND_V4_VERIFY_GRAPH=0`` on that rank alone): that
+        rank answers "cannot capture", so every rank captures or none does, and no rank
+        waits in the agreement for a peer that returned. A failure that leaves the agreed
+        sequence part-way stops the start (`tnd._ep_load_agree.LoadSequenceBroken`,
+        `_VerifyGraphs.capture_agreed`)."""
         g = getattr(self, "_verify_graphs", None)
-        if g is None:
+        mtp_on = g is not None or bool(getattr(self, "spec_active", False))
+        ep = bool(self._ep_moes()) if mtp_on else False
+        if g is None and not ep:
             return
-        why = self._verify_capture_refusal()
+        exchange = self._ep_load_exchange() if ep else None
+        if g is None and exchange is None:
+            return
+        if exchange is None:
+            self._capture_verify_graphs_local(g, host)
+            return
+        from tnd import _ep_load_agree as la
+        try:
+            self._capture_verify_graphs_agreed(g, exchange)
+        except la.LoadSequenceBroken:
+            raise
+        except Exception as e:
+            # This rank leaves the agreed sequence here; its peers would pair their next
+            # collective with something else. Stop the start (`capture_model_owned_graphs`).
+            raise la.LoadSequenceBroken(
+                "V4 verify graphs under expert parallelism: this rank left the load-time "
+                f"agreement part-way ({type(e).__name__}: {e})"[:400]) from e
+
+    def _capture_verify_graphs_agreed(self, g, exchange) -> None:
+        """`capture_verify_graphs` under expert parallelism with peers. E4 of
+        one agreed refusal, one agreed key list, then each
+        key agreed (`_VerifyGraphs.capture_agreed`), no price replays (a timed replay is a
+        collective whose retry count differs between ranks,
+        `_LaneFamily.capture_at_load`). The startup memory probe runs this too (no host),
+        so the graphs' memory is in the reserve the pool is sized against, as on one GPU.
+        ``g`` None (this rank has no verify graphs): it refuses at the first agreement."""
+        from tnd import _ep_load_agree as la
+        why = ("TND_V4_VERIFY_GRAPH is off on this rank" if g is None
+               else self._verify_capture_refusal())
+        # Every rank must capture or none: a capture's warm-ups exchange.
+        dev = self.stack.lm_head.weight.device
+        if not la.agree_all_ok(exchange, why is None, dev) and why is None:
+            why = "a peer rank cannot capture them (its reason is in its own log)"
         if why is not None:
-            logger.warning("[TND-MTP-GRAPH] V4 verify graphs NOT captured at load: %s; each key is "
-                           "captured on first use", why)
+            logger.warning("[TND-MTP-GRAPH] V4 verify graphs NOT captured at load: %s; under "
+                           "expert parallelism every verify step runs eagerly", why)
             return
         cols, bt_dtype = self._bt_like
-        keys = self.verify_graph_keys(cols, self._win.block_size)
+        like = torch.empty((1, cols), dtype=bt_dtype, device=dev)
+        keys = self._agreed_verify_keys(cols, self._win.block_size, exchange)
+        g.capture_agreed(self, keys, like, exchange)
+
+    def _capture_verify_graphs_local(self, g, host) -> None:
+        """`capture_verify_graphs` with no peer to agree with: one GPU, or an EP rig of one
+        rank (loopback tests). Unchanged from before E4's fixes."""
+        why = self._verify_capture_refusal()
+        if why is not None:
+            logger.warning("[TND-MTP-GRAPH] V4 verify graphs NOT captured at load: %s; %s", why,
+                           "under expert parallelism every verify step runs eagerly"
+                           if self._ep_moes() else "each key is captured on first use")
+            return
+        cols, bt_dtype = self._bt_like
         like = torch.empty((1, cols), dtype=bt_dtype, device=self.stack.lm_head.weight.device)
+        if self._ep_moes():
+            # an EP rig with no peer to agree with (loopback tests): one rank, one order,
+            # no price replays
+            keys = self._agreed_verify_keys(cols, self._win.block_size, None)
+            g.capture_all(self, keys, like)
+            return
+        keys = self.verify_graph_keys(cols, self._win.block_size)
         g.capture_all(self, keys, like)
         if host is not None:
             g.measure(self)
@@ -3740,7 +4385,9 @@ class V4ForCausalLM(nn.Module):
                 torch.cuda.empty_cache()
 
     def capture_select_graphs(self, host=None) -> None:
-        """Capture every selecting decode graph now, at load.
+        """Capture every key of this model's decode family now, at load: the
+        non-selecting lane (``None``: contexts up to `graph_ctx_limit`, in place of
+        the model runner's own decode graphs) and each selecting lane width.
 
         ``host``: the graph planner (`tnd.graph_family.PlannerHost`, not started).
         Each lane width is then a planner family whose batch buckets record one by
@@ -3758,36 +4405,73 @@ class V4ForCausalLM(nn.Module):
         keys under EP (`_ep_replay_ok`). On one GPU a key captured on first use
         stalls the whole server for its warm-ups and capture (at least 13 times
         in a c64 contract cell, 2026-10-13), so one GPU captures here too and the
-        lazy capture in `_SelectGraphs.run` stays only as a safety net."""
+        lazy capture in `_SelectGraphs.run` stays only as a safety net.
+
+        With MTP on and pad mode (`mtp_skips_load_decode_graphs`: no TP group; no EP
+        dispatcher, or one that exchanges with peers) this captures nothing. Under MTP a
+        decode row that holds a draft runs the verify step (`_VerifyGraphs`, which
+        has its own selecting keys), so this family serves only 1-token rows (none in
+        pad mode), and on K = 1 traffic 0 of 88,186 decode-only steps held one (four dummy-model
+        runs). Its load capture cost 56 graphs, 23.4 s in the serving pass plus
+        23.1 s and 11.4 s of prices in the startup memory probe, and 0.42 GiB
+        (V4-Flash, 1x B300, 2026-11-27,
+        `results/vast_b300_2026-11-27_agent_sessions_c30_mtp`). The family object
+        stays: such a row past `graph_ctx_limit` captures its key on first use
+        (`_SelectGraphs.run`), or runs `_decode_paged` eagerly when the graph
+        planner's plan for the step names no lane of this family (`_decode_rows`).
+        The non-selecting lane is not used there: a 1-token row under the limit
+        runs eagerly (`_decode_graph_kmax`). `verify_graph_keys` still lists every
+        selecting lane width: it asks whether the family exists, not what it
+        captured."""
         g = self._select_graphs
         if g is None:
             return
         ep = bool(self._ep_moes())
+        if self.mtp_skips_load_decode_graphs():
+            # a warning under EP, as the refusal it replaces (a decode step there is a pair:
+            # it replays a verify graph captured at load, E4, or runs eagerly)
+            (logger.warning if ep else logger.info)(
+                        "V4 decode graphs not captured at load: MTP is on, so only "
+                        "1-token rows use them (0 of 88,186 decode-only steps on K = 1 traffic; "
+                        "the load capture cost 56 graphs, 23.4 s and 0.42 GiB on 1x B300, "
+                        "2026-11-27, results/vast_b300_2026-11-27_agent_sessions_c30_mtp); %s",
+                        "under expert parallelism none is captured on first use either: no "
+                        "1-token decode row exists in pad mode, and _ep_replay_ok refuses "
+                        "a replay under MTP" if ep else "a key is captured on first use")
+            return
         why = None
         if self.spec_active and ep:
-            why = "MTP speculation is on (its dispatches are outside the convoy's agreement)"
-        elif (self._win is None or not self._comps or "index" not in self._comps
-              or getattr(self, "_trash_block", None) is None):
+            # MTP under EP without pad mode: a TP group beside it, which serve refuses
+            why = ("MTP speculation is on without pad mode (a TP group is attached), so its "
+                   "dispatches are outside the convoy's agreement")
+        elif self._win is None or getattr(self, "_trash_block", None) is None:
             why = "the arenas are not bound yet (no forward has run)"
         elif self._bt_like is None:
             why = "no forward with a block table has run yet"
         if why is not None:
             if ep:
-                logger.warning("V4 selecting decode graphs NOT captured under EP: %s; decode past "
-                               "%d tokens of context runs eager", why, self.graph_ctx_limit)
+                logger.warning("V4 decode graphs NOT captured under EP: %s; every decode step "
+                               "runs eager", why)
             else:
-                logger.warning("V4 selecting decode graphs NOT captured at load: %s; each key "
+                logger.warning("V4 decode graphs NOT captured at load: %s; each key "
                                "is captured on first use", why)
             return
         cols, bt_dtype = self._bt_like
-        keys = self.select_graph_keys(cols, self._win.block_size)
+        if self._comps is not None and "index" in self._comps:
+            keys = self.select_graph_keys(cols, self._win.block_size)
+        else:
+            # No indexed layer: nothing ever selects, so only the non-selecting lane,
+            # which needs no indexer. The selecting lanes are refused.
+            keys = [(Bb, None) for Bb in sorted(g.buckets, reverse=True)]
+            logger.info("V4 selecting decode graphs NOT captured at load: the model has no "
+                        "layer with a lightning indexer; the non-selecting lane is captured")
         # With TND_V4_WIDE_TOPK on (the default since 2026-11-10), lanes wider than
         # TOPK_FLAT_MAX_KC (past 64k tokens) take FlashInfer's top_k when it runs here; that is
         # decided by one eager call, which a capture cannot make. With the switch off
         # (TND_V4_WIDE_TOPK=0) this block does nothing and does not probe.
         from tnd.dsa_index import wide_topk_on
         from tnd.kernels.v4_index_score import TOPK_FLAT_MAX_KC, wide_topk_available
-        if wide_topk_on() and any(w > TOPK_FLAT_MAX_KC for _, w in keys):
+        if wide_topk_on() and any(w is not None and w > TOPK_FLAT_MAX_KC for _, w in keys):
             logger.info("V4 wide decode top-k (lanes > %d): %s", TOPK_FLAT_MAX_KC,
                         "FlashInfer top_k" if wide_topk_available() else "torch topk + sort")
         like = torch.empty((1, cols), dtype=bt_dtype, device=self.stack.lm_head.weight.device)
@@ -3796,15 +4480,20 @@ class V4ForCausalLM(nn.Module):
             g.capture_all(self, keys, like, host=host)
             return
         g.capture_all(self, keys, like)
-        if not ep and like.is_cuda:
+        # No prices when the forward holds a collective (an EP exchange or a TP group):
+        # a price replay enters it, and `time_replays(gpu=True)` retries a try the host
+        # outran, so ranks replay different counts and stop meeting in the collective.
+        # The same rule as `_LaneFamily.capture_at_load` and the runner's own pricing.
+        collective = ep or getattr(self, "_tp_group", None) is not None
+        if not collective and like.is_cuda:
             # Prices for the best-fit split (`_decode_rows`); a failure leaves the
-            # padded single replay, today's route.
+            # padded single replay.
             try:
                 g.measure(self, like)
             except Exception as e:  # noqa: BLE001
                 g.points.clear()
                 g.replays = 0
-                logger.warning("V4 selecting decode graphs: replay prices not measured (%s); "
+                logger.warning("V4 decode graphs: replay prices not measured (%s); "
                                "the graph planner replays the smallest bucket that holds a "
                                "batch", e)
 
@@ -4237,6 +4926,18 @@ class V4ForCausalLM(nn.Module):
         self._spec_last_accept = self._spec_last_drafts = None
         return acc
 
+    def _keep_verify_tail(self, B: int, nv: int) -> None:
+        """Keep the accept decision and drafts of the last ``nv`` of ``B`` decode rows,
+        the verify rows (the assembler puts padded rows first), as views."""
+        if nv == B:
+            return
+        if nv == 0:
+            self._spec_last_accept = self._spec_last_drafts = None
+            return
+        acc, emit = self._spec_last_accept
+        self._spec_last_accept = (acc[B - nv:], emit[B - nv:])
+        self._spec_last_drafts = self._spec_last_drafts[B - nv:]
+
     def _compressors(self, nb: int, bs: int, head_dim: int, device, dtype,
                      kv_cache=None):
         """One compressor per distinct ratio, sharing the window's block ids.
@@ -4393,7 +5094,7 @@ class V4ForCausalLM(nn.Module):
         copies, static shapes. Rows with ``slot_mapping < 0`` are the graph
         runner's dummies and are steered to the trash block.
 
-        ``groups == 2``: the verify step's rows, group-major (`_verify_paged`).
+        ``groups == 2``: the verify step's rows, group-major (`_decode_pairs`).
         With the MTP block present every call also runs it over the rows and
         leaves each sequence's next draft in `_spec_draft`.
 
@@ -4410,8 +5111,9 @@ class V4ForCausalLM(nn.Module):
         #   select_kmax    -> graph_safe AND selecting: the lane is gathered at a
         #                     static width (a `_SelectGraphs` capture or replay,
         #                     or its eager twin);
-        #   capturing      -> graph_safe, no selection (the model runner only
-        #                     replays its own graphs for steps under the limit);
+        #   capturing      -> graph_safe, no selection (a capture without
+        #                     select_kmax records the non-selecting lane, which
+        #                     serves only steps under the limit);
         #   max_seq_len>0  -> the runner's host int says whether any row needs it;
         #   max_seq_len==0 -> unknown caller: decide from the plan's own count
         #                     (a host read, eager) rather than risk attending a
@@ -4451,11 +5153,10 @@ class V4ForCausalLM(nn.Module):
         (``groups == 2``, `_verify_accept`), the MTP block, the draft store. Returns
         the logits ``[T, V]``. ``stream`` ``[T, 1, hc, d]``; ``rows`` group-major
         (`_decode_paged`), its ``keys`` ``[T / groups]`` the sequences' keys. The
-        decode step (`_decode_paged`) and the merged MTP step (`_ragged_spec_rows`)
-        both end here. No host read; fixed shapes."""
-        logits = self.stack._head(stream)                              # [T, 1, V]
-        a = logits[:, -1].float().argmax(-1)                           # [T] the emitted tokens
-        keep = self._verify_accept(a, rows.ids, groups, rows.keys)
+        decode step (`_decode_paged`) ends here; the ragged MTP step (`_ragged_spec_rows`)
+        starts its tail with `_head_accept` and ends in `_mtp_one_pass`. No host read;
+        fixed shapes."""
+        logits, a, keep = self._head_accept(stream, rows, groups)
         # THE MTP BLOCK: (stream at p, token emitted for p+1) -> the draft for
         # p+2. Its window KV is written for every row; its attention, FFN and
         # head run on the `keep` rows of a verify step (M1b), every row of a
@@ -4472,9 +5173,20 @@ class V4ForCausalLM(nn.Module):
             keep=keep)                                     # [T, V], or [Bg, V] with keep
         drafts = dl.float().argmax(-1)                     # [T], or [Bg] with keep
         self._store_drafts(rows.keys, drafts, groups)
-        return logits[:, -1].to(self.stack.lm_head.weight.dtype)
+        return logits
 
-    def _verify_accept(self, a, token_ids, groups: int, b0g):
+    def _head_accept(self, stream, rows: _Rows, groups: int):
+        """The head and the accept decision of a speculating decode step:
+        ``(logits [T, V] in the head's dtype, a [T] the emitted tokens, keep)``,
+        ``keep`` as `_verify_accept` returns it (None for ``groups == 1``). The decode
+        step (`_draft_after_stack`) and the ragged step's tail (`_decode_region_tail`)
+        both start here. No host read; fixed shapes."""
+        logits = self.stack._head(stream)                              # [T, 1, V]
+        a = logits[:, -1].float().argmax(-1)                           # [T] the emitted tokens
+        keep = self._verify_accept(a, rows.ids, groups, rows.keys, rows.slots)
+        return logits[:, -1].to(self.stack.lm_head.weight.dtype), a, keep
+
+    def _verify_accept(self, a, token_ids, groups: int, b0g, slots):
         """THE ACCEPT DECISION, on the device (M1a). ``groups == 2``: rows
         [n @ p+1 | d @ p+2], group-major; ``a`` [2Bg] the main model's argmax per
         row. Accept iff the token at p+1 equals the draft it was fed. Stores the
@@ -4483,13 +5195,16 @@ class V4ForCausalLM(nn.Module):
         groups])`` for `take_spec_accept`. Returns the row each sequence's next
         draft comes from (M1b): p+2 on an accept, p+1 on a reject (whose token is
         right either way). ``groups == 1``: no decision, None (every row drafts).
+        ``slots`` group-major: a row whose p+2 slot is -1 (a padded row, a graph
+        dummy) has no draft, is never accepted and leaves its reject flag clear.
         No host read; fixed shapes."""
         if groups == 1:
             return None
         Bg = b0g.shape[0]
         d_cur = token_ids.view(-1)[Bg:]
-        acc = a[:Bg] == d_cur
-        self._spec_reject[b0g] = (~acc).to(torch.uint8)
+        has = slots.view(-1)[Bg:] >= 0
+        acc = (a[:Bg] == d_cur) & has
+        self._spec_reject[b0g] = (has & ~acc).to(torch.uint8)
         self._spec_last_drafts = d_cur
         self._spec_last_accept = (1 + acc.to(torch.int32),
                                   a.view(groups, Bg).t().to(torch.int32).contiguous())
@@ -4508,25 +5223,48 @@ class V4ForCausalLM(nn.Module):
             self._spec_reject.index_fill_(0, b0g, 0)
 
     def _decode_step(self, token_ids, positions, slot_mapping, block_table,
-                     max_seq_len: int, spec_slots=None):
-        """The pure-decode step the model runner hands this model eagerly.
+                     max_seq_len: int, spec_slots=None, groups: int = 1, carry=None,
+                     eager: bool = False, ep_tokens: int = 0):
+        """The decode step this model runs itself, after the select-fault check
+        (`_check_select_faults`).
 
-        Past `graph_ctx_limit` the model runner's own graphs decline
-        (`cuda_graph_ok`), so the step arrives here. When its context fits a
-        selecting bucket and its batch fits a decode bucket it replays a
-        `_SelectGraphs` graph; otherwise it runs `_decode_paged` eagerly, as
-        every such step did before. Under expert parallelism the replay has
-        two more conditions (`_ep_replay_ok`).
+        ``groups == 1``: one-token rows, the pure-decode step the model runner
+        hands this model eagerly (the model runner records no decode graph of its
+        own for this model, `plain_decode_graphs_skip`). When its batch fits a
+        decode bucket it replays a `_SelectGraphs` graph: the non-selecting lane
+        up to `graph_ctx_limit`, a selecting lane past it when the context fits a
+        selecting bucket (`_decode_graph_kmax`). Otherwise it runs `_decode_paged`
+        eagerly. Under expert parallelism the replay has two more conditions
+        (`_ep_replay_ok`).
+
+        ``groups == 2`` (MTP): verify rows of two positions each, from a
+        decode-only step (`_verify_only_step`) or the rows of two positions of a
+        step with other rows (`_forward_paged` -> `_pairs_into`). `_decode_rows` hands them to
+        `_decode_pairs`: the plan's `_VerifyGraphs` recording
+        (`_verify_as_planned`), else the smallest verify bucket that holds them,
+        else `_verify_rows` eagerly; ``carry`` is the async loop's shift carry;
+        ``eager`` keeps it to `_verify_rows` (`_decode_pairs`); ``ep_tokens``: the
+        convoy's ``T_group`` under expert parallelism (`_decode_pairs`' EP replay rule).
+        Returns the logits ``[2B, vocab]`` interleaved per row.
         """
         self._check_select_faults()
         return self._decode_rows(token_ids, positions, slot_mapping, block_table,
-                                 max_seq_len, spec_slots=spec_slots)
+                                 max_seq_len, spec_slots=spec_slots, groups=groups,
+                                 carry=carry, eager=eager, ep_tokens=ep_tokens)
 
     def _decode_rows(self, token_ids, positions, slot_mapping, block_table,
-                     max_seq_len: int, spec_slots=None):
-        """Route B one-token rows: replay `_SelectGraphs` graphs, or run
-        `_decode_paged` eagerly. Shared by the pure decode step (`_decode_step`)
-        and the decode rows of a step that also prefills (`_forward_paged`).
+                     max_seq_len: int, spec_slots=None, groups: int = 1, carry=None,
+                     eager: bool = False, ep_tokens: int = 0):
+        """Route B decode rows: replay a captured graph, or run `_decode_paged`
+        eagerly. Shared by the decode step (`_decode_step`) and the decode rows
+        of a step that also prefills (`_forward_paged`).
+
+        ``groups == 1``: B one-token rows, ``token_ids`` ``[B]``; the
+        `_SelectGraphs` route below. ``groups == 2`` (MTP, K = 1): B rows of two
+        positions each, the emitted token and its draft, ``token_ids`` ``[2B]``
+        interleaved per row, ``block_table`` ``[B]``; the verify route
+        (`_decode_pairs`, `_VerifyGraphs`). ``carry``: the async loop's shift
+        carry of those rows (`_SpecCarry`), None otherwise.
 
         THE PLAN (`tnd.graph_family`, the C++ graph planner): when the step's plan
         names one of this model's lane-width families for these B rows, its route
@@ -4534,14 +5272,19 @@ class V4ForCausalLM(nn.Module):
         eager step -- between the two events that time it. No choice is made
         here. Without a plan (no planner, a convoy step, or B differs from the
         rows the plan was made for) the step replays the smallest bucket that
-        holds B at the lane width `select_kmax_for` gives, or runs eagerly, as
-        before the planner.
+        holds B at the lane `_decode_graph_kmax` gives (the non-selecting lane
+        up to `graph_ctx_limit`, a selecting width past it), or runs eagerly.
 
         ``max_seq_len`` is the runner's host int: the longest sequence of the
         batch, prefill rows included, so it bounds every row here; 0 (a caller
-        with no bound, `_forward_spec`) makes the eager step read the plan's own
-        count from the device, as it always has.
+        with no bound: the 1-token rows `_forward_paged` runs beside MTP rows of
+        two positions, the eager warm-up `warm_decode_eager`) gives no lane, and
+        the eager step reads the plan's own count from the device.
         """
+        if groups == 2:
+            return self._decode_pairs(token_ids, positions, slot_mapping, block_table,
+                                      max_seq_len, spec_slots, carry, eager=eager,
+                                      ep_tokens=ep_tokens)
         if (self._mega_ctx is not None and self._mega_ctx.split
                 and getattr(self, "_concurrent_decode", False)):
             # the prefill side of a mixed step: off the decode side's buffer D
@@ -4549,8 +5292,13 @@ class V4ForCausalLM(nn.Module):
                                                   block_table, max_seq_len, spec_slots)
         graphs = self._select_graphs
         B = int(token_ids.shape[0])
-        if (graphs is not None and graphs.can_replay(token_ids)
-                and self._comps is not None and "index" in self._comps):
+        indexed = self._comps is not None and "index" in self._comps
+        # The prefill half of an overlap-split step (`_concurrent_decode`: the decode
+        # half replays beside it) never replays the non-selecting lane: the decode half
+        # may replay the same key on the other stream, and `_replay_alone` orders the
+        # two only with pool sharing on and decode first. Those rows run eagerly.
+        pside = bool(getattr(self, "_concurrent_decode", False))
+        if graphs is not None and graphs.can_replay(token_ids):
             # On the prefill side of the overlap split (1-token prefill rows) a replay
             # waits for the decode half first, as the prefill and chunk replays do: the
             # selecting graphs share one graph pool with the decode graphs
@@ -4563,7 +5311,7 @@ class V4ForCausalLM(nn.Module):
             plan = self._step_plan
             lane = (graphs.lanes.get(plan.decode_fam)
                     if plan is not None and plan.decode_n == B and not self._ep_moes() else None)
-            if lane is not None:
+            if lane is not None and (indexed if lane.kmax is not None else not pside):
                 clean = not bool(getattr(self, "_concurrent_prefill", False))
                 pieces = plan.decode_pieces()
                 plan.begin_decode()
@@ -4586,15 +5334,18 @@ class V4ForCausalLM(nn.Module):
                 plan.end_decode(clean=clean)
                 return out
             if plan is None or plan.decode_n != B or self._ep_moes():
-                kmax = self.select_kmax_for(max_seq_len)
-                Bb = graphs.bucket_for(B, kmax, block_table)   # skips keys that failed at load
-                if (kmax is not None and Bb is not None
+                ok, kmax = self._decode_graph_kmax(max_seq_len)
+                ok = ok and not (pside and kmax is None)
+                # skips keys that failed at load
+                Bb = graphs.bucket_for(B, kmax, block_table) if ok else None
+                if (Bb is not None
                         and (not self._ep_moes()
                              or self._ep_replay_ok(graphs, B, Bb, kmax, block_table))):
                     GRAPH_HITS.record("decode", True, B)
                     self._last_decode_graph = True
+                    # this Bb: `run`'s own default does not skip a key that failed at load
                     return graphs.run(self, B, kmax, token_ids, positions,
-                                      slot_mapping, block_table, spec_slots)
+                                      slot_mapping, block_table, spec_slots, Bb=Bb)
         GRAPH_HITS.record("decode", False, B)
         self._last_decode_graph = False
         return self._decode_paged(token_ids, positions, slot_mapping,
@@ -4621,25 +5372,27 @@ class V4ForCausalLM(nn.Module):
         return torch.cat(outs)
 
     def _decode_would_capture(self, token_ids, max_seq_len: int, block_table) -> bool:
-        """Would `_decode_step` capture a selecting graph for this step? The same
-        route test as `_decode_step`, with `has(key)` false. Off expert
-        parallelism the family captures lazily, on first use of a key."""
+        """Would `_decode_step` capture a `_SelectGraphs` graph for this step? The
+        same route test as `_decode_step` (`_decode_graph_kmax`), with `has(key)`
+        false. Off expert parallelism the family captures lazily, on first use of
+        a key."""
         graphs = self._select_graphs
-        if (graphs is None or not graphs.can_replay(token_ids)
-                or self._comps is None or "index" not in self._comps):
+        if graphs is None or not graphs.can_replay(token_ids):
             return False
-        kmax = self.select_kmax_for(max_seq_len)
+        ok, kmax = self._decode_graph_kmax(max_seq_len)
+        if not ok:
+            return False
         Bb = graphs.bucket_for(int(token_ids.shape[0]), kmax, block_table)
-        return (kmax is not None and Bb is not None
-                and not graphs.has(graphs.key(Bb, kmax, block_table)))
+        return Bb is not None and not graphs.has(graphs.key(Bb, kmax, block_table))
 
     def _ep_replay_ok(self, graphs, B: int, Bb: int, kmax: int, block_table) -> bool:
-        """May a selecting graph replay this decode step under expert parallelism?
+        """May a `_SelectGraphs` graph (any lane, the non-selecting one included)
+        replay this decode step under expert parallelism?
 
         Every rank must make the same dispatches this step: one per MoE layer
         with M = T_group * top_k (LOCKSTEP-M, `csrc/distributed/ep_dispatcher.h`).
-        Whether a peer replays, runs eagerly, or replays the model runner's own
-        graph, its dispatches carry its batch's row count, and the convoy has
+        Whether a peer replays or runs eagerly, its dispatches carry its batch's
+        row count, and the convoy has
         padded every rank's batch to T_group. Three conditions keep a replay
         inside that rule:
 
@@ -4750,14 +5503,18 @@ class V4ForCausalLM(nn.Module):
         accepted, emitted = self._spec_last_accept
         return logits, d, accepted, emitted
 
-    def _verify_paged(self, token_ids, positions, slot_mapping, block_table,
-                      max_seq_len: int, spec_slots=None, carry=None):
-        """The speculative VERIFY step for B sequences: ``token_ids`` ``[2B]``
+    def _decode_pairs(self, token_ids, positions, slot_mapping, block_table,
+                      max_seq_len: int, spec_slots=None, carry=None, eager: bool = False,
+                      ep_tokens: int = 0):
+        """`_decode_rows` for rows of two positions (``groups == 2``): the
+        speculative VERIFY step for B sequences. ``token_ids`` ``[2B]``
         interleaved per sequence (the emitted token at p+1, then a placeholder
         for the draft at p+2), ``positions`` / ``slot_mapping`` ``[2B]`` the
         same way, ``block_table`` ``[B]``. The draft comes from `_spec_draft`,
         not from the caller. Returns logits ``[2B, vocab]`` in the caller's
         interleaved order, so its per-position argmax slicing is unchanged.
+        Called only from `_decode_rows`; the select-fault check is the
+        caller's (`_decode_step`).
 
         Lossless by construction: the emitted tokens are the main model's own
         argmax at each position (`verify_greedy`), the draft only decides
@@ -4776,8 +5533,25 @@ class V4ForCausalLM(nn.Module):
         (`_shift_from_carry`); after it, the step writes its own carry
         (`_write_shift_carry`). The captured graph is the same either way: the
         fix-up changes the values of its inputs, not the graph.
+
+        ``eager``: no plan, no replay and no capture, `_verify_rows` alone.
+
+        THE EP REPLAY RULE (E4 of). Under expert
+        parallelism with peers (`_ep_moes`) a replay must make the exchanges every
+        peer makes: the 43 main ones at ``T_group`` and the MTP one at
+        ``_decode_pad(T_group)``. ``bucket_for(B)`` gives each rank its own bucket, so
+        it is never used there, nor the plan, nor a capture on first use (its warm-ups
+        would exchange on one rank alone). Only the MTP convoy step knows ``T_group``
+        and passes it as ``ep_tokens``; the step then replays the key of
+        ``T_group / 2`` rows that `_ep_verify_key` names, or runs `_verify_rows`
+        eagerly with the same pads (`_lockstep_mtp_step` set them). Both make the same
+        exchanges, so ranks may differ in which one they run. Every other caller under
+        EP (the decode-only shortcut of `forward` off the convoy: the startup probe, a
+        step with no agreement) passes no ``ep_tokens`` and runs eagerly.
         """
-        self._check_select_faults()
+        ep = bool(self._ep_moes())
+        asked_eager = bool(eager)
+        eager = asked_eager or ep
         B = block_table.shape[0]
         ids = token_ids.view(B, 2)
         pos = positions.view(B, 2)
@@ -4787,7 +5561,15 @@ class V4ForCausalLM(nn.Module):
                           torch.full_like(block_table, self._trash_block))
         pos_g, sl_g = self._carry_in(carry, (pos.t().reshape(-1), sl.t().reshape(-1)),
                                      bt1, spec_slots)
-        graphs = getattr(self, "_verify_graphs", None)
+        if ep:
+            logits, d, accepted, emitted = self._verify_ep(
+                B, ids[:, 0], pos_g, sl_g, bt1, spec_slots, max_seq_len,
+                0 if asked_eager else int(ep_tokens or 0), token_ids)
+            self._carry_out(carry, bt1, spec_slots, accepted)
+            self._spec_last_drafts = d
+            self._spec_last_accept = (accepted, emitted)
+            return logits.view(2, B, -1).transpose(0, 1).reshape(2 * B, -1)
+        graphs = None if eager else getattr(self, "_verify_graphs", None)
         can = graphs is not None and graphs.can_replay(token_ids)
         out = (self._verify_as_planned(graphs, B, ids[:, 0], pos_g, sl_g, bt1, spec_slots,
                                        max_seq_len)
@@ -4812,6 +5594,58 @@ class V4ForCausalLM(nn.Module):
         self._spec_last_drafts = d
         self._spec_last_accept = (accepted, emitted)
         return logits.view(2, B, -1).transpose(0, 1).reshape(2 * B, -1)
+
+    def _ep_verify_key(self, B: int, max_seq_len: int, T: int, ids):
+        """``((Bb, kmax), None)``: the verify graph a rank of ``B`` pairs replays in a
+        convoy step of ``T`` tokens (``T_group``); or ``(None, why)`` when it runs eagerly.
+        Host ints only, no device read.
+
+        ``Bb`` is ``T / 2`` whatever ``B`` is, so every replaying rank dispatches ``T``
+        rows on the main layers. The key replays only when its capture baked the pads
+        the eager forward would use now: ``T`` on the main layers and ``_decode_pad(T)``
+        on the MTP FFN (`_VerifyGraphs.ep_pads_at`). The exchange-pad bound can drop
+        after the captures (`tnd.serve.tighten_ep_pad_bound`), and that is the same on
+        every rank, so a stale key runs eagerly on every rank that holds it.
+        The lane width is this rank's own (`_verify_graph_kmax`); a rank whose context
+        needs another lane, or whose key failed, runs eagerly with the same exchanges."""
+        g = getattr(self, "_verify_graphs", None)
+        T = int(T)
+        if T <= 0:
+            return None, "no_group_width"
+        if g is None or not g._graphs:
+            return None, "no_recording"
+        if not g.can_replay(ids):
+            return None, "not_replayable"
+        if T % 2:
+            return None, "odd_width"
+        Bb = T // 2
+        if Bb < int(B):
+            return None, "rows_past_width"
+        ok, kmax = self._verify_graph_kmax(max_seq_len)
+        if not ok:
+            return None, "past_context_bucket"
+        key = (Bb, None if kmax is None else int(kmax))
+        if key not in g._graphs:
+            return None, "no_recording"
+        mtp = self._ep_mtp_moe()
+        if g.ep_pads_at.get(key) != (T, self._decode_pad(T) if mtp is not None else None):
+            return None, "pad_changed"
+        return key, None
+
+    def _verify_ep(self, B: int, ids0, pos_g, sl_g, bt1, spec_slots, max_seq_len: int,
+                   T: int, ids):
+        """The verify forward of ``B`` pairs under expert parallelism: the replay of the
+        key `_ep_verify_key` names (``T / 2`` rows, the rows past ``B`` dummies), else
+        `_verify_rows` eagerly. Counted as ``ep_verify`` in ``[TND_GRAPH_HITS]``, with
+        the reason when eager."""
+        key, why = self._ep_verify_key(B, max_seq_len, T, ids)
+        self._last_verify_graph = key is not None
+        if key is None:
+            GRAPH_HITS.record("ep_verify", False, B, why)
+            return self._verify_rows(ids0, pos_g, sl_g, bt1, max_seq_len, spec_slots)
+        GRAPH_HITS.record("ep_verify", True, B)
+        return self._verify_graphs.run(self, B, ids0, pos_g, sl_g, bt1, spec_slots,
+                                       kmax=key[1], Bb=key[0])
 
     def _verify_as_planned(self, graphs, B: int, ids0, pos_g, sl_g, bt1, spec_slots,
                            max_seq_len: int):
@@ -4908,26 +5742,26 @@ class V4ForCausalLM(nn.Module):
 
     def _verify_carry(self, verify_rows, dev):
         """The runner's host carry (`_spec_carry`) for the step's verify rows, as
-        `_verify_paged` takes it: None on a step without one (every sync step).
+        `_decode_pairs` takes it: None on a step without one (every sync step).
         ``rows`` is a device tensor only when some verify row is flagged; one
-        pinned non-blocking copy (`_to_device`), so no wait on the stream."""
+        pinned non-blocking copy (`_to_device`), so no wait on the stream.
+        ``verify_rows``: step rows, or a slice (a step whose rows all verify,
+        `_verify_only_step`)."""
         host = self._spec_carry
         if host is None:
             return None
-        write, flags = host
-        rows = None
-        if flags is not None:
-            f = np.asarray(flags)[list(verify_rows)].astype(np.int64)
-            if f.any():
-                rows = _to_device(torch.from_numpy(f), dev)
-        return _SpecCarry(bool(write), rows)
+        f = _carry_flags(host, verify_rows)
+        rows = None if f is None else _to_device(torch.from_numpy(f), dev)
+        return _SpecCarry(bool(host[0]), rows)
 
     def _forward_paged(self, token_ids, positions, slot_mapping, block_table,
                        qsl, n_seqs, dev, dtype, spec_slots=None, max_seq_len: int = 0,
-                       compact: bool = False):
+                       compact: bool = False, pairs=(), nv: int = 0, full: bool = False):
         # `compact` (`forward(sample_indices=...)`): the result is [n_seqs, vocab],
         # request i's sampled row at row i, and every road heads that row alone;
         # off, [T, vocab] with each request's sampled row at its flat row.
+        # `pairs` (MTP): the rows of two positions, the last `nv` verify; they run
+        # last (`_pairs_into`). `full`: [T, vocab] whatever `compact` says.
         # Callers pass `token_ids.device`; tests pass "cpu". The chunk-peak log
         # below reads `dev.type`, so take both forms. `max_seq_len`: the runner's
         # host int, the longest sequence of the batch (0 = not given); both the
@@ -4946,17 +5780,19 @@ class V4ForCausalLM(nn.Module):
             if moes:
                 return self._forward_paged_lockstep(
                     moes, token_ids, positions, slot_mapping, block_table,
-                    qsl, n_seqs, dev, dtype, max_seq_len=max_seq_len, compact=compact)
+                    qsl, n_seqs, dev, dtype, max_seq_len=max_seq_len, compact=compact,
+                    spec_slots=spec_slots, pairs=pairs, nv=nv, full=full)
         _prof = STEP_PROFILE.enabled
-        _t_in = STEP_PROFILE.now() if _prof else 0.0
+        _t_in = (_spec_mark() if pairs else STEP_PROFILE.now()) if _prof else 0.0
         _ms_pf = 0.0
         win = self._win
         # `sampled_rows_only` or `compact` (the caller's `sample_indices`): one row per
         # sequence (its last), batch order, with or without MTP; `orow(i)` is where
         # sequence i's logits go either way. Under MTP every road below still seeds
         # each prompt's and chunk's first draft. (The EP lockstep call above takes
-        # the argument alone, and refuses MTP.)
-        compact = bool(compact) or bool(self.sampled_rows_only)
+        # the arguments as given; under MTP it runs the MTP convoy step,
+        # `_lockstep_mtp_step`, with pad mode on, and refuses MTP otherwise.)
+        compact = not full and (bool(compact) or bool(self.sampled_rows_only))
         out = torch.empty(n_seqs if compact else token_ids.shape[0], self.vocab_size,
                           device=dev, dtype=dtype)
 
@@ -5003,12 +5839,22 @@ class V4ForCausalLM(nn.Module):
         # Decode-only steps keep them, as 1-token rows of the decode graph.
         plan = self._ep_plan
         skip = plan.pad_rows if (plan is not None and plan.has_prefill) else frozenset()
-        multi = [i for i in range(n_seqs) if lens[i] > 1 and i not in skip]
+        # MTP's rows of two positions are decode rows, not multi-token rows: no prompt
+        # planning and no chunk-graph plan for them. The rule below counts them as
+        # decode rows. On the per-kind road `_pairs_into` runs them last; in the
+        # ragged forward a verify row is a segment of two rows and a padded row one of
+        # one row (`_forward_ragged`, `_ragged_spec_rows`).
+        pset = set(pairs)
+        multi = [i for i in range(n_seqs) if lens[i] > 1 and i not in skip and i not in pset]
         prompts, context_rows = [], []
         # TND_V4_RAGGED: the ragged forward needs every row's first position, the
-        # decode rows' included, so the same host read takes them all.
-        ragged = (bool(multi) and min(lens) > 0 and (not self.spec_active or self.spec_ragged)
-                  and ragged_on() and not skip)
+        # decode rows' included, so the same host read takes them all. A step that
+        # holds a PADDED row (`nv < len(pairs)`: two positions, no draft, the second
+        # dead at position 0 and slot -1) takes it too: the forward leaves the dead
+        # position out and runs the padded row as a 1-token decode segment
+        # (`_forward_ragged`), so one GPU and expert parallelism share one road
+        # (E2).
+        ragged = bool(multi) and min(lens) > 0 and ragged_on() and not skip
         if multi:
             # Which rows start at 0: from the runner's host positions when it gave
             # them (`takes_host_rows`), else one device read for the whole batch.
@@ -5021,9 +5867,10 @@ class V4ForCausalLM(nn.Module):
                 first = [int(p) for p in pos[[int(qsl[i]) for i in multi]].tolist()]
             prompts = [i for i, p in zip(multi, first) if p == 0]
             context_rows = [(i, p) for i, p in zip(multi, first) if p != 0]
-        # GRAPH_HITS (tnd.graph_fit): a MIXED step carries decode rows and multi-token
-        # rows; it counts as a graph only when every forward of it replayed one.
-        n_dec = sum(1 for i in range(n_seqs) if lens[i] == 1 and i not in skip)
+        # GRAPH_HITS (tnd.graph_fit): a MIXED step carries decode rows (1-token rows
+        # and MTP rows of two positions) and multi-token rows; it counts as a graph
+        # only when every forward of it replayed one.
+        n_dec = sum(1 for i in range(n_seqs) if (lens[i] == 1 or i in pset) and i not in skip)
         mixed = bool(multi) and n_dec > 0
 
         # THE GRAPH PLAN (the C++ graph planner, `tnd.graph_family`). The planner
@@ -5122,9 +5969,17 @@ class V4ForCausalLM(nn.Module):
                 GRAPH_HITS.record("later_chunk", False, lens[i], why.get(i, "step_ragged"))
             if mixed:
                 GRAPH_HITS.record("mixed", False, sum(lens), "merged" if merged else "row_eager")
+            # under MTP the verify rows are segments of two rows with one draft each
+            # (`_ragged_spec_rows`); no verify graph replays in this step. A padded
+            # row (the pairs before the last `nv`) has no draft: its dead second
+            # position is left out and it runs as a 1-token decode segment.
+            verify, padded = pairs[len(pairs) - nv:], pairs[:len(pairs) - nv]
+            spec_k = _verify_spec_k(qsl, n_seqs, verify) if verify else None
             res = self._forward_ragged(token_ids, positions, slot_mapping, block_table, qsl,
-                                       n_seqs, firsts, out, dev, spec=(spec_slots, None),
-                                       compact=compact)
+                                       n_seqs, firsts, out, dev, spec=(spec_slots, spec_k),
+                                       compact=compact, dead=[int(qsl[i]) + 1 for i in padded])
+            if pairs:
+                self._last_verify_graph = self._last_decode_graph = False
             if timed:
                 plan.end_prefill(route=EAGER)
             return res
@@ -5309,35 +6164,50 @@ class V4ForCausalLM(nn.Module):
             taken = (next(iter(rplans.values())).route if ctx_cuts and rplans else EAGER)
             plan.end_prefill(route=taken)
 
-        # Multi-token rows are done. Every remaining row has one token: the
-        # decode rows, in ONE call that routes as a pure decode step does
+        # Multi-token rows are done. The 1-token rows come next. Under MTP the
+        # rows of two positions come after them, in `_pairs_into`. The 1-token
+        # decode rows go in ONE call that routes as a pure decode step does
         # (`_decode_rows`). With the runner's `max_seq_len` (it bounds every
-        # row of the batch) they replay a selecting graph when the context and
-        # the batch fit its buckets. Until 2026-10-14 they ran
-        # `_decode_paged(max_seq_len=0)`: an eager forward that first read the
-        # entry count back from the device, behind the step's prefill work.
+        # row of the batch) they replay a `_SelectGraphs` graph when the batch
+        # fits its buckets: the non-selecting lane under `graph_ctx_limit`, a
+        # selecting lane past it when the context fits a selecting bucket. With
+        # `max_seq_len` 0 they run `_decode_paged` eagerly, which first reads the
+        # entry count back from the device.
         rows = [i for i in range(n_seqs) if lens[i] == 1 and i not in skip]
         _t_dec = STEP_PROFILE.now() if _prof else 0.0
+        # GRAPH_HITS "mixed": did every decode forward of THIS step replay a graph?
+        # Each part is read right after it runs; a part that did not run counts as
+        # a replay, so no value is carried over from an earlier step.
+        dec_graph = True
         if rows:
             flat = _host_ints([int(qsl[i]) for i in rows], dev)
             rows_t = _host_ints(rows, dev)
+            # beside MTP pairs no bound, as the MTP step always passed here
+            # (tests/test_v4_mixed_step_decode_replay.py pins it)
             out[rows_t if compact else flat] = self._decode_rows(
                 token_ids[flat], positions[flat], slot_mapping[flat],
-                block_table[rows_t], max_seq_len,
+                block_table[rows_t], 0 if pairs else max_seq_len,
                 spec_slots=None if spec_slots is None else spec_slots[rows_t],
             ).to(out.dtype)
-        if mixed:
-            GRAPH_HITS.record("mixed", all_graph and bool(getattr(self, "_last_decode_graph", False)),
-                              sum(lens), "row_eager" if not all_graph else "decode_eager")
-        if _prof:
+            dec_graph = bool(getattr(self, "_last_decode_graph", False))
+        if _prof and n_seqs > len(pairs):
             _ms_dec = (STEP_PROFILE.now() - _t_dec) * 1e3
             if rows:
                 STEP_PROFILE.record("v4_decode_stack", len(rows), _ms_dec)
             _ms_all = (STEP_PROFILE.now() - _t_in) * 1e3
-            STEP_PROFILE.record("v4_forward", n_seqs, _ms_all)
+            STEP_PROFILE.record("v4_forward", n_seqs - len(pairs), _ms_all)
             STEP_PROFILE.record(
-                "v4_host_other", n_seqs,
+                "v4_host_other", n_seqs - len(pairs),
                 max(_ms_all - _ms_dec - _ms_pf, 0.0))
+        if pairs:
+            self._pairs_into(out, (token_ids, positions, slot_mapping, block_table), qsl,
+                             pairs, nv, max_seq_len, spec_slots, compact,
+                             _t_in if _prof else None)
+            # `_decode_pairs` sets it in this step, replay or not
+            dec_graph = dec_graph and bool(getattr(self, "_last_verify_graph", False))
+        if mixed:
+            GRAPH_HITS.record("mixed", all_graph and dec_graph,
+                              sum(lens), "row_eager" if not all_graph else "decode_eager")
         for i in skip:
             if compact:
                 out[i].zero_()
@@ -5346,7 +6216,8 @@ class V4ForCausalLM(nn.Module):
         return out
 
     def _forward_ragged(self, token_ids, positions, slot_mapping, block_table, qsl,
-                        n_seqs: int, firsts, out, dev, spec=None, compact: bool = False):
+                        n_seqs: int, firsts, out, dev, spec=None, compact: bool = False,
+                        dead=()):
         """Every row of the step through ONE `V4LayerStack.prefill_ragged` call
         (``TND_V4_RAGGED=1``): each sequence of the batch is one segment, rows
         ``qsl[i] .. qsl[i+1] - 1`` from position ``firsts[i]``, block-table row i.
@@ -5362,11 +6233,26 @@ class V4ForCausalLM(nn.Module):
         the reserve measured at startup (`_prefill_reserve`), as the first chunk
         2+ does: one log line, two syncs, once per process.
 
-        A speculating model (MTP, ``TND_V4_MTP_RAGGED=1``) takes `_ragged_spec_rows`:
-        ``spec = (spec_slots, spec_k)``, the rows' draft-store slots and each row's
-        draft count (``spec_k`` None: no verify row)."""
+        A speculating model (MTP) takes `_ragged_spec_rows`: ``spec = (spec_slots,
+        spec_k)``, the rows' draft-store slots and each row's draft count (``spec_k``
+        None: no verify row).
+
+        ``dead``: host list of flat rows the forward leaves out, each a PADDED row's
+        dead second position (token 0, position 0, slot -1; `set_pad_decode_rows`).
+        They are dropped before the segment table is built (`_without_rows`), so the
+        padded row is one 1-token segment ``(lo, lo + 1, p)``, a plain decode row, and
+        segments stay one per sequence. In the full layout each row's logits go to its
+        flat row of the step as given (`_SpecSegments.out_rows`); a dead row's stays
+        unwritten. Only a speculating model has padded rows."""
         _prof = STEP_PROFILE.enabled
         _t0 = STEP_PROFILE.now() if _prof else 0.0
+        orig = None
+        if dead:
+            if not self.spec_active:
+                raise ValueError(f"dead rows {list(dead)} in a forward without MTP: only a "
+                                 f"speculating model has padded rows")
+            (token_ids, positions, slot_mapping), qsl, orig = _without_rows(
+                (token_ids, positions, slot_mapping), qsl, dead)
         segs = [(int(qsl[i]), int(qsl[i + 1]), int(firsts[i])) for i in range(n_seqs)]
         _peak = dev.type == "cuda" and not getattr(self, "_ragged_peak_logged", False)
         if _peak:
@@ -5375,7 +6261,7 @@ class V4ForCausalLM(nn.Module):
             _base = torch.cuda.memory_allocated(dev)
         if self.spec_active:
             self._ragged_spec_rows(_Rows(token_ids, positions, slot_mapping, block_table),
-                                   segs, out, spec or (None, None), compact)
+                                   segs, out, spec or (None, None), compact, orig=orig)
         else:
             logits, rows = self.stack.prefill_ragged(
                 token_ids, positions, self._win, block_table, slot_mapping, segs,
@@ -5402,83 +6288,87 @@ class V4ForCausalLM(nn.Module):
             STEP_PROFILE.record("v4_forward", n_seqs, _ms)
         return out
 
-    # ---- the merged MTP step (phase G of verify rows in the merged step)
+    # ---- the ragged MTP step: verify rows inside the one ragged forward
 
-    def _merges_spec_step(self, qsl, verify_rows) -> bool:
-        """Does this step with verify rows run as ONE ragged forward
-        (`_forward_merged_spec`) instead of `_forward_spec`? Only with the opt-in
-        (`spec_ragged`, ``TND_V4_MTP_RAGGED=1``), the ragged feed (`ragged_on`), no
-        EP convoy, and at least one prompt or later-chunk row beside the verify
-        rows. A pure-verify step, and verify rows beside 1-token rows only, keep
-        `_forward_spec` and the verify graphs."""
-        if not (self.spec_ragged and ragged_on()):
-            return False
-        if self._ep_plan is not None or self._ep_moes():
-            return False
-        vset = set(verify_rows)
-        return any(int(qsl[i + 1]) - int(qsl[i]) > 1 for i in range(len(qsl) - 1)
-                   if i not in vset)
-
-    def _forward_merged_spec(self, rows: _Rows, qsl, verify_rows, spec_slots=None):
-        """A step with verify rows and prompt or later-chunk rows as ONE ragged
-        forward (`_forward_ragged` -> `_ragged_spec_rows`). It returns what
-        `_forward_spec` returns -- logits for both rows of every verify row and for
-        the last row of every other row, or with `sampled_rows_only` the short
-        ``[n_seqs, vocab]`` of each request's last row; `take_spec_accept` and `take_spec_drafts`
-        for the verify rows in row order -- and leaves the same draft store, reject
-        flags, shadows and arenas (to rounding; tests/test_v4_ragged_spec.py).
-
-        No shift carry here: an async verify step that came this way would run
-        its shifted rows at the host's lower bound, with wrong tokens and no
-        error. The serve path refuses that configuration (`async_spec_choice`);
-        this raise covers any other caller."""
-        if self._spec_carry is not None:
-            raise RuntimeError(
-                "an async verify step (shift carry) reached the ragged merged MTP step, "
-                "which has no fix-up; TND_V4_MTP_RAGGED must be off under TND_ASYNC_SPEC")
-        n_seqs = len(qsl) - 1
-        spec_k = _verify_spec_k(qsl, n_seqs, verify_rows)
-        T = int(rows.ids.shape[0])
-        host = host_rows_for(self._host_rows, qsl, T)
-        pos = host[1] if host is not None else rows.positions
-        firsts = [int(p) for p in pos[[int(qsl[i]) for i in range(n_seqs)]].tolist()]
-        dev = rows.ids.device
-        # `sampled_rows_only`: one row per request, a verify request's draft row (the
-        # row the runner samples), as `_forward_spec` returns it; else [T, vocab]
-        short = bool(self.sampled_rows_only)
-        out = torch.empty(n_seqs if short else T, self.vocab_size, device=dev,
-                          dtype=self.stack.lm_head.weight.dtype)
-        return self._forward_ragged(rows.ids, rows.positions, rows.slots, rows.bt, qsl, n_seqs,
-                                    firsts, out, dev, spec=(spec_slots, spec_k), compact=short)
-
-    def _ragged_spec_rows(self, rows: _Rows, segs, out, spec, short: bool = False) -> None:
+    def _ragged_spec_rows(self, rows: _Rows, segs, out, spec, short: bool = False,
+                          orig=None) -> None:
         """One ragged forward of a speculating model, every result written to
         ``out``; ``spec = (spec_slots, spec_k)``. ``short``: ``out`` is
         ``[n_segments, vocab]`` and segment i's sampled row (its last) goes to row i
-        (`_SpecSegments.last_rows`); else ``out`` is ``[T, vocab]`` by flat row. The
-        plan's items:
+        (`_SpecSegments.last_rows`); else ``out`` is ``[T, vocab]`` by flat row, through
+        ``orig`` when the forward left a padded row's dead position out
+        (`_forward_ragged`, `_SpecSegments.out_rows`). The
+        step's result, `take_spec_accept` and `take_spec_drafts` are what
+        `_forward_paged` with `_pairs_into` gives for the same rows (to rounding;
+        tests/test_v4_ragged_spec.py). The plan's items:
 
+        1. the async shift carry (`_ragged_carry_in`): a verify row the host built at
+           the lower bound may move up by one on the device, as `_decode_pairs` moves
+           it; after the tail the step writes its own carry (`_carry_out`);
         2. drafts: each verify segment's draft row reads `_spec_draft`, on the
            device (`_fill_drafts`);
         3. compressor: the decode-region segments (1-token rows, verify rows) are
            fed the decode path's way, with the shadow (`RaggedDecodeRegion`);
-        4-6. after the stack the decode-region rows take the decode step's tail
-           (`_draft_after_stack`): the head, M1a's accept decision, M1b's MTP block
-           on the kept rows, the draft store and the reject flags
-           (`_decode_region_tail`); prompts and later chunks head their last row
-           and seed their first draft as the split route does (`_seed_segments`);
+        4-6. after the stack the decode-region rows take the head and M1a's accept
+           decision (`_decode_region_tail`); prompts and later chunks head their
+           last row (`_seed_segments`). Then ONE call of the MTP block runs over
+           every row that needs a draft, decode rows and prompt and chunk rows
+           together, and stores each sequence's next draft (`_mtp_one_pass`);
         7. the step's rows fit the mega MoE prefill buffer (`_check_mega_rows`)."""
         spec_slots, spec_k = spec
-        kinds = _SpecSegments(segs, spec_k or [0] * len(segs), spec_slots)
+        kinds = _SpecSegments(segs, spec_k or [0] * len(segs), spec_slots, orig)
         self._check_mega_rows(int(rows.ids.shape[0]))
         bt = self._live_rows(rows.bt, rows.slots, segs)
         keys = self._spec_key(bt, spec_slots)
+        carry = self._verify_carry(kinds.verify, rows.ids.device) if kinds.verify else None
+        segs, rows = self._ragged_carry_in(carry, kinds, rows, bt)
+        kinds.segs = segs
         rows = rows._replace(ids=self._fill_drafts(rows.ids, kinds, keys), bt=bt, keys=keys)
-        stream, _ = self.stack.prefill_ragged(
+        stream, rg = self.stack.prefill_ragged(
             rows.ids, rows.positions, self._win, bt, rows.slots, segs, comps=self._comps,
             trash_block=getattr(self, "_trash_block", None), spec=self._region_spec(kinds, keys))
-        self._decode_region_tail(stream, rows, kinds, out, short)
-        self._seed_segments(stream, rows, kinds, out, short)
+        parts = list(self._decode_region_tail(stream, rows, kinds, out, short) or ())
+        if carry is not None:
+            vi = _host_ints(kinds.verify, bt.device)
+            self._carry_out(carry, bt.index_select(0, vi),
+                            None if spec_slots is None else spec_slots[vi],
+                            self._spec_last_accept[0])
+        parts += list(self._seed_segments(stream, rows, kinds, out, short) or ())
+        self._mtp_one_pass(stream, rows, parts, rg)
+
+    def _ragged_carry_in(self, carry, kinds: _SpecSegments, rows: _Rows, bt):
+        """``(segs, rows)`` of a ragged step after the async fix-up
+        (`_shift_from_carry`, the function `_decode_pairs` uses). Unchanged without
+        a carry, or with a write-only one (no row flagged: the host positions are
+        exact).
+
+        A flagged verify row was built on the host at the lower bound ``p``; on the
+        device it starts at ``p`` or ``p + 1``, which the host does not know. The
+        segment table takes the LATER start ``p + 1``, so every host size of the step
+        (the window span, the entry count, the block check) is an upper bound.
+        The device rows carry the true positions and slots: copies of
+        ``rows.positions`` / ``rows.slots`` with the flagged rows moved.
+        `RaggedStep` reads each segment's true first position from them
+        (``first``), and no list it builds names the one spare element the upper
+        bound adds.
+        Prompt and later-chunk segments never move."""
+        if carry is None or carry.rows is None:
+            return kinds.segs, rows
+        flags = _carry_flags(self._spec_carry, kinds.verify)
+        flagged = {i for i, f in zip(kinds.verify, flags) if f}
+        segs = [(lo, hi, p + 1) if i in flagged else (lo, hi, p)
+                for i, (lo, hi, p) in enumerate(kinds.segs)]
+        dev = rows.positions.device
+        flat = _host_ints(kinds.group_rows(kinds.verify, 2), dev)
+        vi = _host_ints(kinds.verify, bt.device)
+        sv = None if kinds.spec_slots is None else kinds.spec_slots[vi]
+        pos_g, sl_g = self._shift_from_carry(rows.positions[flat], rows.slots[flat],
+                                             bt.index_select(0, vi), sv, carry.rows)
+        positions = rows.positions.clone()
+        positions[flat] = pos_g.to(positions.dtype)
+        slots = rows.slots.clone()
+        slots[flat] = sl_g.to(slots.dtype)
+        return segs, rows._replace(positions=positions, slots=slots)
 
     def _region_spec(self, kinds: _SpecSegments, keys):
         """`prefill_ragged`'s ``spec``: the decode-region segments, their keys and
@@ -5496,7 +6386,7 @@ class V4ForCausalLM(nn.Module):
             return
         cap = int(ctx.buffer_for("prefill").max_tokens)
         if n_rows > cap:
-            raise ValueError(f"a merged MTP step of {n_rows} token rows does not fit the mega "
+            raise ValueError(f"a ragged MTP step of {n_rows} token rows does not fit the mega "
                              f"MoE prefill buffer ({cap} rows)")
 
     def _live_rows(self, block_table, slot_mapping, segs):
@@ -5523,61 +6413,146 @@ class V4ForCausalLM(nn.Module):
         return ids
 
     def _decode_region_tail(self, stream, rows: _Rows, kinds: _SpecSegments, out,
-                            short: bool = False) -> None:
-        """The decode step's tail (`_draft_after_stack`) on the stream of the
-        decode-region rows: the 1-token rows as `_decode_paged(groups=1)` runs
-        them, then the verify rows as the verify step does (``1 + K`` groups,
-        group-major). Logits go to every one of their rows; with ``short``, to
-        each segment's row of the short result, its last token's logits (the last
-        group)."""
-        from tnd.models.deepseek_v4_stacked_experts import decode_step_route
+                            short: bool = False) -> list:
+        """The decode step's tail on the stream of the decode-region rows, up to the
+        MTP block: the head and the accept decision, for the 1-token rows as
+        `_decode_paged(groups=1)` runs them, then for the verify rows as the verify
+        step does (``1 + K`` groups, group-major; `_head_accept`). Logits go to every
+        one of their rows; with ``short``, to each segment's row of the short result,
+        its last token's logits (the last group).
+
+        Returns one `_MtpPart` per non-empty kind: the rows the MTP block runs on and
+        the rows whose draft is kept. The step's one MTP pass (`_mtp_one_pass`) runs
+        them with the prompt and chunk rows."""
         dev = stream.device
-        for idx, groups in ((kinds.plain, 1), (kinds.verify, 1 + kinds.k)):
+        parts = []
+        for kind, idx, groups in (("plain", kinds.plain, 1), ("verify", kinds.verify, 1 + kinds.k)):
             if not idx:
                 continue
-            flat = _host_ints(kinds.group_rows(idx, groups), dev)
+            flat_rows = kinds.group_rows(idx, groups)
+            flat = _host_ints(flat_rows, dev)
             sub = rows.pick(flat, _host_ints(idx, dev), groups)
-            with decode_step_route():
-                logits = self._draft_after_stack(stream.index_select(0, flat).unsqueeze(1), sub,
-                                                 groups, graph_safe=False)
+            logits, a, keep = self._head_accept(stream.index_select(0, flat).unsqueeze(1),
+                                                sub, groups)
             if short:
                 at = _host_ints(kinds.last_rows(idx, True), dev)
                 out[at] = logits[(groups - 1) * len(idx):].to(out.dtype)
             else:
-                out[flat] = logits.to(out.dtype)
+                out[_host_ints(kinds.out_rows(flat_rows), dev)] = logits.to(out.dtype)
+            if keep is None:                       # a 1-token row: every row drafts
+                keep = torch.arange(len(flat_rows), device=dev)
+            parts.append(_MtpPart(kind, flat_rows, [i for _ in range(groups) for i in idx],
+                                  a, keep, sub.keys, groups))
+        return parts
 
     def _seed_segments(self, stream, rows: _Rows, kinds: _SpecSegments, out,
-                       short: bool = False) -> None:
-        """Prompts and later chunks: the head on each one's last row, then the MTP
-        block over the segment as the split route runs it (`_segment_draft`), and
-        its first draft into the store (`_spec_seed`). ``short``: the logits go to
-        the segments' rows of the short result."""
-        if not kinds.seeded:
-            return
-        dev = stream.device
-        last = _host_ints(kinds.last_rows(kinds.seeded, False), dev)
-        logits = self.stack._head(stream.index_select(0, last))                 # [n, V]
-        at = _host_ints(kinds.last_rows(kinds.seeded, True), dev) if short else last
-        out[at] = logits.to(out.dtype)
-        n = logits.float().argmax(-1)
-        slots = kinds.spec_slots
-        for k, i in enumerate(kinds.seeded):
-            lo, hi, p = kinds.segs[i]
-            part = (stream[lo:hi], rows.ids[lo:hi], rows.slots[lo:hi], rows.bt[i])
-            self._spec_seed(rows.bt[i:i + 1], self._segment_draft(part, n[k], p),
-                            None if slots is None else slots[i:i + 1])
+                       short: bool = False) -> list:
+        """Prompts and later chunks: the head on each one's last row; ``short``: the
+        logits go to the segments' rows of the short result. Returns their share of
+        the step's one MTP pass (`_mtp_one_pass`), one `_MtpPart` for all of them,
+        which seeds each one's first draft as `_spec_seed` does.
 
-    def _segment_draft(self, part, n, start: int):
-        """The MTP block over ONE segment, ``part = (stream [s, hc, d], ids [s],
-        slots [s], block row)``, ``n`` the head's argmax at its last row: a prompt
-        (``start == 0``) as `prefill_paged(with_mtp=True)` runs it
-        (`_mtp_prefill_from`), a later chunk as the decode road does (`_mtp_chunk`).
-        Returns the draft ``[1]``."""
-        stream, ids, slots, brow = part
-        if start == 0:
-            return self.stack._mtp_prefill_from(stream.unsqueeze(0), ids.view(1, -1), n.view(1),
-                                                (self._win, slots, brow, None))
-        return self.stack._mtp_chunk(stream.unsqueeze(1), ids, n, (self._win, brow, slots, start))
+        The MTP rows of a segment are the rows the split route runs the block on: a
+        prompt (first position 0) every row, as `_mtp_prefill_from`; a later chunk the
+        needed rows (`V4LayerStack._mtp_rows_to_run`) when the window may narrow,
+        every row otherwise, as `_mtp_chunk`. Row t is fed the segment's token t + 1;
+        the last row takes the head's argmax there, and it is the kept row."""
+        if not kinds.seeded:
+            return []
+        dev = stream.device
+        last_rows = kinds.last_rows(kinds.seeded, False)
+        last = _host_ints(last_rows, dev)
+        logits = self.stack._head(stream.index_select(0, last))                 # [n, V]
+        at = (kinds.last_rows(kinds.seeded, True) if short else kinds.out_rows(last_rows))
+        out[_host_ints(at, dev)] = logits.to(out.dtype)
+        n = logits.float().argmax(-1)
+        flat, segs, kept = [], [], []
+        for i in kinds.seeded:
+            lo, hi, p = kinds.segs[i]
+            run = range(hi - lo)
+            cut = None if p == 0 else self.stack._mtp_rows_to_run(self._win, p, hi - lo)
+            if cut is not None:
+                run = [*range(cut[0]), *range(cut[1], hi - lo)]
+            flat += [lo + r for r in run]
+            segs += [i] * len(run)
+            kept.append(len(flat) - 1)
+        # the token after each row: the next row's token; each segment's last row
+        # takes the head's argmax (its index is clamped into the step, then replaced)
+        nxt = rows.ids.index_select(0, _host_ints(
+            [min(f + 1, int(rows.ids.shape[0]) - 1) for f in flat], dev)).to(torch.long)
+        keep = _host_ints(kept, dev)
+        nxt = nxt.index_copy(0, keep, n.to(torch.long))
+        keys = rows.keys.index_select(0, _host_ints(kinds.seeded, rows.keys.device))
+        return [_MtpPart("seeded", flat, segs, nxt, keep, keys, 1)]
+
+    def _mtp_one_pass(self, stream, rows: _Rows, parts: list, rg) -> None:
+        """THE STEP'S ONE MTP PASS: one `V4MTPBlock.decode_rows` call over every row
+        of ``parts`` (`_decode_region_tail`, `_seed_segments`), so the MTP block's FFN
+        runs once per ragged forward, whatever kinds of rows the step holds. No call
+        when ``parts`` holds no row (a ragged forward always has a row that needs a
+        draft; the parts are empty only when a test removes them).
+
+        The rows are laid end to end, part after part. Each row carries its own
+        block-table row, position, slot and window plan, so one call over rows of
+        different sequences computes what one call per kind did: the window write
+        precedes the attention, and no two rows of one call belong to two segments of
+        one sequence. ``keep`` is every part's kept rows, offset into the
+        concatenation. ``chunk_start`` is not passed: on this window-only layer it
+        only switches off the side streams (`_check_keep`). The call runs under the
+        decode step's MoE route (`decode_step_route`), as the decode rows' calls did;
+        the prompt and chunk rows ran outside it before.
+
+        The window plan runs graph-safe (a clamp, no device read). The bound it would
+        read back is checked on host ints first, by the ragged step's own block check
+        (``rg``, the `RaggedStep` of this forward: `RaggedStep.check_blocks`). That
+        check already ran in the stack's first window layer, on the same segment table
+        and block table, so this call answers from its cache. It covers every segment's
+        last position ``p + (hi - lo) - 1``, so every position the plan reads has a
+        block column and the clamp changes no value. In a sync step ``p`` is the row's
+        true first position. In an async step a flagged verify row's ``p`` is the
+        later start (`_ragged_carry_in`), and the device fix-up (`_shift_from_carry`)
+        moves the row up by the accepted count less one, 0 or 1, so it ends at or
+        below that start. That holds for K = 1 only: the carry-in adds 1, not K, and a
+        verify row with K > 1 is refused (`_verify_spec_k`). It also relies on a
+        request having at most one unfolded verify frame when its next row is planned.
+
+        Afterwards each part's drafts go to the store (`_store_drafts`)."""
+        parts = [p for p in parts if p.flat]
+        if not parts:
+            return
+        from tnd.models.deepseek_v4_stacked_experts import decode_step_route
+        rg.check_blocks(int(self._win.block_size))
+        dev = stream.device
+        flat = _host_ints([f for p in parts for f in p.flat], dev)
+        bt = rows.bt.index_select(0, _host_ints([s for p in parts for s in p.segs],
+                                                rows.bt.device))
+        positions = rows.positions.index_select(0, flat)
+        offs = np.cumsum([0] + [len(p.flat) for p in parts])
+        keep = torch.cat([p.keep + int(o) for p, o in zip(parts, offs)])
+        win = self._win
+        ws, wv = win.plan_window(bt, positions, self.stack.mtp.attn.window_size,
+                                 graph_safe=True)
+        win_plan = (ws, wv, torch.where(wv, ws, torch.full_like(ws, -1)).to(torch.int32))
+        # Mega MoE's prompt buffer P: on one GPU a ragged forward always holds a prompt or
+        # a later chunk (`ragged_step_wanted`), its main layers run the prefill loop on P,
+        # and in the overlap split it is the prefill half. Under the EP convoy a ragged
+        # forward may hold only one-token admissions (`_lockstep_mtp_step`); there the
+        # buffer is chosen by the group-agreed rows (`MegaFFNContext.buffer_for` reads
+        # ``_ep_pad_rows``), never by this mark
+        with decode_step_route(), prompt_side(self.stack.mtp.ffn):
+            dl = self.stack.mtp.decode_rows(
+                stream.index_select(0, flat).unsqueeze(1),
+                torch.cat([p.next_ids.to(torch.long) for p in parts]),
+                embed=self.stack.embed, lm_head=self.stack.lm_head,
+                freqs_cis=self.stack.mtp_freqs(), window=win, block_table=bt,
+                positions=positions, slots=rows.slots.index_select(0, flat),
+                win_plan=win_plan, keep=keep)              # [kept rows, V]
+        drafts = dl.float().argmax(-1)
+        at = 0
+        for p in parts:
+            k = int(p.keep.shape[0])
+            self._store_drafts(p.keys, drafts[at:at + k], p.groups)
+            at += k
 
     def _lockstep_context_row(self, i, p, token_ids, slot_mapping, block_table, qsl,
                               out, T_pad, out_row: int | None = None) -> None:
@@ -5776,147 +6751,112 @@ class V4ForCausalLM(nn.Module):
         self._spec_draft[b0] = draft.to(self._spec_draft.dtype)
         self._spec_reject.index_fill_(0, b0, 0)
 
-    @contextlib.contextmanager
-    def _sub_host_rows(self, qsl, rows, sub_qsl):
-        """`_host_rows` narrowed to the step rows ``rows`` for the forward run
-        inside the block (`slice_host_rows`); the whole step's after it."""
-        whole = self._host_rows
-        self._host_rows = slice_host_rows(whole, qsl, rows, sub_qsl)
-        try:
-            yield
-        finally:
-            self._host_rows = whole
+    def _pairs_into(self, out, step, qsl, pairs, nv: int, max_seq_len: int, spec_slots,
+                    compact: bool, t0, eager: bool = False, ep_tokens: int = 0):
+        """`_forward_paged`'s last part under MTP: the step rows ``pairs`` (two
+        positions each; the last ``nv`` verify, the ones before are padded rows)
+        as one batch on the decode road, `_decode_step` with ``groups=2``, into
+        ``out``. ``compact`` is the short layout (`sampled_rows_only`, one row
+        per request), never the caller's compact: row i holds request i's
+        sampled row (`_pick_decode_rows`). Else both positions sit at their flat
+        rows.
+        ``step``: the whole step's (token_ids, positions, slot_mapping,
+        block_table). ``t0``: the step's first `_spec_mark`, None without
+        TND_STEP_PROFILE (`_record_verify_step`). ``eager``: run the verify forward
+        eagerly, no verify graph replayed or captured (`_decode_pairs`).
+        ``ep_tokens``: the convoy's ``T_group``, passed by the MTP convoy step
+        (`_lockstep_mtp_step`) for `_decode_pairs`' EP replay rule (E4)."""
+        token_ids, positions, slot_mapping, block_table = step
+        dev, B = token_ids.device, len(pairs)
+        flat = _host_ints([int(qsl[i]) + j for i in pairs for j in (0, 1)], dev)
+        rows = _host_ints(pairs, dev)
+        t_v = _spec_mark() if t0 is not None else 0.0
+        got = self._decode_step(
+            token_ids[flat], positions[flat], slot_mapping[flat], block_table[rows],
+            max_seq_len, spec_slots=None if spec_slots is None else spec_slots[rows],
+            groups=2, carry=self._verify_carry(pairs, dev), eager=eager,
+            ep_tokens=ep_tokens).to(out.dtype)
+        self._keep_verify_tail(B, nv)
+        if compact:
+            out[rows] = _pick_decode_rows(got, B, nv, True)
+        else:
+            out[flat] = got
+        self._note_verify_graph(B < len(qsl) - 1)
+        if t0 is not None:
+            _record_verify_step(t0, t_v, B, int(token_ids.shape[0]) - 2 * B,
+                                bool(getattr(self, "_concurrent_prefill", False)))
 
-    def _forward_spec(self, token_ids, positions, slot_mapping, block_table,
-                      qsl, n_seqs, verify_rows, max_seq_len, dev, dtype,
-                      spec_slots=None, compact: bool = False):
-        """A step with verify rows: those go through `_verify_paged` as one
-        two-row batch; every other row takes the ordinary paged path.
+    def _decode_only_width(self, T: int, num_decodes: int, num_prefills: int,
+                           spec_verify_mask) -> int:
+        """Tokens per row of a decode-only step, from host ints (no device read):
+        1 when every row has one token; 2 under MTP when every row has two; 0 for
+        any other step.
 
-        Every MTP step with a verify row comes here, a pure-verify step
-        included (``others`` is empty then). TND_STEP_PROFILE records the two
-        forwards as `v4_spec_prompt` and `v4_spec_verify`, and the whole step by
-        kind (`_record_spec_step`); TND_V4_SPEC_PROFILE=1 makes them GPU time.
+        WHY ``T == 2 * num_decodes`` MEANS EVERY ROW HAS TWO. The scheduler labels
+        a row decode only when it has one token or carries drafts
+        (`label_row`, `draft_slots`, csrc/core/scheduler_core.cpp); V4's MTP runs
+        at K = 1 (`serve.py` and `llm.py` set it, `ModelDraftProposer` refuses any
+        other K), so a decode row has 1 or 2 tokens. With pad mode on
+        (`BatchAssembler::set_pad_decode_rows`) every decode row has 2: a verify
+        row, or a padded row without a draft, the padded rows first."""
+        if num_prefills != 0 or T <= 0:
+            return 0
+        if num_decodes == T:
+            return 1
+        return 2 if self.spec_active and T == 2 * num_decodes else 0
 
-        It returns logits for both rows of every verify row and for the last
-        row of every other request. The other rows of the result are unwritten
-        memory. The model runner reads no other row: it samples the last row of
-        each request (`sample_indices`), and the accept decision comes from
-        `take_spec_accept`.
+    def _verify_count(self, num_verify: int, spec_verify_mask) -> int:
+        """The step's verify rows: ``num_verify`` when given, else the runner's host
+        mask's sum. Never a device read."""
+        if num_verify or spec_verify_mask is None:
+            return int(num_verify)
+        if self._host_verify_mask is None:
+            raise ValueError("a verify mask came without num_verify and without the "
+                             "runner's host mask; the caller must pass num_verify")
+        return int(sum(_host_mask(spec_verify_mask, self._host_verify_mask)))
 
-        ``compact`` (`forward(sample_indices=...)`, `LogitRows`): request i's rows
-        only, in request order -- one row for an ordinary request, two for a
-        verify request -- instead of ``[T, vocab]``. Else `sampled_rows_only`
-        (the served path): ``[n_seqs, vocab]``, request i's last row at row i -- a
-        verify request's draft row, the row the batch assembler names in
-        ``sample_indices`` (`select_sampled_logits` reads it as it is)."""
+    def _verify_only_step(self, token_ids, positions, slot_mapping, block_table, B: int,
+                          max_seq_len: int, spec_slots, compact: bool, nv: int):
+        """A decode-only MTP step: B two-position rows, the last ``nv`` verify rows,
+        the ones before padded rows, ``token_ids`` ``[2B]``
+        interleaved per row, through the decode road as given (`_decode_step`
+        with ``groups=2``). What `_pairs_into` does for such a step inside
+        `_forward_paged`, without its gathers and its result copy:
+
+        * the result: `_decode_pairs` returns the interleaved ``[2B, vocab]``,
+          which IS the full layout; compact and `sampled_rows_only` are views of it
+          when every row verifies (`_pick_decode_rows`). Its dtype is the head's,
+          the dtype `forward` asks for, so no cast.
+        * every row has two tokens by construction (`_decode_only_width`), so the
+          per-row length check has nothing to check;
+        * `_clear_admitted_reject` clears the rows from ``num_decodes`` on: none.
+        * the carry, `_note_verify_graph` and the STEP_PROFILE records are the
+          same as `_pairs_into`'s."""
+        if int(block_table.shape[0]) != B:
+            block_table = block_table[:B]                 # a view: rows past B are pads
+            spec_slots = None if spec_slots is None else spec_slots[:B]
         _prof = STEP_PROFILE.enabled
-        _t_step = _spec_mark() if _prof else 0.0
-        ms_prompt = 0.0
-        n_prompt = 0
-        T = token_ids.shape[0]
-        vset = set(verify_rows)
-        others = [i for i in range(n_seqs) if i not in vset]
-        # `short`: one row per request (`sampled_rows_only`); `compact` keeps both
-        # rows of a verify request (`LogitRows`)
-        short = bool(self.sampled_rows_only) and not compact
-        if compact or short:
-            # request i's first row in the result: 2 rows per verify request when
-            # `compact`, else row i
-            start, k = [], 0
-            for i in range(n_seqs):
-                start.append(k)
-                k += 2 if compact and i in vset else 1
-            out = torch.empty(k, self.vocab_size, device=dev, dtype=dtype)
-        else:
-            out = torch.empty(T, self.vocab_size, device=dev, dtype=dtype)
-        if others:
-            flat = torch.cat([torch.arange(int(qsl[i]), int(qsl[i + 1]), device=dev)
-                              for i in others])
-            sub_qsl = [0]
-            for i in others:
-                sub_qsl.append(sub_qsl[-1] + int(qsl[i + 1]) - int(qsl[i]))
-            rows_t = _host_ints(others, dev)
-            # Each request's last row in the sub-batch. `_to_device` copies the
-            # host lists through pinned memory, so the host does not wait for
-            # the stream to drain.
-            sub_last = _host_ints([s - 1 for s in sub_qsl[1:]], dev)
-            n_prompt = sub_qsl[-1]
-            _t = _spec_mark() if _prof else 0.0
-            # These rows' slots, not None: a prompt row here seeds its first
-            # draft, and without its slot `_spec_key` falls back to the first
-            # block id. That id then indexes the slot-sized `_spec_draft`, so
-            # the seed lands on whichever request owns that slot -- which may be
-            # a verify row of this same step, read just below.
-            # And these rows' host rows, not the whole step's (M0 step 10).
-            # `inner` is [len(others), vocab], sub-request k at row k, when
-            # `compact` or `sampled_rows_only` asks for the short result
-            # (`_forward_paged`), else [T_sub, vocab] with sub-request k at its
-            # last flat row `sub_last[k]`.
-            with self._sub_host_rows(qsl, others, sub_qsl):
-                inner = self._forward_paged(token_ids[flat], positions[flat],
-                                            slot_mapping[flat], block_table[rows_t],
-                                            sub_qsl, len(others), dev, dtype,
-                                            spec_slots=None if spec_slots is None
-                                            else spec_slots[rows_t], compact=compact)
-            # Copy each request's last row only, the one the sampler reads. A
-            # later chunk writes no other row of `inner`. An eager prompt writes
-            # its other rows, and they are not copied: nothing reads them.
-            # Copying all rows cost 9.15 ms per mixed step at 16,384 rows on a
-            # B300 (MTP spec logits, last row only). `flat[k]` is the
-            # step row of sub-batch row k. The layout is read from the shape (a
-            # host int, no device read); when every other row has one token the
-            # two layouts are the same rows.
-            src = inner if int(inner.shape[0]) == len(others) else inner[sub_last]
-            out[_host_ints([start[i] for i in others], dev) if compact or short
-                else flat[sub_last]] = src
-            if _prof:
-                ms_prompt = (_spec_mark() - _t) * 1e3
-                STEP_PROFILE.record("v4_spec_prompt", n_prompt, ms_prompt)
-        for i in verify_rows:
-            if int(qsl[i + 1]) - int(qsl[i]) != 2:
-                raise ValueError(
-                    f"verify row {i} has {int(qsl[i + 1]) - int(qsl[i])} tokens; the MTP "
-                    f"verify step is two rows per sequence (K=1). query_start_loc="
-                    f"{[int(v) for v in qsl]}, verify rows={verify_rows} -- a row that "
-                    f"is not a K+1 decode step was flagged as verify (a stale "
-                    f"is_spec_verify mask on a reused batch dict, or a prefill chunk "
-                    f"of length K+1)")
-        # `flat_v`: the verify rows' two flat token rows, which index the inputs.
-        # Their logits go to the same rows in the full result, to the
-        # rows from `start[i]` in the compact one. The two differ whenever a
-        # multi-token request precedes a verify request in the batch. `short`:
-        # row i takes request i's last row only (`_out_last`), the second of its
-        # pair in `_verify_paged`'s request-major result.
-        flat_v = torch.cat([torch.arange(int(qsl[i]), int(qsl[i]) + 2, device=dev)
-                            for i in verify_rows])
-        rows_v = _host_ints(verify_rows, dev)
         _t = _spec_mark() if _prof else 0.0
-        got_v = self._verify_paged(
-            token_ids[flat_v], positions[flat_v], slot_mapping[flat_v],
-            block_table[rows_v], max_seq_len,
-            spec_slots=None if spec_slots is None else spec_slots[rows_v],
-            carry=self._verify_carry(verify_rows, dev)).to(dtype)
-        if short:
-            out[rows_v] = got_v.view(len(verify_rows), 2, -1)[:, -1]
-        else:
-            out[torch.cat([torch.arange(start[i], start[i] + 2, device=dev)
-                           for i in verify_rows]) if compact else flat_v] = got_v
-        self._note_verify_graph(bool(others))
+        logits = self._decode_step(token_ids, positions, slot_mapping, block_table, max_seq_len,
+                                   spec_slots=spec_slots, groups=2,
+                                   carry=self._verify_carry(slice(0, B), token_ids.device))
+        self._keep_verify_tail(B, nv)
+        self._note_verify_graph(False)
         if _prof:
-            _t_end = _spec_mark()
-            ms_verify = (_t_end - _t) * 1e3
-            STEP_PROFILE.record("v4_spec_verify", len(verify_rows), ms_verify)
-            record = (_record_split_step if getattr(self, "_concurrent_prefill", False)
-                      else _record_spec_step)
-            record(_t_step, _t_end, (len(verify_rows), n_prompt), (ms_prompt, ms_verify))
-        return out
+            _record_verify_step(_t, _t, B, 0, bool(getattr(self, "_concurrent_prefill", False)))
+        if compact or self.sampled_rows_only:
+            return _pick_decode_rows(logits, B, nv, not compact)
+        return logits
 
     def _note_verify_graph(self, other_rows: bool) -> None:
         """`_last_decode_graph` for a verify step, which the model runner's split
         reads as "the decode half replayed a graph" (`_forward_overlap`): the
         verify forward replayed one, and so did the other rows' forward when
-        there were any (`_forward_paged` set the flag for them just before)."""
+        there were any. `_forward_paged` sets `_last_decode_graph` only when the
+        step has 1-token rows (`_decode_rows`). In a step with prompt rows and
+        rows of two positions but no 1-token row, nothing sets it in that step,
+        so the value read here is the previous step's (as it was before
+        2026-11-30)."""
         others_ok = (not other_rows) or bool(getattr(self, "_last_decode_graph", False))
         self._last_decode_graph = bool(getattr(self, "_last_verify_graph", False)) and others_ok
 
@@ -5942,8 +6882,16 @@ class V4ForCausalLM(nn.Module):
         samples, ``LogitRows.gather``. Given, the result is COMPACT: request i's
         rows only, in request order -- one row (its last, ``qsl[i+1] - 1``, where
         `csrc/core/batch_assembler.cpp` puts ``sample_indices``) or, for an MTP
-        verify request, its two rows in their flat order. The head runs on those
-        rows only. ``None``: ``[T, vocab]`` as before, where only the sampled
+        verify request, its two rows in their flat order. Without MTP rows of two
+        positions in the step, the head runs on those rows only. With them,
+        `_forward_paged` runs in the full ``[T, vocab]`` layout and this method
+        then picks the caller's rows from it: an eager prompt runs the head over
+        every one of its rows, so a 16,384-row prompt writes 16,384 x 129,280 x
+        2 bytes = 3.95 GiB of bf16 head output on V4-Flash. The values of
+        ``sample_indices`` are then read, not only counted: they must be the
+        rows `LogitRows.gather` gives (a padded row's first position). No served
+        V4 path passes ``sample_indices``: V4 has no `takes_sample_indices`.
+        ``None``: ``[T, vocab]`` as before, where only the sampled
         rows of a multi-token request are guaranteed written.
         """
         if token_ids.dim() != 1:
@@ -5971,14 +6919,33 @@ class V4ForCausalLM(nn.Module):
         # only safe when no rank prefills: otherwise a decode-only rank at
         # T_group (no pad rows, so num_prefills == 0) must still run the
         # lockstep forwards in `_forward_paged` (tnd._ep_runner.group_prefills).
+        # Under MTP a decode-only step whose rows all have two positions (verify
+        # rows, padded rows) takes the same shortcut (`_decode_only_width`).
         from tnd._ep_runner import group_prefills
-        if (slot_mapping is not None and block_table is not None
-                and num_prefills == 0 and num_decodes == T and T > 0
+        width = self._decode_only_width(T, num_decodes, num_prefills, spec_verify_mask)
+        if (slot_mapping is not None and block_table is not None and width
                 and not (group_prefills(self._ep_plan) and self._ep_moes())):
-            # one row per request already: the compact result IS the decode result
-            _check_sample_rows(sample_indices, T)
+            # Under MTP with pad mode every convoy round with a real row is prefill-class
+            # (a pair counts as a prefill row), so a convoy step where no rank prefills and
+            # this rank holds rows is a state the convoy cannot reach. Stop loudly, before
+            # any exchange: every rank holds the same agreement, so every rank stops here.
+            self._refuse_mtp_decode_round(T)
+            # one row per request, two per verify request
+            nv = self._verify_count(num_verify, spec_verify_mask) if width == 2 else 0
+            B = int(num_decodes)
+            if 0 < nv < B:           # padded rows first: the verify rows must be the last nv
+                host = self._host_verify_mask
+                if host is None and not getattr(spec_verify_mask, "is_cuda", False):
+                    host = _host_mask(spec_verify_mask)
+                if host is not None and not all(host[B - nv:B]):
+                    raise ValueError(f"the {nv} verify rows are not the last of {B} decode rows")
+            _check_sample_rows(sample_indices, B + nv)
             self._window(kv_cache, dev, dtype)
             self._take_plane_table(window_plane_table, block_table, slot_mapping)
+            if width == 2:
+                return self._verify_only_step(token_ids, positions, slot_mapping, block_table,
+                                              int(num_decodes), max_seq_len, spec_slots,
+                                              compact, nv)
             # TND_V4_DECODE_PROFILE (deepseek_v4_chunk_profile.py): GPU time of a
             # decode step by region. Off: one attribute check. Never a step that
             # would capture a selecting graph (captured lazily, on first use).
@@ -6018,22 +6985,43 @@ class V4ForCausalLM(nn.Module):
                     if self.spec_active else None)
             self._clear_admitted_reject(block_table, spec_slots,
                                         (int(num_decodes), n_seqs), mask)
-            verify_rows = [i for i in range(n_seqs) if mask[i]] if mask is not None else []
-            if verify_rows:
-                _check_sample_rows(sample_indices, n_seqs + len(verify_rows))
-            # A compact caller (`LogitRows`, two rows per verify request) takes
-            # `_forward_spec`; the merged step writes the full layout or, with
-            # `sampled_rows_only`, the short one.
-            if verify_rows and not compact and self._merges_spec_step(qsl, verify_rows):
-                return self._forward_merged_spec(
-                    _Rows(token_ids, positions, slot_mapping, block_table), qsl,
-                    verify_rows, spec_slots)
-            if verify_rows:
-                return self._forward_spec(token_ids, positions, slot_mapping,
-                                          block_table, qsl, n_seqs, verify_rows,
-                                          max_seq_len, dev, dtype,
-                                          spec_slots=spec_slots, compact=compact)
-            _check_sample_rows(sample_indices, n_seqs)
+            # The decode road's rows: the verify rows, after the decode region's
+            # padded rows (two positions, no draft; `set_pad_decode_rows`).
+            nd = int(num_decodes) if self.spec_active else 0
+            dec = [i for i in range(n_seqs) if (mask is not None and mask[i])
+                   or (i < nd and int(qsl[i + 1]) - int(qsl[i]) == 2)]
+            nv = sum(1 for i in dec if mask[i]) if mask is not None else 0
+            if not all(mask[i] for i in dec[len(dec) - nv:]):
+                raise ValueError(f"the decode rows {dec} do not end in their {nv} verify rows")
+            if (nd > len(dec) and self._ep_plan is not None and self._ep_moes()
+                    and self._mtp_convoy_on()):
+                # THE MTP CONVOY STEP TAKES PAIRS ONLY in its decode region. A decode row of
+                # one token means the C++ assembler's pad mode is off while the model's
+                # predicate says on: a server that skipped `tnd.serve`'s pad-mode wiring,
+                # which `tnd.serve.mtp_pad_mode_refusal` stops at start on every rank. This
+                # is the LAST GUARD and it stops THIS RANK ONLY: it keys on this rank's own
+                # rows, so in a prompt-class round its peers enter `_lockstep_mtp_step`'s
+                # exchanges and wait for it; the convoy then fails through its stall bound.
+                raise RuntimeError(
+                    f"EP lockstep: {nd - len(dec)} decode row(s) of one token reached the "
+                    "MTP convoy step; it needs the assembler's pad mode "
+                    "(set_pad_decode_rows), which tnd.serve turns on by "
+                    "mtp_skips_load_decode_graphs")
+            _check_verify_row_lengths(qsl, dec)
+            _check_sample_rows(sample_indices, n_seqs + nv)
+            # Every such step is one `_forward_paged`. Its rows of two positions run
+            # last on the per-kind road (`_pairs_into`), or as segments of the one
+            # ragged forward when the step goes ragged (`_ragged_spec_rows`). A
+            # compact caller with such rows gets its rows picked from the full
+            # layout (`LogitRows.gather`).
+            full = compact and bool(dec)
+
+            def run():
+                return self._forward_paged(token_ids, positions, slot_mapping,
+                                           block_table, qsl, n_seqs, dev, dtype,
+                                           spec_slots=spec_slots, max_seq_len=max_seq_len,
+                                           compact=compact, pairs=dec, nv=nv, full=full)
+            out = None
             # TND_V4_CHUNK_PROFILE (deepseek_v4_chunk_profile.py): GPU time of
             # a context-chunk step by region. Off: one attribute check. Armed:
             # one host read of the rows' first positions per mixed step.
@@ -6042,17 +7030,10 @@ class V4ForCausalLM(nn.Module):
                 firsts = positions[[int(qsl[i]) for i in range(n_seqs)]].tolist()
                 step = CHUNK_PROFILE.step_info(lens, firsts)
                 if step is not None:
-                    return CHUNK_PROFILE.run(
-                        lambda: self._forward_paged(token_ids, positions, slot_mapping,
-                                                    block_table, qsl, n_seqs, dev, dtype,
-                                                    spec_slots=spec_slots,
-                                                    max_seq_len=max_seq_len,
-                                                    compact=compact),
-                        step)
-            return self._forward_paged(token_ids, positions, slot_mapping,
-                                       block_table, qsl, n_seqs, dev, dtype,
-                                       spec_slots=spec_slots, max_seq_len=max_seq_len,
-                                       compact=compact)
+                    out = CHUNK_PROFILE.run(run, step)
+            if out is None:
+                out = run()
+            return out.index_select(0, sample_indices.to(out.device).long()) if full else out
 
         # The per-sequence token loop (no paged arenas from the runner): a test and
         # reference path, never served. It keeps [T, vocab] and narrows at the end.
@@ -7261,18 +8242,39 @@ def _free_gib(like):
         return None
 
 
+#: `_SelectGraphs.bucket_for`'s default lane: any lane, no failed-key check. Its own
+#: object, because ``None`` is a real lane width (the non-selecting decode step).
+_ANY_LANE = object()
+
+
+def _lane_rank(kmax) -> int:
+    """A sort key for a lane width: the non-selecting lane (``None``) first, then the
+    selecting widths ascending. Every EP rank computes the same order from it."""
+    return -1 if kmax is None else int(kmax)
+
+
+def _lane_name(kmax) -> str:
+    """A lane width as the log lines and the planner name it."""
+    return "none (no selection)" if kmax is None else str(int(kmax))
+
+
 class _SelectGraphs:
-    """CUDA graphs of the SELECTING decode step, `V4ForCausalLM._decode_paged`
-    with ``select_kmax``, one per ``(batch bucket, lane width, block-table
-    shape)`` (docs/plans/2026-09-28-deepseek-v4-flash-70m-tpm-b200-b300.md
+    """CUDA graphs of the decode step this model records itself,
+    `V4ForCausalLM._decode_paged`, one per ``(batch bucket, lane width,
+    block-table shape)`` (docs/plans/2026-09-28-deepseek-v4-flash-70m-tpm-b200-b300.md
     Step 1).
+
+    Lane width ``None`` is the NON-SELECTING decode step: every row's context is
+    at most `graph_ctx_limit`, so no CSA layer selects. These graphs replace the
+    model runner's own decode graphs (`CUDAGraphRunner`), which this model never
+    records (`plain_decode_graphs_skip`). They hold the forward only; the model
+    runner samples outside them. An int lane width is the SELECTING step below.
 
     Past `graph_ctx_limit` a CSA layer's lightning indexer picks `index_topk`
     of its compressed entries. The eager step sizes the indexer lane's gather
     from a host read of the entry count; this family gathers a static width
     instead -- the context bucket divided by the ratio -- and masks the
-    padding, so the step, top-k included, replays. The model runner's own
-    decode graphs never see these steps (`cuda_graph_ok` is False for them).
+    padding, so the step, top-k included, replays.
 
     Static inputs per key: ``ids / pos / sl [Bb]`` and ``bt [Bb, cols]``;
     rows past the real B are dummies (slot -1, block table = trash) exactly
@@ -7326,23 +8328,43 @@ class _SelectGraphs:
         # captured again lazily; a batch takes the next bucket up instead
         self.failed: set = set()
 
-    def bucket_for(self, B: int, kmax=None, bt=None):
-        """The smallest bucket that holds ``B`` rows; with ``kmax`` and ``bt``, the
-        smallest whose key did not fail at load (`failed`)."""
+    def bucket_for(self, B: int, kmax=_ANY_LANE, bt=None):
+        """The smallest bucket that holds ``B`` rows; with ``kmax`` (``None`` too:
+        the non-selecting lane) and ``bt``, the smallest whose key did not fail at
+        load (`failed`)."""
         for b in self.buckets:
-            if b >= B and (kmax is None or self.key(b, kmax, bt) not in self.failed):
+            if b >= B and (kmax is _ANY_LANE or self.key(b, kmax, bt) not in self.failed):
                 return b
         return None
 
+    @staticmethod
+    def ctx_limit(model, kmax) -> int:
+        """The longest context a graph of lane width ``kmax`` serves:
+        `graph_ctx_limit` for the non-selecting lane (``None``), the width's
+        context bucket (width x the indexer's ratio) for a selecting one."""
+        return int(model.graph_ctx_limit) if kmax is None else int(kmax) * model._indexed_ratio()
+
+    @staticmethod
+    def warm_seq_len(model, kmax) -> int:
+        """The ``max_seq_len`` the warm-ups and the eager price runs pass to
+        `_decode_paged`. For the non-selecting lane it is `graph_ctx_limit`: a
+        positive bound under the limit takes the same branch the recording takes
+        (no selection, graph safe), so the warm-ups compile and allocate what the
+        capture records. With 0 the eager step would read the entry count from the
+        device and take its eager branch. A selecting lane passes 0: ``select_kmax``
+        decides its branch."""
+        return int(model.graph_ctx_limit) if kmax is None else 0
+
     def eager_prices(self, model, w: tuple, bbs) -> list:
-        """``[(rows, ms)]``: eager selecting forwards of real-looking rows at lane
-        width ``w`` for each batch size in ``bbs`` (dummy slots, the trash block:
+        """``[(rows, ms)]``: eager forwards of real-looking rows at lane width ``w``
+        (``None``: the non-selecting step) for each batch size in ``bbs`` (dummy slots, the trash block:
         nothing is written) -- the graph planner's eager seeds, as `measure` takes
         them. A size whose eager run raises has no point."""
         from tnd.graph_fit import time_replays
         kmax, cols, dtype = w
         dev = model.stack.lm_head.weight.device
         at = self.price_position(model, kmax, cols)
+        n = self.warm_seq_len(model, kmax)
         out = []
         for Bb in sorted(set(int(b) for b in bbs)):
             ids = torch.zeros(Bb, dtype=torch.long, device=dev)
@@ -7355,20 +8377,28 @@ class _SelectGraphs:
                 # raises (`_need_spec_slots`), and the except below would hide it.
                 trash = model._trash_slots(Bb, dev)
                 out.append((Bb, time_replays(
-                    lambda: model._decode_paged(ids, pos, sl, bt, 0, select_kmax=kmax,
+                    lambda: model._decode_paged(ids, pos, sl, bt, n, select_kmax=kmax,
                                                 spec_slots=trash),
                     reps=2)))
             except Exception as e:  # noqa: BLE001 -- no eager point
-                logger.info("V4 selecting decode: no eager price at %d rows (%s)", Bb, e)
+                logger.info("V4 decode lane %s: no eager price at %d rows (%s)",
+                            _lane_name(kmax), Bb, e)
         return out
 
     @staticmethod
-    def key(Bb: int, kmax: int, bt: torch.Tensor) -> tuple:
-        """The bank key: batch bucket, lane width, block-table width and dtype."""
-        return (int(Bb), int(kmax), int(bt.shape[1]), bt.dtype)
+    def key(Bb: int, kmax, bt: torch.Tensor) -> tuple:
+        """The bank key: batch bucket, lane width (``None``: no selection),
+        block-table width and dtype."""
+        return (int(Bb), None if kmax is None else int(kmax), int(bt.shape[1]), bt.dtype)
 
     @staticmethod
-    def price_position(model, kmax: int, cols: int) -> int:
+    def key_order(key) -> tuple:
+        """A sort key for bank keys: batch bucket, then lane width (`_lane_rank`).
+        The dtype never decides: two keys of one table never share the first three."""
+        return (key[0], _lane_rank(key[1]), key[2])
+
+    @staticmethod
+    def price_position(model, kmax, cols: int) -> int:
         """The position a real-looking price row is run at: the last one the lane
         width ``kmax`` serves, inside the RoPE tables AND inside the block table
         (``cols`` blocks). The widest lane is the first context bucket that HOLDS
@@ -7378,10 +8408,11 @@ class _SelectGraphs:
         and the price run asserted `index out of bounds` on the device, which
         ended every one-GPU start (4x B200 as 4 copies, 2026-11-11). No request
         can sit past the table, so the price is taken at the table's last
-        position."""
+        position. The non-selecting lane (``None``) serves contexts up to
+        `graph_ctx_limit` (`ctx_limit`)."""
         rope = min(model.stack._rope_plain.shape[0], model.stack._rope_compressed.shape[0])
         table = int(cols) * int(model._win.block_size)
-        return max(0, min(int(kmax) * model._indexed_ratio(), rope, table) - 1)
+        return max(0, min(_SelectGraphs.ctx_limit(model, kmax), rope, table) - 1)
 
     def prices(self, model, key) -> tuple:
         """``(pad_ms, real_ms)`` of one replay of ``key``: every row a dummy (token
@@ -7413,18 +8444,20 @@ class _SelectGraphs:
     def measure(self, model, like_bt: torch.Tensor) -> None:
         """The graph planner's load-time seeds, per lane width: one dummy-row and
         one real-looking replay of every captured key (`prices`), and eager
-        forwards of real-looking rows at the smallest and the largest bucket. Off
-        the convoy only (a replay under EP enters the all-to-all)."""
+        forwards of real-looking rows at the smallest and the largest bucket. Only
+        when the forward holds no collective (no EP exchange, no TP group): a
+        replay there enters the all-to-all or the all-reduce."""
         from tnd.graph_fit import time_replays
         dev = like_bt.device
         t0 = time.perf_counter()
-        for key in sorted(self._graphs):
+        for key in sorted(self._graphs, key=self.key_order):
             w = key[1:]
             pts = self.points.setdefault(w, {"pad": {}, "real": {}, "eager": []})
             pts["pad"][key[0]], pts["real"][key[0]] = self.prices(model, key)
-        for w, pts in sorted(self.points.items(), key=lambda t: t[0][:2]):
+        for w, pts in sorted(self.points.items(), key=lambda t: (_lane_rank(t[0][0]), t[0][1])):
             kmax, cols, dtype = w
             at = self.price_position(model, kmax, cols)
+            n = self.warm_seq_len(model, kmax)
             for Bb in sorted({min(pts["pad"]), max(pts["pad"])}):
                 ids = torch.zeros(Bb, dtype=torch.long, device=dev)
                 _price_ids(ids, model)
@@ -7434,13 +8467,14 @@ class _SelectGraphs:
                 try:
                     trash = model._trash_slots(Bb, dev)      # dummy rows: the trash slot
                     pts["eager"].append((Bb, time_replays(
-                        lambda: model._decode_paged(ids, pos, sl, bt, 0, select_kmax=kmax,
+                        lambda: model._decode_paged(ids, pos, sl, bt, n, select_kmax=kmax,
                                                     spec_slots=trash),
                         reps=2)))
                 except Exception as e:  # noqa: BLE001 -- no eager point
-                    logger.info("V4 selecting decode: no eager price at %d rows (%s)", Bb, e)
-            logger.info("V4 selecting decode prices at load, lane width %d: per bucket pads/real "
-                        "ms %s; eager %s", kmax,
+                    logger.info("V4 decode lane %s: no eager price at %d rows (%s)",
+                                _lane_name(kmax), Bb, e)
+            logger.info("V4 decode prices at load, lane width %s: per bucket pads/real "
+                        "ms %s; eager %s", _lane_name(kmax),
                         ", ".join(f"{b}:{pts['pad'][b]:.2f}/{pts['real'][b]:.2f}"
                                   for b in sorted(pts["pad"])),
                         ", ".join(f"{b}:{ms:.1f}" for b, ms in pts["eager"]) or "-")
@@ -7451,21 +8485,22 @@ class _SelectGraphs:
             model._comps["index"].select_faults.zero_()
         if model._select_faults_host is not None:
             model._select_faults_host.zero_()
-        logger.info("V4 selecting decode graphs: prices measured in %.1f s",
+        logger.info("V4 decode graphs: prices measured in %.1f s",
                     time.perf_counter() - t0)
 
     def register(self, model, host) -> None:
         """One graph-planner family per lane width (`tnd.graph_family`): it serves
-        contexts up to its bucket (lane width x the indexer's ratio), one recording
-        per captured batch bucket, seeded with `measure`'s prices."""
-        ratio = model._indexed_ratio()
-        widths = sorted({k[1:] for k in self._graphs}, key=lambda w: w[:2])
+        contexts up to `ctx_limit` (`graph_ctx_limit` for the non-selecting lane,
+        lane width x the indexer's ratio for a selecting one), one recording per
+        captured batch bucket, seeded with `measure`'s prices."""
+        widths = sorted({k[1:] for k in self._graphs}, key=lambda w: (_lane_rank(w[0]), w[1]))
         for w in widths:
             lane = _LaneFamily(self, model, w)
-            lane.fam = host.add_family(lane, f"decode lane width {w[0]}", "decode",
-                                       int(w[0]) * ratio, 1, max(host.max_rows, max(self.buckets)))
+            lane.fam = host.add_family(lane, f"decode lane width {_lane_name(w[0])}", "decode",
+                                       self.ctx_limit(model, w[0]), 1,
+                                       max(host.max_rows, max(self.buckets)))
             pts = self.points.get(w, {"pad": {}, "real": {}, "eager": []})
-            for key in sorted(k for k in self._graphs if k[1:] == w):
+            for key in sorted((k for k in self._graphs if k[1:] == w), key=self.key_order):
                 Bb = key[0]
                 slot = host.planner.add_recording(
                     lane.fam, Bb, self.capture_ms_at.get(key, 0.0), self.warm_ms_at.get(key, 0.0),
@@ -7510,10 +8545,11 @@ class _SelectGraphs:
     def _slots(model, buf):
         return buf["slots"] if model.spec_slots_available else None
 
-    def _warm(self, model, buf, kmax: int, warm: int = 0, phases=None) -> None:
+    def _warm(self, model, buf, kmax, warm: int = 0, phases=None) -> None:
         """Two eager runs on the capture stream, so JIT and allocation happen
         before the capture (one when ``warm``: the kernels are warm from this
-        lane's other recordings). Under EP each enters the all-to-all.
+        lane's other recordings). Under EP each enters the all-to-all. They pass
+        `warm_seq_len`, so they take the branch the recording takes.
 
         With a ``phases`` dict: ``warm_launch_ms`` (host, up to the closing
         ``synchronize``), ``warm_sync_ms`` (that ``synchronize``: the warm-ups plus
@@ -7533,9 +8569,10 @@ class _SelectGraphs:
         stream = self._stream
         stream.wait_stream(torch.cuda.current_stream())
         evs = _timing_events(stream) if phases is not None else None
+        n = self.warm_seq_len(model, kmax)
         with torch.cuda.stream(stream):
             for _ in range(1 if warm else 2):       # dummies only: every write lands in the trash
-                model._decode_paged(buf["ids"], buf["pos"], buf["sl"], buf["bt"], 0,
+                model._decode_paged(buf["ids"], buf["pos"], buf["sl"], buf["bt"], n,
                                     select_kmax=kmax, spec_slots=self._slots(model, buf))
         if evs is not None:
             evs = _timing_events(stream, evs)
@@ -7547,7 +8584,7 @@ class _SelectGraphs:
             phases["warm_sync_ms"] = (time.perf_counter() - t1) * 1e3
             phases["gpu_warm_ms"] = _elapsed_ms(evs)
 
-    def _record(self, model, key, buf, kmax: int, phases=None) -> None:
+    def _record(self, model, key, buf, kmax, phases=None) -> None:
         """The capture itself: records kernels, runs none. With ``fi_family`` set
         (the P-bound family) its FlashInfer decode calls take that family's own
         workspace set (`v4_fi_sparse_decode.capture_family`)."""
@@ -7556,15 +8593,15 @@ class _SelectGraphs:
         with _fi_family(self.fi_family, buf["ids"].device), \
                 graph_capture(g, pool=self._pool, stream=self._stream, **timed):
             buf["out"] = model._decode_paged(
-                buf["ids"], buf["pos"], buf["sl"], buf["bt"], 0, select_kmax=kmax,
-                spec_slots=self._slots(model, buf))
+                buf["ids"], buf["pos"], buf["sl"], buf["bt"], self.warm_seq_len(model, kmax),
+                select_kmax=kmax, spec_slots=self._slots(model, buf))
         self._graphs[key] = g
 
     def _replay(self, model, key) -> None:
         self._graphs[key].replay()
         _LEDGER.replayed()      # one forward's exchanges, all at once
 
-    def _capture(self, model, key, Bb: int, kmax: int, like_bt: torch.Tensor, warm: int = 0,
+    def _capture(self, model, key, Bb: int, kmax, like_bt: torch.Tensor, warm: int = 0,
                  phases=None):
         """Warm up and record ``key``. With a ``phases`` dict (a capture while
         serving, `_LaneFamily.capture`) its host time is split into disjoint spans
@@ -7596,14 +8633,15 @@ class _SelectGraphs:
         if phases is not None:
             phases["free_gib_after"] = _free_gib(like_bt)
             self.phases_at[key] = phases
-        logger.info("V4 selecting decode graph captured: batch %d, lane width %d "
-                    "(context <= %d), block table %s", Bb, kmax,
-                    kmax * model._indexed_ratio(), tuple(buf["bt"].shape))
+        logger.info("V4 decode graph captured: batch %d, lane width %s "
+                    "(context <= %d), block table %s", Bb, _lane_name(kmax),
+                    self.ctx_limit(model, kmax), tuple(buf["bt"].shape))
 
     def capture_all(self, model, keys, like_bt: torch.Tensor, host=None) -> None:
         """Capture the ``(Bb, kmax)`` of ``keys``. With ``host``: one lane width at
-        a time, widest first, its batch buckets as `graph_family.capture_at_load`
-        orders them. Without: in the order given.
+        a time, the non-selecting lane first, then the selecting lanes widest
+        first, each lane's batch buckets as `graph_family.capture_at_load` orders
+        them. Without: in the order given.
 
         One key that fails costs that key only (`failed`; the planner's
         load-time captures): until then the first failure left this loop and the family
@@ -7623,9 +8661,10 @@ class _SelectGraphs:
                 key = self.key(Bb, kmax, like_bt)
                 if key in self._graphs:
                     continue
-                rep = reps.setdefault(int(kmax), gf.LoadReport(f"decode lane width {int(kmax)}"))
+                kmax = key[1]
+                rep = reps.setdefault(kmax, gf.LoadReport(f"decode lane width {_lane_name(kmax)}"))
                 try:
-                    self._capture(model, key, int(Bb), int(kmax), like_bt)
+                    self._capture(model, key, int(Bb), kmax, like_bt)
                 except Exception as e:  # noqa: BLE001 -- that key only
                     self.failed.add(key)
                     if gf.note_failure(rep, int(Bb), e):
@@ -7634,19 +8673,21 @@ class _SelectGraphs:
                 gf.note_recorded(rep, int(Bb), int(self.bytes_at.get(key, 0)))
             for rep in reps.values():
                 (logger.warning if rep.failed else logger.info)("%s", rep.line())
-        ratio = model._indexed_ratio()
         room = host.room if host is not None else None
-        for kmax in sorted({int(k) for _, k in keys} if host is not None else (), reverse=True):
+        widths = {None if k is None else int(k) for _, k in keys} if host is not None else ()
+        # the non-selecting lane first (it replaces the runner's decode graphs, which
+        # recorded first), then the selecting lanes widest first: every EP rank the same
+        for kmax in sorted(widths, key=lambda k: (k is not None, -_lane_rank(k))):
             w = (kmax, int(like_bt.shape[1]), like_bt.dtype)
-            bbs = [int(b) for b, k in keys if int(k) == kmax
+            bbs = [int(b) for b, k in keys if (None if k is None else int(k)) == kmax
                    and self.key(b, kmax, like_bt) not in self._graphs]
             if not bbs:
                 continue
             lane = _LaneFamily(self, model, w)
-            name = f"decode lane width {kmax}"
+            name = f"decode lane width {_lane_name(kmax)}"
             fam = None
             if host is not None:
-                fam = host.add_family(lane, name, "decode", kmax * ratio, 1,
+                fam = host.add_family(lane, name, "decode", self.ctx_limit(model, kmax), 1,
                                       max(host.max_rows, max(self.buckets)))
                 lane.fam = fam
                 self.lanes[fam] = lane
@@ -7655,7 +8696,8 @@ class _SelectGraphs:
                     # kept in the startup cache (`tnd.startup_cache`)
                     pts = _cached_prices(
                         model, "v4_select_eager_prices",
-                        {"kmax": int(w[0]), "cols": int(w[1]), "dtype": str(w[2]),
+                        {"kmax": None if w[0] is None else int(w[0]), "cols": int(w[1]),
+                         "dtype": str(w[2]),
                          "sizes": [int(b) for b in sizes],
                          "at": int(self.price_position(model, w[0], w[1]))},
                         lambda w=w, sizes=sizes: self.eager_prices(model, w, sizes))
@@ -7673,17 +8715,21 @@ class _SelectGraphs:
             # The warm-ups ran eagerly on the capture stream and the caching
             # allocator keeps their segments for it; only the pool must stay.
             torch.cuda.empty_cache()
-        logger.info("V4 selecting decode graphs captured at load: %d in %.1f s -- batch "
+        logger.info("V4 decode graphs captured at load: %d in %.1f s -- batch "
                     "buckets %s, lane widths %s, block table [%d] %s", n,
                     time.perf_counter() - t0, sorted({int(b) for b, _ in keys}),
-                    sorted({int(k) for _, k in keys}), int(like_bt.shape[1]), like_bt.dtype)
+                    [_lane_name(k) for k in sorted({None if k is None else int(k)
+                                                    for _, k in keys}, key=_lane_rank)],
+                    int(like_bt.shape[1]), like_bt.dtype)
 
-    def run(self, model, B: int, kmax: int, ids, pos, sl, bt, spec_slots=None,
+    def run(self, model, B: int, kmax, ids, pos, sl, bt, spec_slots=None,
             Bb: int | None = None):
         """Replay the ``(Bb, kmax)`` graph for ``B`` real rows. ``Bb``: the batch
         bucket to replay, default the smallest that holds ``B``. The EP convoy's
         lockstep path passes it explicitly: the replay must dispatch exactly the
-        rows every other rank's forward dispatches (`_lockstep_single_graph`)."""
+        rows every other rank's forward dispatches (`_lockstep_single_graph`).
+        ``kmax`` None replays the non-selecting lane: it selects nothing, so it
+        queues no fault copy."""
         if Bb is None:
             Bb = self.bucket_for(B)
         elif int(Bb) not in self.buckets or int(Bb) < int(B):
@@ -7698,9 +8744,9 @@ class _SelectGraphs:
                     f"parallelism: the other ranks will not join its warm-up "
                     f"dispatches. Capture at load (capture_select_graphs) or run "
                     f"the step eager.")
-            logger.warning("V4 selecting decode graph %s captured LAZILY, mid-serving "
+            logger.warning("V4 decode graph %s captured LAZILY, mid-serving "
                            "(not captured at load)", key)
-            self._capture(model, key, Bb, int(kmax), bt)
+            self._capture(model, key, Bb, key[1], bt)
         buf = self._buf[key]
         buf["ids"][:B].copy_(ids.view(-1))
         buf["ids"][B:].zero_()
@@ -7713,7 +8759,8 @@ class _SelectGraphs:
         _put_slots(model, buf["slots"], B, spec_slots)
         self._replay(model, key)
         self.replays += 1
-        model._queue_select_faults()
+        if key[1] is not None:
+            model._queue_select_faults()
         # A copy: the next replay of this key overwrites `out` in place.
         return buf["out"][:B].clone()
 
@@ -7725,7 +8772,7 @@ class _LaneFamily:
 
     def __init__(self, graphs, model, w: tuple):
         self.graphs, self.model, self.w = graphs, model, w
-        self.kmax = int(w[0])
+        self.kmax = None if w[0] is None else int(w[0])     # None: the non-selecting lane
         self.fam = -1
         self.slots: dict = {}                   # planner slot -> batch bucket
         # A dict while `graph_family.PlannerHost` records while serving: `capture`
@@ -7735,7 +8782,7 @@ class _LaneFamily:
     def capture(self, slot: int, rows: int, warm: int):
         g, model = self.graphs, self.model
         kmax, cols, dtype = self.w
-        like = torch.empty((1, cols), dtype=dtype, device=model.stack.lm_head.weight.device)
+        like =torch.empty((1, cols), dtype=dtype, device=model.stack.lm_head.weight.device)
         if int(rows) not in g.buckets:
             g.buckets = sorted(g.buckets + [int(rows)])
         key = g.key(rows, kmax, like)
@@ -7763,7 +8810,7 @@ class _LaneFamily:
         unpriced, not lost."""
         g, model = self.graphs, self.model
         kmax, cols, dtype = self.w
-        key = (int(rows), kmax, cols, dtype)
+        key = (int(rows), None if kmax is None else int(kmax), cols, dtype)
         try:
             cap_ms, warm_ms, nbytes, _, _ = self.capture(slot, rows, warm)
         except Exception:
@@ -7782,10 +8829,16 @@ class _LaneFamily:
         from tnd.config import ep_world_size, tp_world_size
         collective = ep_world_size() > 1 or tp_world_size() > 1
         if priced and not collective and model.stack.lm_head.weight.is_cuda:
+            priced_ok = False
             try:
                 pad, real = g.prices(model, key)
+                priced_ok = True
             except Exception as e:  # noqa: BLE001 -- unpriced, see the docstring
-                logger.info("V4 selecting decode: no replay price for %s (%s)", key[:2], e)
+                logger.info("V4 decode: no replay price for %s (%s)", key[:2], e)
+            if priced_ok and isinstance(getattr(g, "points", None), dict):
+                # kept for `plain_decode_pad_prices` (what one more row costs)
+                pts = g.points.setdefault(self.w, {"pad": {}, "real": {}, "eager": []})
+                pts["pad"][int(rows)], pts["real"][int(rows)] = pad, real
             if model._comps and "index" in model._comps:
                 model._comps["index"].select_faults.zero_()
             if model._select_faults_host is not None:
@@ -7855,6 +8908,11 @@ class _VerifyGraphs:
         # the planner by `register`; a key missing here is unpriced
         self.price_at: dict = {}
         self.families: dict = {}     # planner family id -> `_VerifyFamily`
+        # under expert parallelism, per key: ``(main pad, MTP pad)`` baked at capture
+        # (`_pad_rows`), which `V4ForCausalLM._ep_verify_key` checks before a replay
+        self.ep_pads_at: dict = {}
+        # keys whose agreed capture failed on some rank (`capture_agreed`)
+        self.failed: set = set()
 
     @staticmethod
     def can_replay(ids: torch.Tensor) -> bool:
@@ -7883,7 +8941,21 @@ class _VerifyGraphs:
                                 dtype=torch.int32, device=dev),
         }
 
-    def _capture(self, model, key, Bb: int, like_bt: torch.Tensor, kmax=None):
+    @staticmethod
+    def ep_pads(model, Bb: int):
+        """``(main pad, MTP pad)`` a capture of ``Bb`` rows bakes under expert
+        parallelism: ``2 Bb`` on the 43 main layers and ``W_mtp = _decode_pad(2 Bb)``
+        on the MTP FFN (None when it does not exchange); None off EP (no pad)."""
+        if not model._ep_moes():
+            return None
+        mtp = model._ep_mtp_moe()
+        return (2 * int(Bb), model._decode_pad(2 * int(Bb)) if mtp is not None else None)
+
+    def _prepare(self, model, Bb: int, like_bt: torch.Tensor) -> tuple:
+        """The part of a capture that runs no forward and so no exchange: the static
+        buffers, the pool, the capture stream and the pads. Returns ``(t0, r0, buf,
+        pads)`` for `_warm_and_record`. Split out so that, under expert parallelism, the
+        ranks agree on it before any rank enters the warm-ups (`capture_agreed`)."""
         t0 = time.perf_counter()
         r0 = torch.cuda.memory_reserved(like_bt.device) if like_bt.is_cuda else 0
         buf = self._alloc(model, Bb, like_bt)
@@ -7892,25 +8964,55 @@ class _VerifyGraphs:
         # dummies only: slot -1 everywhere, so the warmups write the trash block
         if self._stream is None:
             self._stream = stable_stream("capture:verify")    # `stable_stream`
+        return t0, r0, buf, self.ep_pads(model, Bb)
+
+    def _capture(self, model, key, Bb: int, like_bt: torch.Tensor, kmax=None):
+        self._warm_and_record(model, key, Bb, like_bt, self._prepare(model, Bb, like_bt),
+                              kmax=kmax)
+
+    def _warm_and_record(self, model, key, Bb: int, like_bt: torch.Tensor, prep, kmax=None,
+                         warm_escapes: bool = False):
+        """The two eager warm-ups, then the recording, of the key `_prepare` set up.
+        ``warm_escapes``: a failure in the warm-ups is raised as
+        `tnd._ep_load_agree.LoadSequenceBroken` (`capture_agreed`, under expert
+        parallelism: the warm-ups exchange, so the ranks cannot agree past one that
+        failed); otherwise it is raised as it came, as before."""
+        t0, r0, buf, pads = prep
         stream = self._stream
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            for _ in range(2):
-                model._verify_rows(buf["ids0"], buf["pos_g"], buf["sl_g"], buf["bt1"], 0,
-                                   buf["slots"] if model.spec_slots_available else None,
-                                   select_kmax=kmax)
-        torch.cuda.current_stream().wait_stream(stream)
-        torch.cuda.synchronize()
-        self.warm_ms_at[key] = (time.perf_counter() - t0) * 1e3
-        g = torch.cuda.CUDAGraph()
-        with graph_capture(g, pool=self._pool):
-            out = model._verify_rows(
-                buf["ids0"], buf["pos_g"], buf["sl_g"], buf["bt1"], 0,
-                buf["slots"] if model.spec_slots_available else None,
-                select_kmax=kmax)
+        # Under EP the warm-ups exchange and the recording bakes the pads: the main
+        # layers at 2 Bb (the convoy's T_group the key serves), the MTP FFN at W_mtp
+        # (`_pad_rows`). Off EP no pad is set, as before.
+        with _pad_rows(model, None if pads is None else pads[0]):
+            try:
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    for _ in range(2):
+                        model._verify_rows(buf["ids0"], buf["pos_g"], buf["sl_g"], buf["bt1"],
+                                           0, buf["slots"] if model.spec_slots_available
+                                           else None, select_kmax=kmax)
+                torch.cuda.current_stream().wait_stream(stream)
+                torch.cuda.synchronize()
+            except Exception as e:
+                if not warm_escapes:
+                    raise
+                from tnd._ep_load_agree import LoadSequenceBroken
+                cause = f"{type(e).__name__}: {e}"[:240]
+                raise LoadSequenceBroken(
+                    f"V4 verify graph {key}: a warm-up failed on this rank ({cause}). The "
+                    "warm-ups exchange with the peer ranks, so the ranks cannot agree past "
+                    "it; the start stops") from e
+            self.warm_ms_at[key] = (time.perf_counter() - t0) * 1e3
+            g = torch.cuda.CUDAGraph()
+            with graph_capture(g, pool=self._pool):
+                out = model._verify_rows(
+                    buf["ids0"], buf["pos_g"], buf["sl_g"], buf["bt1"], 0,
+                    buf["slots"] if model.spec_slots_available else None,
+                    select_kmax=kmax)
         buf["logits"], buf["drafts"], buf["accepted"], buf["emitted"] = out
         self._graphs[key] = g
         self._buf[key] = buf
+        if pads is not None:
+            self.ep_pads_at[key] = pads
         self.capture_ms_at[key] = (time.perf_counter() - t0) * 1e3
         if like_bt.is_cuda:
             self.bytes_at[key] = max(0, torch.cuda.memory_reserved(like_bt.device) - r0)
@@ -7941,10 +9043,112 @@ class _VerifyGraphs:
                     sorted({k[0] for k in keys}),
                     ["none" if k is None else k for k in dict.fromkeys(k[1] for k in keys)])
 
+    def capture_agreed(self, model, keys, like_bt: torch.Tensor, exchange) -> None:
+        """`capture_all` under expert parallelism: every rank captures ``keys`` in the
+        given order (`V4ForCausalLM._agreed_verify_keys` made them the same list on every
+        rank), and the ranks agree each key twice (``exchange``, the dispatcher's byte
+        all-to-all at load, `tnd._ep_load_agree.agree_all_ok`):
+
+        1. after `_prepare` (the buffers, the pool, the stream: no forward, no exchange)
+           and before the warm-ups. A rank that cannot allocate drops the key on every
+           rank before any rank enters the warm-ups' expert exchanges.
+        2. after the recording. No exchange runs while recording, so a recording that
+           failed on one rank (an out-of-memory included) is agreed here and the key is
+           dropped on every rank.
+
+        A dropped key is kept in `failed`, so every rank ends with the same key set, and
+        the next key is tried on every rank. Each agreement gives every rank the same
+        answer, so every rank makes the same collectives per key: two, or one when
+        agreement 1 drops the key (then no rank warms up). A key already captured still
+        takes both, with this rank's answer "ok".
+
+        A warm-up runs a full forward and exchanges in every exchanging layer, so a rank
+        whose warm-up raises cannot meet its peers at agreement 2: it would pair that
+        collective with a peer's expert exchange. It raises
+        `tnd._ep_load_agree.LoadSequenceBroken` instead, and the model runner stops the
+        start on it (`capture_model_owned_graphs`); so does any other failure that leaves
+        this sequence (an agreement's own exchange raising), from
+        `V4ForCausalLM.capture_verify_graphs`. NOT COVERED: the peer of that rank. If it
+        is inside the same warm-up, it waits in its next exchange; if it finished the
+        warm-ups, it waits in agreement 2. Nothing in this code ends that wait: it ends
+        only when the peer's process is stopped from outside, or when an exchange traps
+        on the device (Mega MoE's grid sync times out after a few seconds,
+        `tnd._ep_load_agree` module notes). What bounds how often it happens: a warm-up
+        starts only after
+        both ranks passed agreement 1, so it needs a failure inside the forward itself
+        (an out-of-memory mid-forward), and the startup memory probe has run the same
+        captures before the KV pool was sized."""
+        from tnd import _ep_load_agree as la
+        t0 = time.perf_counter()
+        r0 = torch.cuda.memory_reserved(like_bt.device) if like_bt.is_cuda else 0
+        n, lost = 0, []
+        for Bb, kmax in keys:
+            key = (int(Bb), None if kmax is None else int(kmax))
+            err, prep, todo = None, None, key not in self._graphs
+            if todo:
+                try:
+                    prep = self._prepare(model, key[0], like_bt)
+                except Exception as e:  # noqa: BLE001 -- agreed below, on every rank
+                    err = e
+            # agreement 1: every rank holds its buffers, before any warm-up exchange
+            if la.agree_all_ok(exchange, err is None, like_bt.device):
+                if todo:
+                    try:
+                        self._warm_and_record(model, key, key[0], like_bt, prep, kmax=key[1],
+                                              warm_escapes=True)
+                    except la.LoadSequenceBroken:
+                        raise
+                    except Exception as e:  # noqa: BLE001 -- agreed below, on every rank
+                        err = e
+                prep = None
+                # agreement 2: the recording's outcome
+                if la.agree_all_ok(exchange, err is None, like_bt.device):
+                    n += 1
+                    continue
+            # agreement 1 failed (the same answer on every rank, so every rank skips
+            # agreement 2 alike), or agreement 2 failed
+            prep = None
+            self.drop(key)
+            self.failed.add(key)
+            lost.append((key, "here" if err is not None else "on a peer",
+                         "" if err is None else f"{type(err).__name__}: {err}"[:160]))
+            del err
+        if like_bt.is_cuda:
+            torch.cuda.empty_cache()
+        grown = (torch.cuda.memory_reserved(like_bt.device) - r0) if like_bt.is_cuda else 0
+        (logger.warning if lost else logger.info)(
+            "[TND-MTP-GRAPH] V4 verify graphs captured at load under expert parallelism: %d of "
+            "%d keys on every rank in %.1f s, %.2f GiB reserved -- buckets %s (2 rows each per "
+            "sequence; the convoy width 2 x bucket), MTP exchange at W_mtp%s", n, len(keys),
+            time.perf_counter() - t0, grown / 2**30, sorted({int(k[0]) for k in keys}),
+            "; dropped on every rank: " + "; ".join(f"{k} failed {w} {e}".rstrip()
+                                                   for k, w, e in lost) if lost else "")
+
+    def drop(self, key) -> None:
+        """Forget ``key``'s recording and buffers (a capture a peer failed)."""
+        self._graphs.pop(key, None)
+        self._buf.pop(key, None)
+        self.ep_pads_at.pop(key, None)
+        for d in (self.capture_ms_at, self.warm_ms_at, self.bytes_at, self.price_at):
+            d.pop(key, None)
+
+    def token_widths(self) -> list:
+        """The convoy widths the captured keys serve under expert parallelism, one
+        sorted list per lane width (non-selecting first): ``2 Bb`` for every captured
+        bucket ``Bb`` of that lane (`tnd.serve.export_convoy_buckets`)."""
+        per_lane: dict = {}
+        for Bb, kmax in self._graphs:
+            per_lane.setdefault(kmax, set()).add(2 * int(Bb))
+        return [sorted(per_lane[k]) for k in sorted(per_lane, key=_lane_rank)]
+
     def run(self, model, B: int, ids0, pos_g, sl_g, bt1, slots=None, kmax=None,
             Bb: int | None = None):
         """Replay the ``(Bb, kmax)`` graph for ``B`` real rows. ``Bb``: the bucket
-        the graph planner names; default the smallest that holds ``B``."""
+        the graph planner names, or under expert parallelism ``T_group / 2``
+        (`V4ForCausalLM._ep_verify_key`); default the smallest that holds ``B``.
+        After the replay the exchange ledger counts the forward's exchanges as issued
+        (`_LEDGER.replayed`), as the prefill, chunk and decode replays do; off EP the
+        ledger holds no plan and the call does nothing."""
         if Bb is None:
             Bb = self.bucket_for(B)
         elif int(Bb) not in self.buckets or int(Bb) < int(B):
@@ -7952,6 +9156,12 @@ class _VerifyGraphs:
                              f"{self.buckets} that holds the rows")
         key = (int(Bb), None if kmax is None else int(kmax))
         if key not in self._graphs:
+            if model._ep_moes():
+                # The warm-ups would enter the EP exchanges on this rank alone.
+                raise RuntimeError(
+                    f"refusing lazy verify-graph capture of {key} under expert parallelism: "
+                    "the other ranks will not join its warm-up exchanges. Capture at load "
+                    "(capture_verify_graphs) or run the step eagerly.")
             logger.warning("[TND-MTP-GRAPH] V4 verify graph %s captured LAZILY, mid-serving (not "
                            "captured at load)", key)
             self._capture(model, key, Bb, bt1, kmax=key[1])
@@ -7967,6 +9177,7 @@ class _VerifyGraphs:
         buf["bt1"][B:].fill_(model._trash_block)
         _put_slots(model, buf["slots"], B, slots)
         self._graphs[key].replay()
+        _LEDGER.replayed()      # one forward's exchanges, all at once (44 under MTP on EP)
         self.replays += 1
         if kmax is not None:
             model._queue_select_faults()

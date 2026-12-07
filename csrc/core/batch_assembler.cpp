@@ -16,6 +16,36 @@ static int32_t log2_pow2(int32_t v) {
     return r;
 }
 
+// Pad mode on a convoy batch (set_pad_decode_rows, pad_to_tokens > 0): the
+// rank's report counted each padded row's dead position in T_r and called the
+// row prefill-class (csrc/server/ep_row_shape.h). Two misreports are caught
+// here, loudly: a batch wider than the group's width (T_r left the dead
+// positions out), and decode-shaped pads beside a decode row of two positions
+// (a pair the report did not call prefill-class).
+static void check_pad_mode_width(int32_t real_tokens, int32_t num_scheduled,
+                                 int32_t num_prefills, int32_t pad_to_tokens,
+                                 bool pad_as_prefill) {
+    if (real_tokens > pad_to_tokens) {
+        throw std::runtime_error(
+            "tnd convoy pad: pad mode assembled " + std::to_string(real_tokens) +
+            " real tokens, past the pad target " + std::to_string(pad_to_tokens) +
+            " -- this rank's T_r left out its padded rows' dead positions "
+            "(ep_row_shape), or the caller passed a pad target below T_group; "
+            "abort loudly (composition rule 6)");
+    }
+    const bool decode_pads = !pad_as_prefill && pad_to_tokens > real_tokens;
+    // With no prefill row, every real row is a decode row; a row of more than
+    // one token is then a pair (a verify row or a padded row).
+    const bool holds_a_pair = num_prefills == 0 && real_tokens > num_scheduled;
+    if (decode_pads && holds_a_pair) {
+        throw std::runtime_error(
+            "tnd convoy pad: decode-shaped pads requested beside decode rows of "
+            "two positions under pad mode -- a padded or verify row must make "
+            "the group prefill-shaped (ep_row_shape); abort loudly "
+            "(composition rule 6)");
+    }
+}
+
 BatchAssembler::BatchAssembler(int32_t max_num_seqs, int32_t max_blocks_per_seq,
                                int32_t max_num_tokens, int32_t block_size,
                                int32_t vocab_size,
@@ -132,6 +162,12 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
     // Step 2: Build all tensors in reordered sequence
     int32_t token_offset = 0;
     S.query_start_loc[0] = 0;
+    // set_pad_decode_rows: a 1-token decode row takes a dead second position,
+    // on a convoy batch (pad_to_tokens > 0) too. The padded rows are real rows:
+    // real_tokens below counts their dead positions, and the convoy's own pad
+    // rows go after them. A rank's report counts the same dead positions in
+    // its T_r (ep_row_shape.h), so real_tokens <= T_group on every rank.
+    const bool mtp_pad = pad_decode_rows_;
 
     for (int32_t out_idx = 0; out_idx < sched.num_scheduled; ++out_idx) {
         int32_t sched_idx = reorder_indices_[out_idx];
@@ -140,6 +176,8 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
         S.reordered_req_indices[out_idx] = sched.req_indices[sched_idx];
         S.spec_k[out_idx] = sched.spec_k[sched_idx];
         int32_t num_sched_tokens = sched.num_scheduled_tokens[sched_idx];
+        const int32_t row_tokens =
+            num_sched_tokens + (mtp_pad && out_idx < num_decodes && num_sched_tokens == 1);
         // The row's start, from the schedule. Every per-row value below
         // (seq_len, slots, token copy, positions) is built from it, never from
         // RequestState::num_computed_tokens: behind a verify frame the
@@ -195,7 +233,7 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
         S.seq_lens[out_idx] = total_seq_len;
 
         // Query start locations
-        S.query_start_loc[out_idx + 1] = token_offset + num_sched_tokens;
+        S.query_start_loc[out_idx + 1] = token_offset + row_tokens;
 
         // Slot mapping — chunk by block
         if (num_sched_tokens == 1) {
@@ -275,6 +313,15 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
         }
         zero_draft_slots(S.token_ids.data() + token_offset, num_sched_tokens,
                          copy_count);
+        // The pad position writes no KV and reads token 0.
+        if (row_tokens > num_sched_tokens) {
+            if (token_offset + 1 >= max_num_tokens_)
+                throw std::logic_error("tnd pad decode rows: the pad position does not "
+                                       "fit the batch's max_num_tokens token buffers");
+            S.slot_mapping[token_offset + 1] = -1;
+            S.token_ids[token_offset + 1] = 0;
+            if (ring_on) S.window_slot_mapping[token_offset + 1] = -1;
+        }
 
         // The token mask: a grammar row is filled; any other row
         // already holds all ones unless a grammar row used it last in this set.
@@ -290,7 +337,7 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
             }
         }
 
-        token_offset += num_sched_tokens;
+        token_offset += row_tokens;
     }
 
     // --- EP Phase 1 convoy pad rows (plan §6.4; defaults => zero rows) ---
@@ -300,7 +347,14 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
     // local prefill would force pad_as_prefill), hence num_scheduled ==
     // num_decodes and no real row ever moves. Prefill pads append at the tail
     // of the prefill region for the same reason. No shifting anywhere.
+    //
+    // Under set_pad_decode_rows real_tokens holds the padded rows' dead
+    // positions, and a padded row is prefill-class in the rank's report
+    // (ep_row_shape.h), so its round pads prefill-shaped (check_pad_mode_width).
     const int32_t real_tokens = token_offset;
+    if (mtp_pad && pad_to_tokens > 0)
+        check_pad_mode_width(real_tokens, sched.num_scheduled, num_prefills,
+                             pad_to_tokens, pad_as_prefill);
     const int32_t deficit =
         (pad_to_tokens > real_tokens) ? (pad_to_tokens - real_tokens) : 0;
     int32_t n_decode_pads = 0;
@@ -538,7 +592,8 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
 // model that does not handle them can read them as the first prefill rows
 // (the runner's legacy view: num_decodes - num_spec_rows decode rows); the
 // rows are then where they sat while labelled prefill. With no drafts this is
-// decodes then prefills, as before. Returns the decode row count.
+// decodes then prefills, as before. Under set_pad_decode_rows the rows
+// without drafts come first, padded to two tokens. Returns the decode row count.
 int32_t BatchAssembler::reorder_rows(const ScheduleResult& sched) {
     int32_t n = 0;
     auto take = [&](auto keep) {
@@ -614,18 +669,23 @@ int32_t BatchAssembler::mark_async_row(BufferSet& S, int32_t out_idx,
 // Decode positions. A decode row of q_len tokens sits at positions
 // seq_len - q_len .. seq_len - 1, and samples from its last token. Covers
 // real decodes AND decode pads. With one token per row this is position
-// seq_len - 1 and sample index == row.
+// seq_len - 1 and sample index == row. A padded row (set_pad_decode_rows)
+// sits at seq_len - 1, its pad at 0, and samples its first token. Returns the
+// decode rows of more than one token.
 int32_t BatchAssembler::place_decode_rows(BufferSet& S, int32_t n_rows,
                                           int32_t& max_seq_len) {
     int32_t num_spec_rows = 0;
     for (int32_t i = 0; i < n_rows; ++i) {
         const int32_t start = S.query_start_loc[i];
         const int32_t end = S.query_start_loc[i + 1];
+        const int32_t q = end - start;
+        const bool pad = q > 1 && S.spec_k[i] == 0;
         std::iota(S.positions.data() + start, S.positions.data() + end,
-                  S.seq_lens[i] - (end - start));
-        S.sample_indices[i] = end - 1;
+                  S.seq_lens[i] - (pad ? 1 : q));
+        if (pad) S.positions[end - 1] = 0;
+        S.sample_indices[i] = pad ? start : end - 1;
         max_seq_len = std::max(max_seq_len, S.seq_lens[i]);
-        num_spec_rows += S.spec_k[i] > 0 ? 1 : 0;
+        num_spec_rows += q > 1 ? 1 : 0;
     }
     return num_spec_rows;
 }
@@ -643,9 +703,10 @@ int32_t BatchAssembler::place_decode_rows(BufferSet& S, int32_t n_rows,
 // would go negative). Standard paged attention treats each row
 // independently and handles pad rows cleanly (seq_len 1 / chunk, block 0).
 //
-// A decode region holding verify rows (spec_k > 0) gets no cascade. The
-// cascade kernels and the runner's cascade gates take every decode row for
-// one query token at position seq_len - 1; a verify row has 1 + spec_k.
+// A decode region holding rows of more than one token (verify rows, padded
+// rows) gets no cascade. The cascade kernels and the runner's cascade gates
+// take every decode row for one query token at position seq_len - 1; a
+// verify row has 1 + spec_k, a padded row 2.
 BatchAssembler::Cascade BatchAssembler::cascade_for(BufferSet& S,
                                                     const BlockManager& block_mgr,
                                                     int32_t num_decodes,
@@ -684,7 +745,9 @@ bool BatchAssembler::cascade_engages(int32_t num_decodes, int32_t num_blocks) co
 // plans each multi-token row as a chunk. The rows with spec_k > 0 sit at the
 // end of the decode region, `draft_rows` of them: they have more than one
 // token but are decode rows, so the planner is told their count and plans
-// no chunk for them. Phase R left the planner on the old view until
+// no chunk for them. Under set_pad_decode_rows the padded rows sit at the
+// start of the region and every decode row has two positions, so
+// `draft_rows` is the whole region. Phase R left the planner on the old view until
 // 2026-11-22. DeepSeek-V4's
 // `_decode_rows` compares `plan.decode_n` with its own count of 1-token rows.
 void BatchAssembler::plan_graphs(BufferSet& S, int32_t one_token_decodes,

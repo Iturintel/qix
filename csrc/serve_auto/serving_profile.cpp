@@ -364,16 +364,21 @@ ServingProfile ServingProfile::from_json(const json &j, const std::string &origi
       for (auto it = v->begin(); it != v->end(); ++it) {
         if (it.key().rfind("--", 0) == 0) fail(where, "args keys are flag names without \"--\"");
         rule.args.emplace_back(it.key(), scalar_text(it.value(), where + ".args." + it.key()));
-        // `--mtp-speculative` (tnd.serve `MTP_CHOICES`). `on` under ep stops the rank at
-        // start (`MTP_LAYOUT_REFUSALS`), so a profile that asks for it is wrong on load,
-        // not on a node.
+        // `--mtp-speculative` (tnd.serve `MTP_CHOICES`). The server's own `auto` turns MTP on
+        // only on a measured case (`tnd.serve.MTP_AUTO_MEASURED`: B300 as replicas, B300
+        // under ep with 2 ranks per group) and falls back to off where it cannot run
+        // (`tnd.serve._mtp_auto_blocker`). A profile row may still not force `on` under ep: a
+        // row is a measured default, a forced `on` stops the start where MTP cannot run,
+        // and the plain-against-MTP matrix under EP (E5) has
+        // not run. So a profile that asks for it is wrong on load, not on a node.
         if (it.key() == "mtp-speculative") {
           const std::string &mtp = rule.args.back().second;
           if (mtp != "auto" && mtp != "on" && mtp != "off")
             fail(where, "args.mtp-speculative must be auto, on or off (got \"" + mtp + "\")");
           if (mtp == "on" && rule.layout == "ep")
-            fail(where, "args.mtp-speculative on with the ep layout: EP lockstep does not "
-                        "cover MTP drafting");
+            fail(where, "args.mtp-speculative on with the ep layout: a profile row may not "
+                        "force MTP under expert parallelism until the plain-against-MTP "
+                        "matrix there has run; leave it to the server's auto");
         }
       }
     }

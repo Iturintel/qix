@@ -16,7 +16,23 @@ out (`tests/a4_fixup_util.make_batch`; the C++ fields are pinned by the C++ test
 there. Why not `_paged_core.EngineCore`: the host arm needs the sync
 loop's row for the same state and a forced accept or reject, which a second engine
 cannot be steered to at a chosen position; the hand-built rows put R1 and R2 exactly at
-125 and 126 mod 128.
+125 and 126 mod 128. Two settings differ from a served run: `TND_V4_RAGGED=0` (the
+checks read what the per-kind verify forward is handed) and `sampled_rows_only = False`
+(the arms compare both rows of every verify row). The served ragged road is covered by
+tests/test_v4_ragged_spec.py.
+
+The split. Steps N and N+1 of ``low``, ``past``, ``edge`` and ``boundary`` (assembler
+layout) are mixed steps. With `TND_V4_RAGGED=0` the model never merges one
+(`merges_mixed_step`), so since 055d4ed38 both loops split them over two streams
+(`GenerationModelRunner._forward_overlap`) unless the runner's route rule keeps them
+whole (`_mixed_route`: ``TND_MIXED_ROUTE=whole``, or a load-time price). A split step is
+two model calls, the decode half (the verify rows) and the prompt half. Each arm's
+logits are the calls joined (`a4_fixup_util.step_logits`), and
+`test_both_arms_took_the_same_route` asserts both arms made the same calls. So by
+default this gate compares the async loop's SPLIT step against the sync loop's SPLIT
+step; run it once more with ``TND_MIXED_ROUTE=whole`` for whole against whole. It never
+compares a split step against a whole one (tests/test_v4_mtp_split_gpu.py does, by
+tokens, over served prompts). The JSON report's ``model_calls`` says which ran.
 
 - Host arm: the sync loop's calls (`GenerationModelRunner.forward`), rows at the true
   start, group 0 from the host.
@@ -41,7 +57,7 @@ that the kernels reproduce; if it fails the run is INVALID, not a fail of A4.
 Here only (GPU):
 - each verify step of both arms replayed exactly one captured graph, the same key and
   CUDAGraph object in both arms, with no capture and no eager forward during the step;
-  ``low`` on the non-selecting lane, ``past`` and ``edge`` on the selecting lane that
+  ``low`` and ``boundary`` on the non-selecting lane, ``past`` and ``edge`` on the selecting lane that
   `select_kmax_for` names; every key needed was captured at load (F9);
 - zero select faults in every arm;
 - the async order on the device: a spin kernel queued before step N keeps it pending
@@ -130,8 +146,8 @@ class GpuIO:
               ("runner", "_in_flight_inputs"), ("runner", "_store_last_tokens"),
               ("runner", "_store_verify_tokens"), ("runner", "_spec_slot_kwarg"),
               ("runner", "_hand_host_inputs"), ("runner", "_splits_mixed_step"),
-              ("model", "_forward_spec"), ("model", "_forward_paged"),
-              ("model", "_verify_paged"), ("model", "_verify_carry"),
+              ("model", "_pairs_into"), ("model", "_forward_paged"),
+              ("model", "_decode_pairs"), ("model", "_verify_carry"),
               ("model", "_shift_from_carry"), ("model", "_write_shift_carry"),
               ("model", "_check_select_faults"), ("model", "_clear_admitted_reject"),
               ("model", "_take_plane_table"), ("model", "_window"),
@@ -274,9 +290,20 @@ class T6(C.A4Checks, unittest.TestCase):
                 raise RuntimeError(f"T6 cannot run: {why}")
             raise unittest.SkipTest(why)
         from tnd.sampler import SamplingParams
+        # `A4Checks` compares what the verify forward is handed (`VerifyInputSpy`), so
+        # the mixed steps take the per-kind road, as in the CPU twin (`C.PER_KIND`).
+        cls.env = mock.patch.dict(os.environ, C.PER_KIND)
+        cls.env.start()
+        # unittest skips tearDownClass when setUpClass raises; a class cleanup always runs.
+        cls.addClassCleanup(cls.env.stop)
         cls.llm = build_llm(model_dir)
         cls.r = r = cls.llm.runner
         m = r.model
+        # The arms compare BOTH rows of every verify row (`U.flat_rows`): the p+1 row
+        # feeds the accept decision. The served runner asks for one row per request
+        # (`GenerationModelRunner.__init__` sets `sampled_rows_only`), which keeps only
+        # the draft row; the full layout is what the CPU twin compares.
+        m.sampled_rows_only = False
         cls._check_model(m, r)
         cls.planes = bool(getattr(m, "uses_window_planes", False))
         cls.cols = int(m._bt_like[0])
@@ -348,6 +375,7 @@ class T6(C.A4Checks, unittest.TestCase):
                              "fixed_key": [x.get("key") for x in c["fixed"].verify_in],
                              "pending": c["fixed"].pending, "diag": c["fixed"].diag,
                              "prefills": [c["host"].prefills, c["fixed"].prefills],
+                             "model_calls": [c["host"].calls, c["fixed"].calls],
                              "msl": [c["host"].msl_n1, c["fixed"].msl_n1]}
                          for n, c in cls.cases.items()}}
         tag = "planes" if cls.planes else "blocks"
@@ -390,15 +418,34 @@ class T6(C.A4Checks, unittest.TestCase):
                              f"{name}: lane of step N+1 for max_seq_len {c['fixed'].msl_n1}")
 
     def test_each_scenario_ran_the_graph_it_is_for(self):
+        # ``boundary`` runs at c = 127 (step N+1 up to context 131), far under
+        # `graph_ctx_limit` (515 on the tiny dummy): the non-selecting graph, like ``low``.
         for name, c in self.cases.items():
             lane = c["fixed"].verify_in[0]["key"][1]
-            if c["kind"] in ("low", "chain"):
+            if c["kind"] in ("low", "chain", "boundary"):
+                self.assertLessEqual(c["fixed"].msl_n1, self.limit,
+                                     f"{name}: max_seq_len past graph_ctx_limit")
                 self.assertIsNone(lane, f"{name}: the {c['kind']} scenario left the "
                                         f"non-selecting graph")
             else:
                 self.assertIsNotNone(lane, f"{name}: the {c['kind']} scenario did not select")
         nat = self.edge_natural.verify_in[0]["key"][1]
         self.assertIsNone(nat, "edge observation: the natural host arm should not select")
+
+    def test_both_arms_took_the_same_route(self):
+        # The gate compares like with like only when both loops ran each step the same
+        # way: whole (one model call) or split (two, `_forward_overlap`). Steps N and N+1
+        # of a scenario in the assembler's layout are mixed steps; which route they take
+        # is the runner's decision (`_mixed_route`), so this asserts the arms agree and
+        # not which route it was. The layouts with the verify rows not first have no
+        # decode region and the chain is decode-only: those never split.
+        for name, c in self.cases.items():
+            self.assertEqual(c["host"].calls, c["fixed"].calls,
+                             f"{name}: the arms took different routes (model calls of N, N+1)")
+            mixed = (c["kind"] in ("low", "past", "edge", "boundary")
+                     and not name.endswith(("_not_first", "_middle")))
+            allowed = ([1, 1], [2, 2]) if mixed else ([1, 1],)
+            self.assertIn(c["fixed"].calls, allowed, f"{name}: model calls of N, N+1")
 
     def _chain_cases(self):
         return {n: c for n, c in self.cases.items() if c["kind"].startswith("chain")}

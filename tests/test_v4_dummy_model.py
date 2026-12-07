@@ -57,7 +57,7 @@ import make_dummy_v4 as D  # noqa: E402
 BS = 128
 TOL = 1e-4
 # One request per forward (no ragged roads), on the routes the model was loaded with.
-ENV = {"TND_V4_MTP_RAGGED": "0", "TND_V4_RAGGED": "0", **D.CPU_ROUTES}
+ENV = {"TND_V4_RAGGED": "0", **D.CPU_ROUTES}
 _DIR = None
 
 

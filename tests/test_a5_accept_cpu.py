@@ -336,8 +336,7 @@ class SwitchTest(unittest.TestCase):
     2026-11-26 (plan-2026-11-26 D4). The "until A6" refusal went with the
     scheduler's resume fix (2026-11-21)."""
 
-    MODEL = types.SimpleNamespace(handles_spec_verify=True, take_spec_accept=lambda: None,
-                                  spec_ragged=False)
+    MODEL = types.SimpleNamespace(handles_spec_verify=True, take_spec_accept=lambda: None)
 
     def _choice(self, env):
         return serve.async_spec_choice(env, model=self.MODEL, spec_k=1, ep_convoy=False,

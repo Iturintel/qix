@@ -187,10 +187,16 @@ class TestReplayUnderEp:
         assert rec.calls == {}, "the refusal must come before any warm-up dispatch"
 
     def test_mtp_under_ep_stays_eager(self, rec, v4):
+        """A decode-only convoy round of 1-token rows with MTP loaded. Since the last E3b
+        piece of pad mode is on under EP with MTP, so every
+        round with a real row is prefill-class and this round cannot come from the
+        convoy: the step stops before any exchange (`_refuse_mtp_decode_round`), and the
+        bank never replays."""
         a = _model(v4, mtp=True)
         bank = _with_keys(rec, a, [_KEY_8])
-        _decode_step(rec, [a], [[(1, 13_000 - i, False) for i in range(8)]], T=8)
-        assert bank.replays == 0
+        with pytest.raises(RuntimeError, match="where no rank prefills"):
+            _decode_step(rec, [a], [[(1, 13_000 - i, False) for i in range(8)]], T=8)
+        assert bank.replays == 0 and rec.calls == {}
 
     def test_off_ep_a_missing_key_is_still_captured_on_first_use(self, rec, v4):
         a = _model(v4, ep=False)
@@ -201,8 +207,10 @@ class TestReplayUnderEp:
 
 
 def _expected_keys():
-    widths = [8192, 4096, 2048]                 # 32k, 16k, 8k buckets; 64k is unreachable
-    return [(b, w) for b in sorted(_BUCKETS, reverse=True) for w in widths]
+    # the non-selecting lane (None) at every bucket first, then per bucket the 32k, 16k
+    # and 8k lanes (64k is unreachable)
+    bbs = sorted(_BUCKETS, reverse=True)
+    return [(b, None) for b in bbs] + [(b, w) for b in bbs for w in (8192, 4096, 2048)]
 
 
 class TestCaptureAtLoad:
@@ -240,10 +248,38 @@ class TestCaptureAtLoad:
         a._decode_step(tok, pos, slots, wide, _CTX)
         assert len(a._select_graphs.captured) == n and a._select_graphs.replays == 1
 
-    def test_off_ep_mtp_still_captures_at_load(self, rec, v4):
+    def test_off_ep_a_plain_key_failed_at_load_takes_the_next_bucket_up(self, rec, v4):
+        # The no-plan route skips a non-selecting key that failed at load and replays the
+        # next bucket up; it never captures the failed key while serving.
+        a = _model(v4, ep=False)
+        bank = _with_keys(rec, a, [(8, None)])
+        failed = bank.key(4, None, torch.zeros(1, 4, dtype=torch.int32))
+        bank.failed.add(failed)
+        n = len(bank.captured)
+        tok, pos, slots, bt, _, _ = _batch([(1, 1000 - i, False) for i in range(3)], 3)
+        a._decode_step(tok, pos, slots, bt, 1000)
+        assert failed not in bank._graphs and len(bank.captured) == n
+        assert bank.replays == 1
+
+    def test_off_ep_mtp_captures_nothing_and_keeps_the_verify_keys(self, rec, v4):
+        # Under MTP only 1-token rows use this family (0 of 88,186 decode-only steps on
+        # K = 1 traffic, 2026-11-27); a key is captured on first use. The verify family
+        # still lists every selecting lane width.
         m = _model(v4, ep=False, mtp=True)
+        m._verify_graphs = v4._VerifyGraphs(_BUCKETS)
         m.capture_select_graphs()
-        assert len(m._select_graphs.captured) == len(_expected_keys())
+        assert m._select_graphs.captured == []
+        widths = [8192, 4096, 2048]
+        assert m.verify_graph_keys(_COLS, _BS) == [
+            (b, w) for b in sorted(_BUCKETS, reverse=True) for w in [None] + widths]
+
+    def test_off_ep_mtp_a_1_token_row_past_the_limit_is_captured_on_first_use(self, rec, v4):
+        a = _model(v4, ep=False, mtp=True)
+        a.capture_select_graphs()
+        tok, pos, slots, bt, _, _ = _batch([(1, 13_000 - i, False) for i in range(8)], 8)
+        a._decode_step(tok, pos, slots, bt, _CTX)
+        assert a._select_graphs.captured == [(8, _KEY_8[1], 4, torch.int32)]
+        assert a._select_graphs.replays == 1
 
     @pytest.mark.parametrize("world,priced_calls", [(1, 1), (2, 0)])
     def test_price_replays_run_only_off_the_collective(self, monkeypatch, world, priced_calls):
@@ -297,13 +333,13 @@ class TestSelectGraphKeys:
 
     def test_a_longer_context_reaches_the_next_bucket(self, rec, v4):
         m = _model(v4)
-        widths = [w for _, w in m.select_graph_keys(320, _BS)]   # 40,960 tokens
+        widths = [w for _, w in m.select_graph_keys(320, _BS) if w is not None]   # 40,960 tokens
         assert sorted(set(widths), reverse=True) == [16384, 8192, 4096, 2048]
 
     def test_buckets_under_the_limit_are_skipped(self, rec, v4, monkeypatch):
         monkeypatch.setenv("TND_V4_SELECT_GRAPH_CTX", "2048,8192")
         m = _model(v4)
-        assert {w for _, w in m.select_graph_keys(_COLS, _BS)} == {2048}
+        assert {w for _, w in m.select_graph_keys(_COLS, _BS)} == {2048, None}
 
 
 class TestModelRunnerHook:

@@ -31,6 +31,8 @@ What is pinned here:
   entry its frame opened there). Controls show the comparison is not
   vacuous: without the shift, without the feed, or with a wrong carry, the results
   differ. A sync step calls no fix-up and writes no carry.
+- `RaggedStepCarryTest`: the same async mixed steps through the one ragged forward
+  give the per-kind road's results, with a flagged row that moved and one that did not.
 - `EngineCoreBatchTest` (needs the built `_paged_core`): the C++ assembler's async
   verify rows have the fields `tests/a4_fixup_util.make_batch` builds for them.
 
@@ -41,6 +43,7 @@ order): T6, tests/test_a4_t6_fixup_gpu.py. The accept result on the host (A5).
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import threading
@@ -397,6 +400,12 @@ CHAIN_PLANS = (("chain_ar_ra", {1: ("a", "r"), 2: ("r", "a")}),
                ("chain_aa_rr", {1: ("a", "a"), 2: ("r", "r")}))
 
 
+#: `A4Checks` pins the per-kind road of a mixed step: it compares what `_decode_pairs`
+#: hands the verify forward (`VerifyInputSpy`). The ragged forward, which a mixed step
+#: takes by default, is off for it; `RaggedStepCarryTest` covers that road.
+PER_KIND = {"TND_V4_RAGGED": "0"}
+
+
 class A4Checks:
     """The A4 comparisons, for any model and device. The class that mixes it in sets
     ``r`` (the runner), ``io``, ``vocab``, ``cols``, ``sp``, ``planes`` and
@@ -617,6 +626,8 @@ class TinyModelTest(A4Checks, unittest.TestCase):
     def setUpClass(cls):
         cls.patch = mock.patch.object(torch.cuda, "Event", _Event)
         cls.patch.start()
+        cls.env = mock.patch.dict(os.environ, PER_KIND)
+        cls.env.start()
         from test_v4_decode_indexer import VOCAB
         cls.r = build_cpu_runner()
         cls.sp = SamplingParams(temperature=0)
@@ -625,7 +636,348 @@ class TinyModelTest(A4Checks, unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls.env.stop()
         cls.patch.stop()
+
+
+class _RecIO(CpuIO):
+    """`CpuIO` that keeps each collect's output: the accept arrays the host reads."""
+
+    def __init__(self, r, sp):
+        super().__init__(r, sp)
+        self.outs = []
+
+    def collect(self, slot):
+        out = super().collect(slot)
+        self.outs.append(out)
+        return out
+
+
+def _close(a, b, tol: float = 1e-4) -> bool:
+    """Equal to ``tol`` with the same non-finite pattern; integer tensors exactly."""
+    if not a.is_floating_point():
+        return torch.equal(a, b)
+    fa, fb = torch.isfinite(a), torch.isfinite(b)
+    if not torch.equal(fa, fb):
+        return False
+    return not bool(fa.any()) or float((a[fa] - b[fa]).abs().max()) <= tol
+
+
+class RaggedStepCarryTest(unittest.TestCase):
+    """The async mixed step through the ONE ragged forward (`_forward_paged` ->
+    `_forward_ragged` -> `_ragged_spec_rows`) against the per-kind road
+    (``TND_V4_RAGGED=0``: `_pairs_into` -> `_decode_pairs`), from one snapshot with the
+    same inputs (`a4_fixup_util.Scenario.fixed_arm`).
+
+    Step N: R1 and R2 verify behind their prompt's plain frame (a write-only carry: no
+    row flagged) beside R3's prompt. Step N+1: R1 and R2 behind N's verify frame, built
+    at c + 1 and flagged (`row_shift_from_carry`); R3 verifies behind its plain frame;
+    R4's prompt. In each plan one flagged row moved on the device (its draft was
+    accepted) and the other did not. The ragged step sizes the unmoved row at the
+    later start c + 2 and never reads the spare element (`RaggedStep.first`).
+
+    Cases: c = 124 (the unmoved row's true end is 127 and its upper end 128: the upper
+    bound crosses a multiple of both ratios, 4 and 128), c = 128 (the unmoved row's
+    spare ratio-4 entry, entry 32, is the first entry of block 1, whose indexer keys
+    are not written yet: without `lane_plan`'s mask of entries that exist only in the
+    upper bound, the step refuses for unkeyed blocks) and c = 3 (the rows start below
+    sliding_window - 1 = 7). Compared: the logits of both steps and the compared
+    state (window, compressors, shadows, key bits, draft store, reject flags) to 1e-4,
+    integer tensors exactly; the accept counts, emitted tokens, sampled tokens and the
+    carry after each step exactly. The ragged road is checked to have run: two ragged
+    forwards, no `_pairs_into`, and the segment starts and device positions of the
+    moved and the unmoved row. The tiny model's index_topk 2 makes the CSA layers
+    select, so the shared-key selection and its key-coverage refusal run on the verify
+    segments."""
+
+    CASES = (124, 128, 3)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.patch = mock.patch.object(torch.cuda, "Event", _Event)
+        cls.patch.start()
+        from test_v4_decode_indexer import VOCAB
+        from tnd import dsa_index
+        from tnd.models.deepseek_v4_attention import V4Attention
+        from tnd.models.deepseek_v4_compressor import V4Indexer
+        from tnd.models.deepseek_v4_stack import V4LayerStack
+        cls.r = build_cpu_runner()
+        cls.sp = SamplingParams(temperature=0)
+        cls.results = {}
+        for c in cls.CASES:
+            io = _RecIO(cls.r, cls.sp)
+            sc = U.Scenario(cls.r, io, l1=c, l2=c, vocab=(0, VOCAB), cols=4, sp=cls.sp)
+            sc.step_a()
+            start = U.snapshot(cls.r)
+            e0 = sc.probe_emitted0(start)
+            for name, plan in PLANS:
+                drafts = sc.drafts_for(e0, plan)
+                arms = {}
+                for road, flag in (("per_kind", "0"), ("ragged", "1")):
+                    io.outs = []
+                    gathered, real_g = [], dsa_index.select_blocks_decode_gathered
+
+                    def spy_g(q, *a, _real=real_g, _seen=gathered, **k):
+                        _seen.append(int(q.shape[0]))
+                        return _real(q, *a, **k)
+                    with mock.patch.dict(os.environ, {"TND_V4_RAGGED": flag}), \
+                            mock.patch.object(V4LayerStack, "prefill_ragged", autospec=True,
+                                              side_effect=V4LayerStack.prefill_ragged) as pr, \
+                            mock.patch.object(V4, "_pairs_into", autospec=True,
+                                              side_effect=V4._pairs_into) as pi, \
+                            mock.patch.object(V4Attention, "_ragged_select", autospec=True,
+                                              side_effect=V4Attention._ragged_select) as rs, \
+                            mock.patch.object(V4Indexer, "select_shared_keys", autospec=True,
+                                              side_effect=V4Indexer.select_shared_keys) as sk, \
+                            mock.patch.object(dsa_index, "select_blocks_decode_gathered", spy_g):
+                        arm = sc.fixed_arm(start, drafts)
+                    with torch.inference_mode():
+                        shift = [int(cls.r.model._spec_shift[sc.q[i].slot]) for i in (1, 2, 3)]
+                    arms[road] = {"arm": arm, "outs": list(io.outs), "shift": shift,
+                                  "ragged": [(k.args[2].clone(), list(k.args[6]))
+                                             for k in pr.call_args_list],
+                                  "pairs": pi.call_count, "selects": rs.call_count,
+                                  "gathered": list(gathered),
+                                  "shared": [int(k.args[1].shape[0]) for k in sk.call_args_list]}
+                cls.results[(c, name)] = (plan, sc, arms)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.patch.stop()
+
+    def test_the_ragged_road_ran_and_the_per_kind_road_did_not(self):
+        for key, (_, _, arms) in self.results.items():
+            self.assertEqual(2, len(arms["ragged"]["ragged"]), key)
+            self.assertEqual(0, arms["ragged"]["pairs"], key)
+            self.assertEqual(0, len(arms["per_kind"]["ragged"]), key)
+            self.assertEqual(2, arms["per_kind"]["pairs"], key)
+
+    def test_moved_and_unmoved_rows_in_the_segment_table(self):
+        """Step N+1 in the assembler's order R1, R2, R3, R4: a flagged row's segment
+        starts at c + 2 (the upper bound); its device positions start at c + 2 when its
+        frame kept the draft and at c + 1 when it did not. R3 (not flagged) is exact."""
+        for (c, name), (plan, sc, arms) in self.results.items():
+            pos, segs = arms["ragged"]["ragged"][-1]
+            for k, i in enumerate((1, 2)):
+                lo, hi, p = segs[k]
+                self.assertEqual(c + 2, p, (c, name, i))
+                first = c + 2 if plan[i] == "a" else c + 1
+                self.assertEqual([first, first + 1], pos[lo:hi].tolist(), (c, name, i))
+            lo, hi, p = segs[2]
+            self.assertEqual(len(sc.q[3].prompt), p, (c, name))
+            self.assertEqual([p, p + 1], pos[lo:hi].tolist(), (c, name))
+
+    def test_the_ragged_step_gives_the_per_kind_results(self):
+        for key, (_, _, arms) in self.results.items():
+            a, b = arms["per_kind"], arms["ragged"]
+            ha, hb = a["arm"], b["arm"]
+            self.assertTrue(_close(ha.logits_n, hb.logits_n), f"{key}: logits of step N")
+            self.assertTrue(_close(ha.logits_n1, hb.logits_n1), f"{key}: logits of step N+1")
+            self.assertEqual(ha.carry_after_n, hb.carry_after_n, f"{key}: carry after N")
+            self.assertEqual(a["shift"], b["shift"], f"{key}: carry after N+1")
+            for k, x in ha.state.items():
+                self.assertTrue(_close(x, hb.state[k]), f"{key}: {k}")
+            self.assertEqual(2, len(b["outs"]))
+            for out_a, out_b in zip(a["outs"], b["outs"]):
+                for f in ("accepted_counts", "spec_emitted", "tokens"):
+                    self.assertEqual(np.asarray(out_a[f]).tolist(),
+                                     np.asarray(out_b[f]).tolist(), f"{key}: {f}")
+
+    def test_verify_rows_select_with_the_decode_rows_in_one_call(self):
+        """Past index_topk (c = 124 and 128: 32 entries at ratio 4, index_topk 2) the
+        verify rows are decode rows of the ragged step: each selecting CSA layer makes
+        ONE gathered call over every verify row's two rows (step N: R1, R2 = 4 rows;
+        step N+1: R1, R2, R3 = 6 rows), and `select_shared_keys` runs only for the
+        prompt segments, never for a two-row verify segment."""
+        for (c, name), (_, sc, arms) in self.results.items():
+            if c < 8:
+                continue
+            a = arms["ragged"]
+            self.assertGreater(a["selects"], 0, (c, name))
+            self.assertEqual(a["selects"], len(a["gathered"]), (c, name))
+            self.assertEqual({4, 6}, set(a["gathered"]), (c, name))
+            prompts = {len(sc.q[3].prompt), len(sc.q[4].prompt)}
+            self.assertTrue(a["shared"] and set(a["shared"]) <= prompts, (c, name, a["shared"]))
+
+    def test_each_plan_moved_one_flagged_row_and_not_the_other(self):
+        for (c, name), (_, _, arms) in self.results.items():
+            # the carry after step N: 1 for the row whose draft was kept, 0 for the other
+            self.assertEqual([0, 1], sorted(arms["ragged"]["arm"].carry_after_n), (c, name))
+
+
+class _ConvoyIO(_RecIO):
+    """`_RecIO` on one rank of a simulated EP convoy: every launched batch gets one
+    prompt-shaped convoy pad row (slot -1, no request) to ``T_group = num_tokens + extra``
+    and the convoy's agreement (``ep_lockstep``), as the assembler hands it over. ``T``
+    keeps each launch's T_group."""
+
+    def __init__(self, r, sp, extra: int = 3):
+        super().__init__(r, sp)
+        self.extra, self.T = int(extra), []
+
+    def launch(self, batch, slot):
+        b, n, T = dict(batch), self.extra, int(batch["num_tokens"]) + self.extra
+        self.T.append(T)
+        b["token_ids"] = np.append(b["token_ids"], np.zeros(n, np.int32)).astype(np.int32)
+        b["positions"] = np.append(b["positions"], np.arange(n)).astype(np.int32)
+        b["slot_mapping"] = np.append(b["slot_mapping"], np.full(n, -1)).astype(np.int32)
+        b["sample_indices"] = np.append(b["sample_indices"], T - 1).astype(np.int32)
+        b["query_start_loc"] = np.append(b["query_start_loc"], T).astype(np.int32)
+        for k, v in (("req_ids", 0), ("req_indices", -1), ("spec_slots", -1), ("spec_k", 0),
+                     ("ignore_eos", 1), ("seq_lens", n), ("row_token_in_flight", 0),
+                     ("row_shift_from_carry", 0)):
+            if k in b:
+                b[k] = np.append(b[k], v).astype(b[k].dtype)
+        b["block_table"] = np.concatenate(
+            [b["block_table"], np.zeros((1, b["block_table"].shape[1]), np.int32)])
+        b.update(num_reqs=b["num_reqs"] + 1, num_prefills=b["num_prefills"] + 1,
+                 num_tokens=T, ep_lockstep=(T, 3, 1, 1))
+        super().launch(b, slot)
+
+
+def _trimmed_step_logits(real):
+    """`a4_fixup_util.step_logits` for a convoy step: the real rows come first, the convoy
+    pad row's logits (zeros) after them are cut off before the join."""
+    def step_logits(calls, batch):
+        nt = int(batch["num_tokens"])
+        return real([{**c, "logits": c["logits"][:nt]} for c in calls], batch)
+    return step_logits
+
+
+class ConvoyCarryTest(unittest.TestCase):
+    """E3b of the ASYNC MTP convoy step with a carried
+    shift equals the one-GPU async road (`RaggedStepCarryTest`'s scenario at c = 124).
+
+    One rank of a simulated convoy: every MoE layer's exchange (the main layers' and the
+    MTP block's) forced and recorded at EP=1, pad mode patched on, and each step padded
+    by one convoy pad row (`_ConvoyIO`). The reference is the same model with the same
+    forced exchange and no convoy. Two roads with a flagged verify row at step N+1:
+
+    * a prompt beside pairs (`Scenario.fixed_arm`: R1, R2 flagged, R3 verify, R4 prompt):
+      the ragged forward (`_ragged_carry_in`, `_carry_out` of `_ragged_spec_rows`);
+    * pairs only (`Scenario.chain_fixed_arm`: R1, R2 verify behind a verify frame, both
+      steps): the verify forward (`_pairs_into(ep_tokens=T_group)` -> `_decode_pairs`, its
+      `_carry_in` / `_carry_out`).
+
+    Compared: the logits of steps N and N+1 and the compared state to 1e-4 (integer
+    tensors exactly), the carry after N and after N+1, and each collect's accept counts,
+    emitted tokens and sampled tokens for the real rows, exactly. Checked to have run: the
+    MTP convoy step on every convoy launch, its exchange list (each main layer at
+    T_group, the MTP FFN at ``min(T_group, max_num_seqs)``), and a flagged row in step
+    N+1. CPU only: the dispatcher transport."""
+
+    C = 124
+
+    @classmethod
+    def setUpClass(cls):
+        from test_v4_decode_indexer import VOCAB
+        from tnd import _ep_ops
+        cls.calls, cls.steps, cls.forwards = [], [], []
+        r = cls.r = build_cpu_runner()
+        sp = SamplingParams(temperature=0)
+        ffns = [*((f"layer{i}", b.ffn) for i, b in enumerate(r.model.stack.blocks)),
+                ("mtp", r.model.stack.mtp.ffn)]
+        for name, ffn in ffns:
+            ffn.attach_ep_dispatcher(types.SimpleNamespace(name=name))
+            ffn._ep_force_exchange = True
+        opened = []
+
+        def dispatch(d, hidden, ids, w):
+            T, k = ids.shape
+            cls.calls.append((d.name, T))
+            opened.append((T, k, w.reshape(-1)))
+            return (hidden.repeat_interleave(k, 0), w.reshape(-1).clone(),
+                    ids.reshape(-1).to(torch.int32))
+
+        def combine(d, packet):
+            T, k, w = opened.pop()
+            return (packet.float() * w.unsqueeze(-1)).reshape(T, k, -1).sum(1).to(torch.bfloat16)
+        real_step, real_pairs = V4._lockstep_mtp_step, V4._pairs_into
+
+        def mtp_step(self, *a, **kw):
+            cls.steps.append(len(cls.calls))
+            return real_step(self, *a, **kw)
+
+        def pairs_into(self, *a, **kw):
+            # the group's width, for the EP replay rule (E4); on the CPU no graph replays
+            cls.forwards.append(("verify", bool(kw.get("ep_tokens"))))
+            return real_pairs(self, *a, **kw)
+        patches = [mock.patch.object(torch.cuda, "Event", _Event),
+                   mock.patch.object(_ep_ops, "ep_dispatch", dispatch),
+                   mock.patch.object(_ep_ops, "ep_combine", combine),
+                   mock.patch.object(V4, "mtp_skips_load_decode_graphs", lambda self: True),
+                   mock.patch.object(V4, "_lockstep_mtp_step", mtp_step),
+                   mock.patch.object(V4, "_pairs_into", pairs_into)]
+        for p in patches:
+            p.start()
+        try:
+            ref = _RecIO(r, sp)
+            sc = U.Scenario(r, ref, l1=cls.C, l2=cls.C, vocab=(0, VOCAB), cols=4, sp=sp)
+            sc.step_a()
+            start = U.snapshot(r)
+            plan = PLANS[0][1]
+            drafts = sc.drafts_for(sc.probe_emitted0(start), plan)
+            chain = sc.chain_drafts(start, CHAIN_PLANS[0][1])
+            host = sc.chain_host_arm(start, chain)
+            gains_a = {1: host.gains[0], 2: host.gains[1]}
+            cls.arms = {}
+            for convoy in (False, True):
+                for road in ("ragged", "pairs"):
+                    io = _ConvoyIO(r, sp) if convoy else _RecIO(r, sp)
+                    sc.io = io
+                    n0, s0 = len(cls.calls), len(cls.steps)
+                    trim = (mock.patch.object(U, "step_logits",
+                                              _trimmed_step_logits(U.step_logits))
+                            if convoy else contextlib.nullcontext())
+                    with trim:
+                        arm = (sc.fixed_arm(start, drafts) if road == "ragged"
+                               else sc.chain_fixed_arm(start, chain, gains_a))
+                    with torch.inference_mode():
+                        shift = [int(r.model._spec_shift[sc.q[i].slot]) for i in (1, 2, 3)]
+                    cls.arms[(convoy, road)] = {
+                        "arm": arm, "outs": list(io.outs), "shift": shift,
+                        "T": list(getattr(io, "T", [])), "calls": cls.calls[n0:],
+                        "steps": [k - n0 for k in cls.steps[s0:]]}
+        finally:
+            for p in reversed(patches):
+                p.stop()
+            for _, ffn in ffns:
+                ffn.attach_ep_dispatcher(None)
+                ffn._ep_force_exchange = False
+
+    def test_the_convoy_step_ran_with_the_planned_exchanges(self):
+        n = len(self.r.model.stack.blocks)
+        for road in ("ragged", "pairs"):
+            a = self.arms[(True, road)]
+            self.assertEqual(len(a["T"]), len(a["steps"]), road)
+            want = []
+            for T in a["T"]:
+                want += [(f"layer{i}", T) for i in range(n)] + [("mtp", min(T, 8))]
+            self.assertEqual(want, a["calls"], road)
+            self.assertEqual([], [k for k in a["steps"] if k % (n + 1)], road)
+        self.assertIn(("verify", True), self.forwards)
+
+    def test_the_async_convoy_step_gives_the_one_gpu_results(self):
+        for road in ("ragged", "pairs"):
+            a, b = self.arms[(False, road)], self.arms[(True, road)]
+            ha, hb = a["arm"], b["arm"]
+            self.assertTrue(_close(ha.logits_n, hb.logits_n), f"{road}: logits of step N")
+            self.assertTrue(_close(ha.logits_n1, hb.logits_n1), f"{road}: logits of step N+1")
+            self.assertEqual(ha.carry_after_n, hb.carry_after_n, f"{road}: carry after N")
+            self.assertEqual(a["shift"], b["shift"], f"{road}: carry after N+1")
+            for k, x in ha.state.items():
+                self.assertTrue(_close(x, hb.state[k]), f"{road}: {k}")
+            self.assertEqual(len(a["outs"]), len(b["outs"]), road)
+            for out_a, out_b in zip(a["outs"], b["outs"]):
+                n = len(np.asarray(out_a["tokens"]))
+                for f in ("accepted_counts", "spec_emitted", "tokens"):
+                    if f not in out_a:
+                        continue
+                    self.assertEqual([np.asarray(x).tolist() for x in list(out_a[f])[:n]],
+                                     [np.asarray(x).tolist() for x in list(out_b[f])[:n]],
+                                     f"{road}: {f}")
+            # a flagged row moved: one of R1, R2 kept its draft at step N
+            self.assertEqual([0, 1], sorted(ha.carry_after_n), road)
 
 
 class TinyModelPlanesTest(A4Checks, unittest.TestCase):
@@ -641,7 +993,7 @@ class TinyModelPlanesTest(A4Checks, unittest.TestCase):
         cls.patch = mock.patch.object(torch.cuda, "Event", _Event)
         cls.patch.start()
         env = {"TND_V4_WINDOW_PLANES": "1", "TND_WINDOW_PLANES": "24",
-               "TND_V4_WINDOW_STAGE_PLANES": "3"}
+               "TND_V4_WINDOW_STAGE_PLANES": "3", **PER_KIND}
         cls.env = mock.patch.dict(os.environ, env)
         cls.env.start()
         from test_v4_decode_indexer import VOCAB

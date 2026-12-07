@@ -776,6 +776,8 @@ PYBIND11_MODULE(_paged_core, m) {
              py::arg("ok"), GilRelease{})
         .def("set_trash_block", &tnd::EngineCore::set_trash_block,
              py::arg("block_id"), GilRelease{})
+        .def("set_pad_decode_rows", &tnd::EngineCore::set_pad_decode_rows,
+             py::arg("on"), GilRelease{})
         .def("set_short_reservation_for_test",
              &tnd::EngineCore::set_short_reservation_for_test, py::arg("on"),
              GilRelease{})

@@ -1,5 +1,6 @@
-"""A mixed step WITH verify rows may take the two-stream split (S1 of
-the MTP mixed-step two-stream work).
+"""A mixed step WITH verify rows takes the two-stream split by the rule a step
+without them follows (S1 of the MTP mixed-step two-stream work; no MTP-only switch
+since plan-2026-11-30 U8).
 
 TERMS. A *verify row* is a running request's share of a step under MTP: its last
 token and one draft (2 tokens). A *mixed step* holds decode rows (1-token rows
@@ -26,8 +27,16 @@ concurrency (tests/test_v4_mtp_split_gpu.py, GPU only).
   * `SliceTest`: without verify rows the two halves are the old code's, byte for
     byte (the old functions are copied below); with verify rows the cut falls at
     the decode token count and carries the speculative keys.
-  * `GateTest`: off by default; on only with ``TND_MTP_OVERLAP=1`` and a model that
-    makes the accept decision on the device; never on the async loop's path.
+  * `AsyncSplitTest`: the async loop's `forward_launch` / `forward_collect` on split
+    steps with verify rows, one of them launched behind the other's verify frame,
+    against the same steps whole: tokens, accept arrays, the shift carry and the
+    model state are equal, bit for bit (both arms per-kind, ``TND_V4_RAGGED=0``).
+  * `MtpEnvTest`: `set_mtp_env` asks for the MTP block and leaves
+    ``TND_OVERLAP_MODE`` alone.
+  * `GateTest`: a step with verify rows splits by the MTP-off rule when the model
+    makes the accept decision on the device, on the sync and the async path; it
+    stays whole when a verify row lies outside the decode region or the model
+    does not decide on the device.
 
     PYTHONPATH=python python tests/test_mtp_mixed_step_split.py
 """
@@ -49,12 +58,13 @@ import torch  # noqa: E402
 
 torch.set_grad_enabled(False)
 
+import a4_fixup_util as U  # noqa: E402
+import test_a4_fixup_cpu as A4  # noqa: E402  (its helpers; its tests are not collected here)
 import v4_mtp_accept_driver as drv  # noqa: E402
 from tnd import model_runner as MR  # noqa: E402
 from tnd.sampler import SamplingParams  # noqa: E402
 
-ENV = {"TND_V4_MTP_RAGGED": "0", "TND_V4_RAGGED": "0", "TND_V4_MOE_KERNEL": "gemv",
-       "TND_MTP_OVERLAP": "1"}
+ENV = {"TND_V4_RAGGED": "0", "TND_V4_MOE_KERNEL": "gemv"}
 OUT_KEYS = ("tokens", "finished", "accepted_counts", "spec_emitted", "spec_verify",
             "req_ids", "req_indices")
 
@@ -94,9 +104,8 @@ class _TorchProxy:
         return getattr(torch, name)
 
 
-def split_runner(eos=()):
-    """`drv.build_runner` plus the state `_forward_overlap` reads."""
-    r = drv.build_runner(list(eos))
+def split_state(r):
+    """The state `_forward_overlap` reads, on a runner built without `__init__`."""
     r._overlap_mode = True
     r._prefill_stream = r._decode_stream = None
     r._overlap_decode_priority, r._overlap_decode_first = False, True
@@ -105,6 +114,11 @@ def split_runner(eos=()):
     r._tp_count = r._tp_skip = r._tp_step = 0
     r._tp = None
     return r
+
+
+def split_runner(eos=()):
+    """`drv.build_runner` plus the state `_forward_overlap` reads."""
+    return split_state(drv.build_runner(list(eos)))
 
 
 def state(m) -> dict:
@@ -347,28 +361,21 @@ class SliceTest(unittest.TestCase):
 
 # ---- the gate -----------------------------------------------------------------
 
-class MtpOverlapEnvTest(unittest.TestCase):
+class MtpEnvTest(unittest.TestCase):
     """`tnd.config.set_mtp_env`: what `tnd.serve --mtp-speculative` and
-    `LLM(mtp_speculative=True)` do to ``TND_OVERLAP_MODE`` before the runner is
-    built. Unconditionally forcing it to 0 made ``TND_MTP_OVERLAP=1`` inert on
-    both entry points (found on a B300, 2026-11-12)."""
+    `LLM(mtp_speculative=True)` do to the environment before the runner is built."""
 
-    def test_the_split_is_turned_off_without_the_flag(self):
+    def test_it_asks_for_the_mtp_block_and_leaves_the_split_alone(self):
         from tnd.config import set_mtp_env
-        for env in ({}, {"TND_MTP_OVERLAP": "0"}, {"TND_OVERLAP_MODE": "1"}):
+        for env in ({}, {"TND_OVERLAP_MODE": "1"}, {"TND_OVERLAP_MODE": "0"}):
+            want = env.get("TND_OVERLAP_MODE")
             env = dict(env)
-            self.assertFalse(set_mtp_env(env))
-            self.assertEqual(env["TND_OVERLAP_MODE"], "0")
+            set_mtp_env(env)
             self.assertEqual(env["TND_V4_MTP"], "1")
-
-    def test_the_flag_leaves_the_split_as_it_was(self):
-        from tnd.config import set_mtp_env
-        env = {"TND_MTP_OVERLAP": "1"}
-        self.assertTrue(set_mtp_env(env))
-        self.assertNotIn("TND_OVERLAP_MODE", env)          # the default (on) stands
-        env = {"TND_MTP_OVERLAP": "1", "TND_OVERLAP_MODE": "0"}
-        self.assertTrue(set_mtp_env(env))
-        self.assertEqual(env["TND_OVERLAP_MODE"], "0")      # an explicit opt-out stands
+            self.assertEqual(env.get("TND_OVERLAP_MODE"), want)
+        env = {"TND_V4_MTP": "0"}
+        set_mtp_env(env)
+        self.assertEqual(env, {"TND_V4_MTP": "0"})          # an explicit value stands
 
     def test_both_entry_points_call_it(self):
         here = os.path.dirname(os.path.abspath(__file__))
@@ -383,40 +390,306 @@ class GateTest(unittest.TestCase):
         self.r = split_runner()
         self.b = _batch(SliceTest.VERIFY)
 
-    def test_off_by_default(self):
-        with mock.patch.dict(os.environ, {"TND_MTP_OVERLAP": "0"}):
-            self.assertFalse(self.r._splits_mixed_step(self.b))
-        env = dict(os.environ)
-        env.pop("TND_MTP_OVERLAP", None)
-        with mock.patch.dict(os.environ, env, clear=True):
-            self.assertFalse(self.r._splits_mixed_step(self.b))
-
-    def test_on_for_a_model_that_decides_on_the_device(self):
-        with mock.patch.dict(os.environ, {"TND_MTP_OVERLAP": "1"}):
+    def test_on_by_default_for_a_model_that_decides_on_the_device(self):
+        with mock.patch.dict(os.environ, ENV):
             self.assertTrue(self.r._splits_mixed_step(self.b))
+
+    def test_the_async_loop_takes_the_same_route(self):
+        """`forward_launch` and `forward` both route through `_forward_routed`, which
+        takes no argument that names the caller's loop: the async loop splits what the
+        sync loop splits."""
+        import inspect
+        self.assertEqual(["self", "batch", "sampling_params", "output_token_ids", "materialize"],
+                         list(inspect.signature(MR.GenerationModelRunner._forward_routed)
+                              .parameters))
+        seen = []
+        r = split_runner()
+        r._forward_overlap = lambda b, *a, **k: seen.append("split") or {}
+        r._forward_impl = lambda b, *a, **k: seen.append("whole") or {}
+        with mock.patch.dict(os.environ, ENV):
+            r._forward_routed(self.b, SamplingParams(temperature=0.0), None, materialize=False)
+            r._forward_routed(self.b, SamplingParams(temperature=0.0), None)
+        self.assertEqual(["split", "split"], seen)
+
+    def test_the_model_s_merge_line_keeps_a_big_step_whole(self):
+        """Under MTP `merges_mixed_step` answers as with MTP off: from 4,096 prefill
+        tokens (past the decode region's tokens) the step runs whole."""
+        b = dict(self.b, num_tokens=int(self.b["num_decode_tokens"]) + 4096)
+        with mock.patch.dict(os.environ, {**ENV, "TND_V4_RAGGED": "1"}):
+            self.assertFalse(self.r._splits_mixed_step(b))
+        with mock.patch.dict(os.environ, ENV):           # no ragged forward: no merge
+            self.assertTrue(self.r._splits_mixed_step(b))
 
     def test_not_for_a_model_without_the_accept_decision(self):
         r = split_runner()
         r.model = types.SimpleNamespace(handles_spec_verify=True,
                                         merges_mixed_step=lambda b: False)
-        with mock.patch.dict(os.environ, {"TND_MTP_OVERLAP": "1"}):
-            self.assertFalse(r._splits_mixed_step(self.b))
-
-    def test_not_on_the_async_loop(self):
-        with mock.patch.dict(os.environ, {"TND_MTP_OVERLAP": "1"}):
-            self.assertFalse(self.r._splits_mixed_step(self.b, verify_ok=False))
+        self.assertFalse(r._splits_mixed_step(self.b))
 
     def test_a_step_without_verify_rows_is_unchanged(self):
         b = _batch(SliceTest.PLAIN)
-        for flag in ("0", "1"):
-            with mock.patch.dict(os.environ, {"TND_MTP_OVERLAP": flag}):
-                self.assertTrue(self.r._splits_mixed_step(b))
-                self.assertTrue(self.r._splits_mixed_step(b, verify_ok=False))
+        self.assertTrue(self.r._splits_mixed_step(b))
 
     def test_a_verify_row_outside_the_decode_region_never_splits(self):
         b = dict(self.b, spec_k=np.array([0, 1, 1, 1, 0], np.int32))
-        with mock.patch.dict(os.environ, {"TND_MTP_OVERLAP": "1"}):
-            self.assertFalse(self.r._splits_mixed_step(b))
+        self.assertFalse(self.r._splits_mixed_step(b))
+
+
+# ---- the async loop -----------------------------------------------------------
+
+class AsyncSplitTest(unittest.TestCase):
+    """The async loop on split steps with verify rows, against the same steps whole.
+
+    The tiny V4 with its MTP block in a CPU shell of the real runner
+    (`test_a4_fixup_cpu.build_cpu_runner`), through `forward_launch` /
+    `forward_collect` (CUDA event stubbed). The steps are `a4_fixup_util.Scenario`'s,
+    at c = 125, 126:
+
+    * step N: R1, R2 verify behind their prompt's plain frame, beside R3's prompt;
+    * step N+1, launched before N is collected: R1, R2 verify behind N's verify frame
+      (built at c + 1 and flagged, so the decode half moves them by N's shift carry),
+      R3 verifies behind its plain frame, R4's prompt.
+
+    Two plans: R1's draft kept and R2's rejected, and the reverse. Both arms run
+    per-kind (``TND_V4_RAGGED=0``), so the decode half's verify forward is the one
+    the whole step runs last, and the results are equal bit for bit: both collects'
+    tokens, finished flags, accept counts, emitted tokens and verify flags, the shift
+    carry after each step, and the compared model state (window, compressors,
+    shadows, draft store, reject flags). The split arm is checked to have split both
+    steps."""
+
+    OUT = ("tokens", "finished", "accepted_counts", "spec_emitted", "spec_verify",
+           "req_ids")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.patches = [mock.patch.object(torch.cuda, "Event", A4._Event),
+                       mock.patch.dict(os.environ, ENV)]
+        for p in cls.patches:
+            p.start()
+        from test_v4_decode_indexer import VOCAB
+        r = cls.r = split_state(A4.build_cpu_runner())
+        cls.sp = SamplingParams(temperature=0)
+        sc = cls.sc = U.Scenario(r, A4.CpuIO(r, cls.sp), l1=125, l2=126, vocab=(0, VOCAB),
+                                 cols=4, sp=cls.sp)
+        r._overlap_mode = False
+        sc.step_a()
+        start = U.snapshot(r)
+        e0 = sc.probe_emitted0(start)
+        cls.results = {name: {road: cls._arm(start, sc.drafts_for(e0, plan), road == "split")
+                              for road in ("whole", "split")}
+                       for name, plan in A4.PLANS}
+
+    @classmethod
+    def tearDownClass(cls):
+        for p in reversed(cls.patches):
+            p.stop()
+
+    @classmethod
+    def _arm(cls, start, drafts, split: bool) -> dict:
+        r, sc = cls.r, cls.sc
+        U.restore(r, start)
+        sc.set_drafts(drafts)
+        bn, _ = sc.batch_n(True)
+        bn1, _ = sc.batch_n1(True, {1: 1, 2: 1}, {1: 0, 2: 0}, 0)
+        real, splits = MR.GenerationModelRunner._forward_overlap, []
+
+        def spy(self, *a, **k):
+            splits.append(1)
+            return real(self, *a, **k)
+        r._overlap_mode = split
+        try:
+            with mock.patch.object(MR, "torch", _TorchProxy()), \
+                    mock.patch.object(MR.GenerationModelRunner, "_forward_overlap", spy):
+                r.forward_launch(bn, cls.sp, None, slot=0)
+                with torch.inference_mode():
+                    shift_n = r.model._spec_shift.clone()
+                r.forward_launch(bn1, cls.sp, None, slot=1)
+                outs = [r.forward_collect(0), r.forward_collect(1)]
+        finally:
+            r._overlap_mode = False
+        slots = [sc.q[i].slot for i in (1, 2, 3)]
+        with torch.inference_mode():
+            shift_n1 = [int(r.model._spec_shift[s]) for s in slots]
+        return {"outs": outs, "splits": len(splits), "shift_n": [int(shift_n[s]) for s in slots],
+                "shift_n1": shift_n1, "state": U.state_of(r.model)}
+
+    def test_the_split_arm_split_both_steps_and_the_whole_arm_none(self):
+        for name, arms in self.results.items():
+            self.assertEqual(2, arms["split"]["splits"], name)
+            self.assertEqual(0, arms["whole"]["splits"], name)
+
+    def test_the_collected_results_are_the_whole_steps(self):
+        for name, arms in self.results.items():
+            for k, (a, b) in enumerate(zip(arms["whole"]["outs"], arms["split"]["outs"])):
+                for f in self.OUT:
+                    self.assertTrue(np.array_equal(np.asarray(a[f]), np.asarray(b[f])),
+                                    f"{name} collect {k}: {f}: {a.get(f)} vs {b.get(f)}")
+
+    def test_the_shift_carry_is_written_by_the_decode_half(self):
+        """After N the carry is the drafts N kept (1 for the kept one, 0 for the other);
+        after N+1 it is what N+1 kept. Without the carry keys in the decode half the
+        split writes no carry and N+1's flagged rows do not move."""
+        for name, arms in self.results.items():
+            w, s = arms["whole"], arms["split"]
+            self.assertEqual([0, 1], sorted(w["shift_n"][:2]), name)
+            self.assertEqual(w["shift_n"], s["shift_n"], name)
+            self.assertEqual(w["shift_n1"], s["shift_n1"], name)
+
+    def test_the_model_state_is_the_whole_steps(self):
+        for name, arms in self.results.items():
+            diffs = U.diff_state(self.r.model, arms["whole"]["state"], arms["split"]["state"])
+            self.assertFalse(U.unequal(diffs), f"{name}: {U.first_bad(diffs)}")
+
+
+# ---- the load-time pair step ---------------------------------------------------
+
+class LoadPairStepTest(unittest.TestCase):
+    """The dummy mixed step the load-time route price builds under MTP
+    (`mixed_route.price_batch(pairs=True)`: pairs in the assembler's layout, no
+    ``spec_slots``) on the tiny V4 with its MTP block, over a prefix walked from position 0.
+    It runs whole (`_forward_impl`) and split (`_forward_overlap`, streams stubbed) with
+    equal results and equal model state. Every real slot's speculative state (draft,
+    reject flag, shift carry, compressor shadows of slots 0..7) is what it was before:
+    the step wrote only the trash slot."""
+
+    C, P, D = 256, 128, 3
+
+    def test_whole_equals_split_and_no_real_slot_moves(self):
+        from tnd import memory_probe as mp
+        from tnd import mixed_route as mr
+        with mock.patch.dict(os.environ, ENV):
+            r = split_state(A4.build_cpu_runner())
+            m, bs, cols = r.model, 128, 4
+            sp = SamplingParams(temperature=0.0, max_new_tokens=1)
+
+            def run(b, split=False):
+                with torch.inference_mode():
+                    r._validate_batch_indices(b)
+                    r._take_plan(b)
+                    r._bind_window_planes(b)
+                    r._bind_request_slots(b)
+                    if not split:
+                        return r._forward_impl(b, sp, None)
+                    with mock.patch.object(MR, "torch", _TorchProxy()):
+                        return r._forward_overlap(b, sp, None)
+            vocab = r.config.vocab_size
+            for start in (0, bs):                       # the live prefix, blocks 0 and 1
+                run(mp.prompt_batch(bs, start, bs, cols, vocab, 1))
+            real = torch.arange(8)
+            g = torch.Generator().manual_seed(5)
+            with torch.inference_mode():                # distinct values on every real slot
+                m._spec_draft[real] = torch.randint(0, 50, (8,), generator=g)
+                m._spec_reject[real] = torch.tensor([0, 1] * 4, dtype=torch.uint8)
+                m._spec_shift[real] = torch.tensor([1, 0] * 4, dtype=torch.int32)
+                for c in m._comps.values():
+                    for f in ("shadow_m", "shadow_l", "shadow_acc"):
+                        t = getattr(c, f, None)
+                        if t is not None:
+                            t[:, :8] = torch.rand(t[:, :8].shape, generator=g).to(t.dtype)
+
+            def slots_state():
+                out = {"draft": m._spec_draft[:8], "reject": m._spec_reject[:8],
+                       "shift": m._spec_shift[:8]}
+                for k, c in m._comps.items():
+                    for f in ("shadow_m", "shadow_l", "shadow_acc"):
+                        if getattr(c, f, None) is not None:
+                            out[f"{k}.{f}"] = getattr(c, f)[:, :8]
+                return {k: v.clone() for k, v in out.items()}
+
+            before, start = slots_state(), U.snapshot(r)
+            b = mr.price_batch(self.C, self.P, self.D, bs, cols, vocab,
+                               self.C // bs, self.C // bs + self.D, pairs=True)
+            self.assertNotIn("spec_slots", b)
+            self.assertTrue(r._verify_rows_allow_split(b), "a pair step may split")
+            trash = int(m._spec_trash_slot)
+            # Every row of the step keys the trash slot, the prompt row too. The whole road
+            # seeds the prompt's first draft there before its pairs read it; the split reads
+            # first and seeds after. So both arms start from the trash draft the prompt seeds
+            # (and a clear reject flag, as the seed leaves it): the first split run ends with it.
+            run(b, split=True)
+            seed = int(m._spec_draft[trash])
+
+            def arm(split: bool):
+                U.restore(r, start)
+                with torch.inference_mode():
+                    m._spec_draft[trash] = seed
+                    m._spec_reject[trash] = 0
+                out = run(b, split=split)
+                return out, U.state_of(m), slots_state()
+            out_w, state_w, slots_w = arm(False)
+            out_s, state_s, slots_s = arm(True)
+        self.assertIn("accepted_counts", out_w, "the pairs ran as verify rows")
+        for k in OUT_KEYS:
+            if k in out_w or k in out_s:
+                self.assertTrue(np.array_equal(np.asarray(out_w[k]), np.asarray(out_s[k])),
+                                f"{k}: {out_w.get(k)} vs {out_s.get(k)}")
+        diffs = U.diff_state(m, state_w, state_s)
+        self.assertFalse(U.unequal(diffs), U.first_bad(diffs))
+        for name, want in before.items():
+            self.assertTrue(torch.equal(slots_w[name], want), f"whole moved real slots: {name}")
+            self.assertTrue(torch.equal(slots_s[name], want), f"split moved real slots: {name}")
+        self.assertIsNone(getattr(m, "_spec_last_accept", None), "the runner took the decision")
+
+
+class LoadPairStepTraceTest(unittest.TestCase):
+    """The load-time pair step with TND_STEP_TRACE on leaves no MTP line (fd9fd4922 on
+    2x RTX PRO 6000: the price wrote 112 "SS"/"SM" lines with no step line, and the
+    tiny-sessions reader refused the trace, spec_unattached 112). Whole and split
+    (`_forward_impl`, `_forward_overlap`, as `price_mixed_routes` calls them) write
+    nothing; the same step through `_forward_routed`, the served road, writes its line."""
+
+    def test_the_dummy_step_writes_no_mtp_line_and_a_served_step_does(self):
+        import json
+        import tempfile
+        from tnd import memory_probe as mp
+        from tnd import mixed_route as mr
+        from tnd import step_profile as SPM
+        from tnd.models import deepseek_v4_runner as V4R
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, ENV):
+            path = os.path.join(d, "trace.json")
+            with mock.patch.dict(os.environ, {"TND_STEP_TRACE": path}):
+                prof = SPM.StepProfile(enabled=True, every=10**9)
+            r = split_state(A4.build_cpu_runner())
+            bs, cols = 128, 4
+            sp = SamplingParams(temperature=0.0, max_new_tokens=1)
+            vocab = r.config.vocab_size
+
+            def prep(b):
+                r._validate_batch_indices(b)
+                r._take_plan(b)
+                r._bind_window_planes(b)
+                r._bind_request_slots(b)
+
+            def mtp_lines():
+                prof._trace_f is not None and prof._trace_f.flush()
+                if not os.path.exists(path):
+                    return []
+                with open(path) as f:
+                    return [json.loads(l)["mtp"] for l in f.read().splitlines()
+                            if l.startswith('{"mtp"')]
+            with mock.patch.object(MR, "STEP_PROFILE", prof), \
+                    mock.patch.object(V4R, "STEP_PROFILE", prof), torch.inference_mode(), \
+                    contextlib.ExitStack() as done:
+                done.callback(prof._trace_close)        # the file closes before its folder goes
+                for start in (0, bs):
+                    b = mp.prompt_batch(bs, start, bs, cols, vocab, 1)
+                    prep(b)
+                    r._forward_impl(b, sp, None)
+                b = mr.price_batch(256, 128, 3, bs, cols, vocab, 2, 5, pairs=True)
+                prep(b)
+                r._forward_impl(b, sp, None)
+                prep(b)
+                with mock.patch.object(MR, "torch", _TorchProxy()):
+                    r._forward_overlap(b, sp, None)
+                self.assertEqual([], mtp_lines(), "a load-time dummy step wrote an MTP line")
+                r._overlap_mode = False                 # the served step runs whole
+                prep(b)
+                r._forward_routed(b, sp, None)
+                got = mtp_lines()
+        self.assertEqual(1, len(got), got)
+        self.assertEqual(("SM", 3), (got[0][1], got[0][2]))
+        self.assertFalse(prof.served_step, "the served step closed")
 
 
 if __name__ == "__main__":

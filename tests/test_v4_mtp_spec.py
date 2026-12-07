@@ -1,7 +1,7 @@
 """DeepSeek-V4 speculative decoding with the MTP head is LOSSLESS, and its
 rollback leaves the arenas exactly where a plain greedy run leaves them.
 
-WHAT THE VERIFY STEP DOES (`V4ForCausalLM._verify_paged`). For every sequence
+WHAT THE VERIFY STEP DOES (`V4ForCausalLM._decode_pairs`). For every sequence
 the step runs two rows through the stack: the token just emitted (position
 p+1) and the MTP block's draft for p+2. The main model's argmax at p+1 either
 equals the draft -- then the step emits two tokens -- or not, and the step

@@ -1,4 +1,3 @@
-<!-- DRAFT. Open points: the sign-off rule in section 4 assumes the Developer Certificate of Origin, which is not signed off yet. -->
 
 # Contributing to qix
 

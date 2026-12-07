@@ -1,0 +1,188 @@
+# Container: build the qix image from deploy/docker/ and push it to ghcr.io.
+#
+# When it runs:
+# - after the `release` workflow succeeds on a final tag (`v0.1.1`). The release has just published that version to
+#   PyPI, so the image installs `iturai-qix==<version>` from PyPI (QIX_VERSION), the same files users get from
+#   `pip install`. It first waits until PyPI's simple index serves the cp312 wheel of that version. It pushes
+#   ghcr.io/<owner>/qix:<version>-cu12 and `latest`. Each pushed image gets a build provenance attestation, stored
+#   in the registry beside it.
+# - by hand (workflow_dispatch). It builds the image and pushes nothing. It installs `version` from PyPI (empty: the
+#   newest release), or, for a CI or development check, the wheel from a `release` run's `dist` artifact
+#   (`release_run`), which deploy/docker/wheels/ takes in place of PyPI.
+#
+# The image is linux/amd64 only: the wheels are manylinux x86_64.
+#
+# Written by oss/prepare_public.py from the private repository (oss/public-container.yml).
+name: container
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      release_run:
+        description: "Id of a `release` run whose dist artifact holds the wheel (empty: install from PyPI)"
+        required: false
+        default: ""
+      version:
+        description: "iturai-qix version to install from PyPI when release_run is empty (empty: the newest)"
+        required: false
+        default: ""
+
+concurrency:
+  group: container-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Image (linux/amd64, CUDA 12.9)
+    # On workflow_run: only a successful release run that a v* tag push started.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read          # download the release run's artifact
+      packages: write        # push to ghcr.io
+      id-token: write        # sign the attestation
+      attestations: write
+    steps:
+      - name: Decide what to build
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+          IN_RUN: ${{ inputs.release_run }}
+          IN_VERSION: ${{ inputs.version }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${OWNER,,}/qix"
+          if [ "$EVENT" = workflow_run ]; then
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a final release tag: $TAG"; exit 1; }
+            version="${TAG#v}"
+            run_id=""            # build from PyPI, the version the release just published
+            push=true
+            ref="$TAG"
+          else
+            version="$IN_VERSION"
+            run_id="$IN_RUN"
+            push=false
+            ref="$GITHUB_SHA"
+          fi
+          tags=""
+          if [ -n "$version" ]; then
+            tags="$image:${version}-cu12"
+            if [ "$EVENT" = workflow_run ]; then tags="$tags,$image:latest"; fi
+          else
+            tags="$image:dev-cu12"
+          fi
+          {
+            echo "image=$image"; echo "version=$version"; echo "run_id=$run_id"; echo "push=$push"
+            echo "ref=$ref"; echo "tags=$tags"; echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ steps.plan.outputs.ref }}
+
+      - name: Wait until PyPI serves the release
+        # The release's publish job has finished, but PyPI's index can lag behind the upload by a few minutes.
+        if: steps.plan.outputs.run_id == '' && steps.plan.outputs.version != ''
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          want="iturai_qix-${VERSION}-cp312-cp312-manylinux"
+          for i in $(seq 1 40); do
+            page="$(curl -fsSL https://pypi.org/simple/iturai-qix/ || true)"
+            if grep -qF "$want" <<<"$page"; then
+              echo "PyPI serves $want (check $i)"; exit 0
+            fi
+            echo "PyPI does not list $want yet (check $i of 40)"; sleep 30
+          done
+          echo "::error::PyPI did not list iturai-qix $VERSION (cp312) within 20 minutes"; exit 1
+
+      - name: Fetch the wheel of a release run (manual CI check)
+        if: steps.plan.outputs.run_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist/
+          run-id: ${{ steps.plan.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Put the cp312 wheel in the build context
+        if: steps.plan.outputs.run_id != ''
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(dist/*-cp312-*manylinux*.whl)
+          [ "${#wheels[@]}" -eq 1 ] || { echo "::error::expected one cp312 wheel in dist/, found ${#wheels[@]}"; ls -l dist/; exit 1; }
+          cp "${wheels[0]}" deploy/docker/wheels/
+          ls -l deploy/docker/wheels/
+
+      - name: Free disk space
+        # The CUDA devel base and torch's CUDA libraries need about 20 GB; a hosted runner starts with about 14 GB free.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker image prune --all --force >/dev/null
+          df -h /
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - name: Log in to ghcr.io
+        if: steps.plan.outputs.push == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build (and push on a release)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: deploy/docker
+          platforms: linux/amd64
+          push: ${{ steps.plan.outputs.push == 'true' }}
+          load: false
+          tags: ${{ steps.plan.outputs.tags }}
+          build-args: |
+            QIX_VERSION=${{ steps.plan.outputs.version }}
+            VCS_REF=${{ github.event.workflow_run.head_sha || github.sha }}
+            BUILD_DATE=${{ steps.plan.outputs.date }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Attest the image
+        if: steps.plan.outputs.push == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ steps.plan.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        env:
+          TAGS: ${{ steps.plan.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PUSHED: ${{ steps.plan.outputs.push }}
+        run: |
+          {
+            echo "### qix container image"
+            echo "- tags: \`$TAGS\`"
+            echo "- digest: \`$DIGEST\`"
+            echo "- pushed: $PUSHED"
+          } >> "$GITHUB_STEP_SUMMARY"

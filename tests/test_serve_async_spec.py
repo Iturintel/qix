@@ -3,8 +3,7 @@
 
 Phase A3 of the async MTP reserve-for-accept work: `tnd.serve.async_spec_choice` decides whether the C++ serve loop runs
 the async loop under speculation. Its conditions: the async loop on, a
-model that accepts on the device, K = 1, no EP convoy, ``TND_V4_MTP_RAGGED``
-off and a trash block id. With all of them met the async loop is the default
+model that accepts on the device, K = 1, no EP convoy and a trash block id. With all of them met the async loop is the default
 (MTP default-on without EP, D4); ``TND_ASYNC_SPEC=0`` is the
 operator's override back to the synchronous loop. The
 "until A6" refusal (A4 review F1) waited for the resume fix in the
@@ -25,23 +24,24 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "python"))
 
 from tnd.serve import (  # noqa: E402
-    ASYNC_SPEC_BAD_VALUE_ERROR, ASYNC_SPEC_GRANTED_LINE, ASYNC_SPEC_OVERRIDE_LINE,
-    ASYNC_SPEC_RAGGED_REFUSAL, ASYNC_SPEC_REFUSED_LINE, ASYNC_SPEC_SCHED_OFF_REFUSAL,
-    MTP_AUTO_OFF_REASON, MTP_DECISION_LINE, MTP_LAYOUT_REFUSALS, MTP_OFF_REASON, MTP_ON_REASON,
+    ASYNC_SPEC_BAD_VALUE_ERROR, ASYNC_SPEC_CONVOY_REFUSAL, ASYNC_SPEC_GRANTED_LINE,
+    ASYNC_SPEC_OVERRIDE_LINE, ASYNC_SPEC_REFUSED_LINE, ASYNC_SPEC_SCHED_OFF_REFUSAL,
+    MTP_AUTO_MEASURED, MTP_AUTO_OFF_NGRAM, MTP_AUTO_OFF_RAGGED, MTP_AUTO_OFF_UNMEASURED,
+    MTP_AUTO_ON_REASON, MTP_DECISION_LINE, MTP_LAYOUT_REFUSALS, MTP_OFF_REASON, MTP_ON_EP_REASON, MTP_ON_REASON,
     MTP_TAGS, MTP_TAG_ADMIT, MTP_TAG_CONFIG, MTP_TAG_LOOP, MTP_TAG_STATS, SpecStats,
-    _mtp_on, _resolve_mtp_speculative, _spec_trash_block, async_spec_choice, build_arg_parser,
+    _config_has_mtp_block, _mtp_case, _mtp_on, _resolve_mtp_speculative, _spec_trash_block,
+    async_spec_choice, build_arg_parser,
     mtp_speculative_choice,
 )
 
 ON = {}  # the default: no TND_ASYNC_SPEC set
 
 
-def _v4(spec_ragged=False):
+def _v4():
     """A stand-in for V4ForCausalLM with MTP: verifies its own drafts and
     accepts on the device (`_accepts_on_device`)."""
     return types.SimpleNamespace(handles_spec_verify=True,
-                                 take_spec_accept=lambda *a, **k: None,
-                                 spec_ragged=spec_ragged)
+                                 take_spec_accept=lambda *a, **k: None)
 
 
 def _choice(env=ON, model=None, spec_k=1, ep_convoy=False, trash_block=40935):
@@ -105,21 +105,21 @@ def test_k_above_one_is_refused():
     assert not on and "K=2" in line
 
 
-def test_ep_convoy_is_refused():
+def test_ep_convoy_runs_async_only_with_the_mtp_convoy_step():
+    """Under the EP convoy the async loop runs speculation only for a model with the MTP
+    convoy step and pad mode (`V4ForCausalLM._mtp_convoy_on`: MTP loaded, EP with peers);
+    a model without it (here, the stand-in has no such method; an EP world of 1 answers
+    False) keeps the synchronous loop, as before the last E3b piece of
+    ."""
     on, line = _choice(ep_convoy=True)
     assert not on and "EP convoy" in line
-
-
-def test_ragged_mtp_is_refused_with_the_plans_line():
-    on, line = _choice(model=_v4(spec_ragged=True))
-    assert not on
-    # The log line, word for word as plan-2026-11-15 §7 A3 gives it (prefix of 2026-11-26),
-    # behind the tag of its part (2026-11-28).
-    assert line == (
-        "[TND-MTP-LOOP] [tnd] async serve loop under MTP REFUSED: TND_V4_MTP_RAGGED=1 sends "
-        "the verify rows of mixed steps through the ragged forward, which has no fix-up and no "
-        "shift carry; staying synchronous")
-    assert line == ASYNC_SPEC_REFUSED_LINE.format(ASYNC_SPEC_RAGGED_REFUSAL)
+    off = types.SimpleNamespace(**vars(_v4()), _mtp_convoy_on=lambda: False)
+    assert _choice(ep_convoy=True, model=off) == _refused(ASYNC_SPEC_CONVOY_REFUSAL)
+    conv = types.SimpleNamespace(**vars(_v4()), _mtp_convoy_on=lambda: True)
+    assert _choice(ep_convoy=True, model=conv) == (True, ASYNC_SPEC_GRANTED_LINE)
+    # TND_ASYNC_SPEC=0 still picks the synchronous loop under the convoy
+    assert _choice(env={"TND_ASYNC_SPEC": "0"}, ep_convoy=True, model=conv) == (
+        False, ASYNC_SPEC_OVERRIDE_LINE)
 
 
 def test_no_trash_block_is_refused():
@@ -133,7 +133,6 @@ def test_each_refusal_has_its_own_line():
         _choice(env=dict(ON, TND_ASYNC_SCHED="0"))[1],
         _choice(spec_k=2)[1],
         _choice(ep_convoy=True)[1],
-        _choice(model=_v4(spec_ragged=True))[1],
         _choice(trash_block=None)[1],
     ]
     assert all(line is not None and "REFUSED" in line for line in lines)
@@ -218,8 +217,9 @@ def test_early_collect_is_honoured_under_async_mtp():
 def test_early_collect_is_still_refused_under_ep():
     """The EP convoy never collects early: auto-config writes ``TND_EARLY_COLLECT=0``
     for the ep and tp layouts (layout_config.py; the C++ gate is ``convoy_ == nullptr``
-    in `ServeLoop::step_once_async`), and async MTP itself is refused under the convoy,
-    so MTP there runs the synchronous loop, which has nothing to collect early."""
+    in `ServeLoop::step_once_async`). Async MTP under the convoy (since the last E3b
+    piece of, only for a model with the MTP convoy step)
+    keeps that gate: its collect runs behind or ahead, never inside the launch."""
     from tnd.layout_config import ServeLayout, layout_env_decisions
     for kind in ("ep", "tp"):
         d = {x.name: x for x in layout_env_decisions(ServeLayout(kind, 4, "test"), env={})}
@@ -229,34 +229,125 @@ def test_early_collect_is_still_refused_under_ep():
     assert not on and "EP convoy" in line
 
 
-# --mtp-speculative auto|on|off (MTP default-on without EP, D5).
+# --mtp-speculative auto|on|off. `auto` is on only where a run measured MTP ahead (2026-12-06).
 
-def test_mtp_auto_is_off_and_says_why_per_layout():
-    """`auto` never runs MTP: only a serving-profile row turns it on, and none does. The
-    line names the unmeasured matrix where MTP could run, and the layout's refusal under EP
-    and TP. A model with no MTP block gets no line."""
-    for kind in ("single", "replicas"):
-        assert mtp_speculative_choice("auto", kind) == (
-            False, MTP_DECISION_LINE.format("off", MTP_AUTO_OFF_REASON)), kind
-    assert "UNMEASURED" in MTP_AUTO_OFF_REASON
-    for kind in ("ep", "tp"):
-        assert mtp_speculative_choice("auto", kind) == (
-            False, MTP_DECISION_LINE.format("off", MTP_LAYOUT_REFUSALS[kind])), kind
-    assert mtp_speculative_choice("auto", "single", model_drafts=False) == (False, None)
-    assert mtp_speculative_choice("off", "ep") == (
+def test_mtp_auto_is_on_only_where_a_run_measured_it_and_off_with_a_reason_elsewhere():
+    """`auto` runs MTP for a model with an MTP block only on the cases a run measured MTP
+    ahead of plain decoding (`MTP_AUTO_MEASURED`, owner's decision of 2026-12-06): B300 as
+    replicas, and B300 under EP with 2 ranks per group. Every other case is off and the line
+    names it UNMEASURED: another GPU family, an unknown GPU, one B300 alone, EP with more
+    ranks. Under TP it is off with the layout's refusal, and with an `auto_off` reason it is
+    off with that reason: a default never stops the start. A model with no MTP block gets no
+    line."""
+    assert MTP_AUTO_MEASURED == (("b300", "replicas", None), ("b300", "ep", 2))
+    for kind, ranks in (("replicas", 1), ("ep", 2)):
+        case = _mtp_case("b300", kind, ranks)
+        assert mtp_speculative_choice("auto", kind, gpu="b300", ep_ranks=ranks) == (
+            True, MTP_DECISION_LINE.format("on", MTP_AUTO_ON_REASON.format(case))), kind
+        assert mtp_speculative_choice("auto", kind, auto_off="why", gpu="b300",
+                                      ep_ranks=ranks) == (
+            False, MTP_DECISION_LINE.format("off", "why")), kind
+    assert "B300 in the replicas layout" == _mtp_case("b300", "replicas")
+    assert "B300 under expert parallelism with 2 ranks per group" == _mtp_case("b300", "ep", 2)
+    unmeasured = [("b300", "single", 1), ("b300", "ep", 4), ("b300", "ep", 8),
+                  ("b200", "replicas", 1), ("b200", "ep", 2), ("h100", "single", 1),
+                  ("h200", "ep", 2), ("other", "replicas", 1), ("", "single", 1)]
+    for gpu, kind, ranks in unmeasured:
+        on, line = mtp_speculative_choice("auto", kind, gpu=gpu, ep_ranks=ranks)
+        assert on is False, (gpu, kind, ranks)
+        assert line == MTP_DECISION_LINE.format(
+            "off", MTP_AUTO_OFF_UNMEASURED.format(_mtp_case(gpu, kind, ranks))), line
+        assert "UNMEASURED" in line and "--mtp-speculative on runs it" in line
+    assert "this GPU in the single layout" == _mtp_case("", "single")
+    assert "this GPU in the replicas layout" == _mtp_case("other", "replicas")
+    # with no GPU family named (a caller that names none), auto is off
+    assert mtp_speculative_choice("auto", "replicas")[0] is False
+    assert "2x B300" in MTP_AUTO_ON_REASON and "has not run" in MTP_AUTO_ON_REASON
+    assert mtp_speculative_choice("auto", "tp", gpu="b300") == (
+        False, MTP_DECISION_LINE.format("off", MTP_LAYOUT_REFUSALS["tp"]))
+    assert "ep" not in MTP_LAYOUT_REFUSALS
+    for kind in ("single", "ep", "tp"):
+        assert mtp_speculative_choice("auto", kind, model_drafts=False, gpu="b300",
+                                      ep_ranks=2) == (False, None)
+    assert mtp_speculative_choice("off", "ep", gpu="b300", ep_ranks=2) == (
         False, MTP_DECISION_LINE.format("off", MTP_OFF_REASON))
     assert mtp_speculative_choice("off", "ep", model_drafts=False) == (False, None)
 
 
-def test_mtp_on_runs_alone_and_stops_the_start_under_ep_and_tp():
+def test_mtp_auto_reads_the_checkpoint_and_falls_back_where_on_would_stop():
+    """`_resolve_mtp_speculative` turns `auto` on only for a checkpoint with an MTP block
+    (compressed attention, not V4.1, `num_nextn_predict_layers` above 0) on a measured case,
+    read from the GPU family `tnd-serve` names (`TND_SERVE_GPU_FAMILY`), the layout and the
+    EP group size; and off where `on` would stop the start: tensor parallelism,
+    `--ngram-speculative`, and expert parallelism with the ragged forward off."""
+    from unittest import mock
+    import tnd.serve as serve
+    v4 = {"model_type": "deepseek_v4", "compress_ratios": [0, 4], "num_nextn_predict_layers": 1}
+    assert _config_has_mtp_block(v4)
+    assert not _config_has_mtp_block(None)
+    assert not _config_has_mtp_block({"model_type": "llama"})
+    assert not _config_has_mtp_block(dict(v4, num_nextn_predict_layers=0))
+    assert not _config_has_mtp_block({k: v for k, v in v4.items() if k != "num_nextn_predict_layers"})
+    assert not _config_has_mtp_block(dict(v4, model_type="deepseek_v41"))
+    parse = build_arg_parser().parse_args
+
+    def resolve(cfg, env, *argv, ragged=None):
+        args = parse(["--model", "m", *argv])
+        patches = (
+            mock.patch.object(serve, "_read_config_json", lambda *a, **k: cfg),
+            mock.patch.object(serve, "_spec_slot_keying_supported", lambda: True),
+            mock.patch("tnd.models.deepseek_v4_runner.ragged_off_by", lambda: ragged),
+        )
+        for patch in patches:
+            patch.start()
+        try:
+            with mock.patch.object(serve.logger, "info") as info:
+                on = _resolve_mtp_speculative(args, env)
+        finally:
+            for patch in patches:
+                patch.stop()
+        assert args.mtp_speculative is on
+        return on, " ".join(str(c.args[0]) for c in info.call_args_list)
+
+    b300 = {"TND_SERVE_GPU_FAMILY": "b300"}
+    ep = dict(b300, TND_EP_WORLD_SIZE="2")
+    replicas = dict(b300, TND_SERVE_LAYOUT="replicas", TND_SERVE_RANKS="2")
+    assert resolve(v4, replicas)[0] is True
+    assert resolve(v4, ep)[0] is True
+    assert resolve(v4, dict(ep, TND_EP_WORLD_SIZE="4"))[0] is False  # EP4: unmeasured
+    assert resolve(v4, ep, "--expert-parallel-size", "4")[0] is False
+    on, line = resolve(v4, b300)                                   # one B300: unmeasured
+    assert on is False and MTP_AUTO_OFF_UNMEASURED.format(_mtp_case("b300", "single")) in line
+    on, line = resolve(v4, dict(replicas, TND_SERVE_GPU_FAMILY="h100"))
+    assert on is False and "H100 in the replicas layout (UNMEASURED)" in line
+    assert resolve(None, replicas) == (False, "")                 # no config.json: not V4
+    assert resolve({"model_type": "llama"}, replicas) == (False, "")
+    assert resolve(dict(v4, num_nextn_predict_layers=0), replicas) == (False, "")
+    on, line = resolve(v4, dict(b300, TND_TP_WORLD_SIZE="2"))
+    assert on is False and MTP_LAYOUT_REFUSALS["tp"] in line
+    on, line = resolve(v4, replicas, "--ngram-speculative")
+    assert on is False and MTP_AUTO_OFF_NGRAM in line
+    on, line = resolve(v4, ep, ragged="TND_V4_RAGGED='0'")
+    assert on is False and MTP_AUTO_OFF_RAGGED.format("TND_V4_RAGGED='0'") in line
+    assert resolve(v4, replicas, ragged="TND_V4_RAGGED='0'")[0] is True  # no convoy road needed
+    assert resolve(v4, ep, "--mtp-speculative", "off")[0] is False
+    assert resolve(v4, ep, "--mtp-speculative", "on", ragged="TND_V4_RAGGED='0'")[0] is True
+    assert resolve(v4, dict(ep, TND_SERVE_GPU_FAMILY="b200"), "--mtp-speculative", "on")[0] is True
+
+
+def test_mtp_on_runs_alone_and_under_ep_and_stops_the_start_under_tp():
     """`on` (or a bool True from a caller that builds its own arguments) runs MTP on one
-    process per GPU. Under EP or TP it stops before the model load; it used to load the
-    MTP block and fail on the first forward."""
+    process per GPU, and under EP since the last E3b piece of
+    (the MTP convoy step; run on 2x B300, 2026-12-04). Under TP it stops
+    before the model load; it used to load the MTP block and fail on the first forward."""
     for kind in ("single", "replicas"):
         line = MTP_DECISION_LINE.format("on", MTP_ON_REASON.format(kind))
         assert mtp_speculative_choice("on", kind) == (True, line), kind
         assert mtp_speculative_choice(True, kind) == (True, line), kind
-    for kind in ("ep", "tp"):
+    line = MTP_DECISION_LINE.format("on", MTP_ON_EP_REASON)
+    assert mtp_speculative_choice("on", "ep") == (True, line)
+    assert "run on 2x b300" in line.lower()
+    for kind in ("tp",):
         try:
             mtp_speculative_choice("on", kind)
         except SystemExit as exc:
@@ -282,13 +373,17 @@ def test_the_mtp_flag_parses_to_a_word_and_resolves_to_a_bool():
     on = parse(["--model", "m", "--mtp-speculative"])
     assert _resolve_mtp_speculative(on, {}) is True and on.mtp_speculative is True
     assert _resolve_mtp_speculative(on, env) is True      # already a bool: not asked again
-    stopped = parse(["--model", "m", "--mtp-speculative", "on"])
-    try:
-        _resolve_mtp_speculative(stopped, env)
-    except SystemExit as exc:
-        assert "ep layout" in str(exc)
-    else:
-        raise AssertionError("--mtp-speculative on under an EP world of 4 did not stop")
+    # under EP (world 4): on runs. The refusals of MTP without a convoy road (the ragged
+    # forward off, a bare TND_V4_MTP=1 without the flag) no longer fire here, before the
+    # load, on one rank alone: the model runner fires them on every rank after the EP
+    # ranks agreed what each holds (`GenerationModelRunner._agree_ep_start`; tested in
+    # tests/test_v4_ragged_spec.py, ConvoyMtpStartTest).
+    forced = parse(["--model", "m", "--mtp-speculative", "on"])
+    assert _resolve_mtp_speculative(forced, env) is True and forced.mtp_speculative is True
+    for argv, extra in ((("--mtp-speculative", "on"), {"TND_V4_RAGGED": "0"}),
+                        (("--mtp-speculative", "off"), {"TND_V4_MTP": "1"})):
+        args = parse(["--model", "m", *argv])
+        assert _resolve_mtp_speculative(args, dict(env, **extra)) is (argv[1] == "on")
 
 
 def test_each_part_of_the_mtp_path_logs_under_its_own_tag():

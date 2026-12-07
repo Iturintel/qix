@@ -96,7 +96,7 @@ struct ServeConfig {
   // The async loop under speculation. python/tnd/serve.py (async_spec_choice) decides and sets it
   // whenever none of its refusals applies, the default under MTP since
   // 2026-11-26 (a model that accepts on the device, K = 1, no EP convoy,
-  // TND_V4_MTP_RAGGED off, TND_ASYNC_SPEC not 0). The field stays false here:
+  // TND_ASYNC_SPEC not 0). The field stays false here:
   // Python passes it only when granted, so a caller that does not decide
   // (a test, an older binding) gets the refusal in set_async_forward.
   bool async_spec = false;
@@ -332,6 +332,12 @@ public:
   const tnd::LockstepRoutePrice* lockstep_price() const {
     return convoy_ != nullptr ? convoy_->lockstep_price() : nullptr;
   }
+  // EngineCore::set_pad_decode_rows. Before start(). The convoy report reads
+  // the same flag (convoy_edge, ep_row_shape.h).
+  void set_pad_decode_rows(bool on) {
+    engine_.set_pad_decode_rows(on);
+    pad_decode_rows_ = on;
+  }
   void set_graph_planner(tnd::graphs::GraphPlanner* p) {
     engine_.set_graph_planner(p);
     planner_ = p;
@@ -495,6 +501,16 @@ public:
   int32_t run_iteration_for_test();
   // TEST-ONLY: true when nothing is scheduled, running, waiting or in flight.
   bool idle_for_test() const;
+  // TEST-ONLY: the next convoy assemble with T_group > 0 pads to `tokens`
+  // instead of the agreed T_group, once. A target below the batch's real tokens
+  // under pad mode trips the assembler's width check (a report that left the
+  // dead positions out), so a test reaches the failed-assemble path through
+  // the real tripwire. Never called in production (0 = off). A plain int read
+  // by the driver: set it before the driver thread starts, or from the thread
+  // that drives the loop (run_iteration_for_test).
+  void force_next_convoy_pad_target_for_test(int32_t tokens) {
+    convoy_pad_target_for_test_ = tokens;
+  }
   // Step-time samples sent to the scheduler's prefill budget model (L2), and
   // whether the ITL target is in force.
   int64_t prefill_step_samples() const {
@@ -503,6 +519,19 @@ public:
   // The prefill tokens of those samples, summed (async loop).
   int64_t prefill_step_sample_tokens() const {
     return prefill_sample_tokens_sent_.load(std::memory_order_relaxed);
+  }
+  // The same two for the synchronous loop.
+  int64_t sync_prefill_step_samples() const {
+    return sync_prefill_samples_.load(std::memory_order_relaxed);
+  }
+  int64_t sync_prefill_step_sample_tokens() const {
+    return sync_prefill_sample_tokens_.load(std::memory_order_relaxed);
+  }
+  // Steps that gave the model no sample, both loops: under pad mode on the
+  // convoy, a rank with no prompt row and convoy pads that cannot tell a
+  // peer's prompt round from a pairs-only round (sample_prompt_tokens_).
+  int64_t prefill_step_samples_skipped() const {
+    return prefill_samples_skipped_.load(std::memory_order_relaxed);
   }
   double prefill_itl_target_ms() const { return engine_.prefill_itl_target_ms(); }
   // Requests preempted since the loop was built (note_preemptions()).
@@ -722,7 +751,57 @@ private:
   // A convoy rendezvous threw (a peer died, a protocol violation): the same
   // loud stop as fail_forward, with the convoy's own message. Without it the
   // throw escapes driver_main and the process dies in std::terminate.
-  void fail_convoy(const std::exception &e);
+  // `what` heads the FATAL line; the rendezvous callers keep the default.
+  // `fault_reported`: the caller already called report_fault_ for this failure.
+  void fail_convoy(const std::exception &e,
+                   const char *what = "the EP convoy rendezvous failed",
+                   bool fault_reported = false);
+  // A convoy assemble (assemble_padded_raw, assemble_ahead_padded_raw) threw
+  // after a rendezvous that SUCCEEDED: the assembler's tripwires (a pad target
+  // below the batch's real tokens under pad mode, decode-shaped pads beside a
+  // pair or a prompt row, more tokens than max_num_tokens, more rows than the
+  // batch holds). Every peer is launching the step, and the step's exchanges
+  // wait for this rank.
+  //   Before the idle step: one FATAL line with the assembler's error,
+  //   report_fault_, acceptance closed. fatal_, running_ and on_fatal_ wait:
+  //   the idle step still needs the driver thread and the forward.
+  //   The idle step (run_idle_step_after_failure_): this rank runs the step as
+  //   an idle rank would and waits for it (sync: the forward returns; async:
+  //   the launch, then the collect of that slot, no fold). That makes this
+  //   rank's exchanges of the step, so the peers can finish it.
+  //   After: fail_convoy. The rank stops loudly and sends no further report,
+  //   so each peer's next rendezvous fails once this rank's convoy link closes
+  //   (ServeLoop::stop, before the process's EP teardown).
+  // When the idle step cannot run either (T_group past this rank's
+  // max_num_tokens, or a decode round wider than its max_num_seqs: a config
+  // that differs between ranks), the peers wait in the step's exchanges until
+  // their transport gives up; nothing in the serve loop ends that wait (on the
+  // sync loop a peer's forward never returns). On the sync loop the idle
+  // forward itself blocks while a peer cannot exchange; the FATAL line and the
+  // fault report are out by then. Before 2026-12-03 the throw escaped
+  // driver_main and the rank died in std::terminate.
+  void assemble_failed_(const std::exception &e, const tnd::ConvoyState &cs,
+                        int32_t pad_target);
+  // What run_idle_step_after_failure_ did.
+  enum class IdleStep {
+    kRan,      // run and waited for: its exchanges were made
+    kDrained,  // ran out of GPU memory with the lockstep kept (exchanges drained)
+    kNotRun,   // the assemble, the forward, the launch or the collect threw
+  };
+  // Assemble an all-pad batch at the agreed `pad_target` in the round's shape
+  // (an idle rank's batch) and run it: the forward (sync loop), or the launch
+  // on the free slot and that slot's collect, with no fold (async loop).
+  // Failure path only; every throw is logged and caught.
+  IdleStep run_idle_step_after_failure_(const tnd::ConvoyState &cs, int32_t pad_target);
+  // The pad target of the next convoy assemble: `agreed`, or once the target
+  // force_next_convoy_pad_target_for_test set.
+  int32_t convoy_assemble_target_(int32_t agreed) {
+    if (convoy_pad_target_for_test_ <= 0)
+      return agreed;
+    const int32_t t = convoy_pad_target_for_test_;
+    convoy_pad_target_for_test_ = 0;
+    return t;
+  }
   // Stamp the group agreement on batch_ for the runner (python/tnd/_ep_runner.py).
   void stamp_ep_lockstep(const tnd::ConvoyState &cs, int32_t pad_target);
   // Fill the per-row sampling arrays for batch_ (see step_once). Throws when a
@@ -747,6 +826,25 @@ private:
   // Size the async slots' buffers and the fold scratch (set_async_forward); the
   // ragged ones only when async_ragged_.
   void size_async_buffers();
+  // Under the EP convoy with pad mode on (DeepSeek-V4 MTP): every decode row is
+  // a pair and prefill-class, so the convoy's pad rows are prompt-shaped on
+  // every round with a real row, and batch_.num_prefills counts them.
+  bool convoy_pads_pairs_() const { return convoy_ != nullptr && pad_decode_rows_; }
+  // The prompt rows of the step just assembled from `s`, for the async loop's
+  // collect order and AsyncSlot::decode: batch_.num_prefills (the convoy's
+  // prompt-shaped pad rows included), or under convoy_pads_pairs_() this
+  // rank's real prompt rows (rows of `s` labelled prefill).
+  int32_t step_prompt_rows_(const ScheduleResult &s) const;
+  // The prompt tokens of the step-time sample (L2) of the step just assembled
+  // from `s`. Without convoy_pads_pairs_(): 0 on a convoy round where no rank
+  // prefills (`group_no_prompt`), else the padded width (the tokens past the
+  // decode region, prefill_query_tokens, convoy pads included), as before.
+  // Under convoy_pads_pairs_(): the padded width when this rank holds a prompt
+  // row or the round's agreement proves a peer does (group_has_single, or
+  // group_multi_rows > group_context_rows); 0 when this rank holds no prompt
+  // row and no convoy pad; otherwise -1, no sample: the rank cannot tell a
+  // peer's prompt round from a pairs-only round of a wider peer.
+  int32_t sample_prompt_tokens_(const ScheduleResult &s, bool group_no_prompt) const;
   // The metrics fan-out stamp of one collected row (first and last token time):
   // fan_out_async's fanout_ns, 0 = none.
   void stamp_fanout(ReqState &st, uint64_t fanout_ns);
@@ -770,8 +868,10 @@ private:
   // Close acceptance and stop the loop after a failed forward crossing.
   void fail_forward(const std::exception &e);
   // Why set_async_forward must refuse the async loop under speculation, or
-  // nullptr when ServeConfig::async_spec admits it (K = 1, no EP convoy, a
-  // trash block id). Only asked when num_spec_tokens > 0.
+  // nullptr when ServeConfig::async_spec admits it (K = 1, a trash block id;
+  // the EP convoy too since the last E3b piece of
+  // Python admitting it only for a model with the MTP convoy step). Only asked
+  // when num_spec_tokens > 0.
   const char *spec_async_refusal() const;
   // At shutdown: one stderr line with the window-plane counters (planes on only).
   void log_window_plane_stats();
@@ -883,12 +983,14 @@ private:
     bool queued = false; // launched behind another step still in flight
     // Speculative outputs (async_ragged_ only, phase A5): accepted count per
     // row, the rows' tokens, each row's offset into them. The fan-out cuts a
-    // count to the request's length limit in place; the fold reads it.
+    // count to the request's length limit in place; the fold reads it. Sized
+    // by size_async_buffers: acc one entry per row a collect may return, off
+    // one more, ids (K + 1) per row.
     std::vector<int32_t> acc;
     std::vector<int32_t> ids;
     std::vector<int32_t> off;
     // The launched batch's request ids and spec_k per row (async_ragged_
-    // only, max_num_seqs entries; spec_rows of them filled at launch), so the
+    // only, as many entries as acc; spec_rows of them filled at launch), so the
     // collect can tell a verify row for the /metrics spec counters.
     std::vector<uint64_t> spec_row_ids;
     std::vector<int32_t> spec_row_k;
@@ -988,6 +1090,10 @@ private:
   bool kv_planes_warned_ = false;
   std::atomic<int64_t> prefill_samples_sent_{0}; // L2 samples, async loop
   std::atomic<int64_t> prefill_sample_tokens_sent_{0}; // their prefill tokens, summed
+  std::atomic<int64_t> sync_prefill_samples_{0};       // L2 samples, sync loop
+  std::atomic<int64_t> sync_prefill_sample_tokens_{0}; // their prefill tokens, summed
+  // Steps that gave no sample (sample_prompt_tokens_ < 0), both loops.
+  std::atomic<int64_t> prefill_samples_skipped_{0};
   uint64_t async_collect_ns_ = 0;
   uint64_t async_period_ns_ = 0;
   uint64_t async_period_prev_ns_ = 0; // the one before it
@@ -1138,10 +1244,16 @@ private:
   // letting a single rank measure the numeric effect of pad rows alone.
   // Env-gated, 0 (off) by default; a loud ctor log line fires when active.
   int32_t convoy_force_pad_tokens_ = 0;
+  // force_next_convoy_pad_target_for_test; 0 = off.
+  int32_t convoy_pad_target_for_test_ = 0;
   // TND_V4_CONTEXT_BATCH=1: report every context row (a multi-token row whose
   // first position is past 0) of a step as ONE multi-token forward
   // (ep_row_shape.h), matching DeepSeek-V4's batched context route.
   bool convoy_merge_context_rows_ = false;
+  // set_pad_decode_rows, as the engine holds it: the convoy report counts a
+  // padded row's dead position in T_r and calls the row prefill-class
+  // (ep_row_shape.h). Set before start(), alike on every rank.
+  bool pad_decode_rows_ = false;
   // Aligned admission. Every convoy edge reports wants_admit /
   // continues and applies the response's admit_release to the scheduler
   // before the next schedule, whatever this rank's own choice: rank 0's

@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import sys
 
+import numpy as np
 import pytest
 
 _HERE = os.path.dirname(__file__)
@@ -54,7 +55,7 @@ def rec(monkeypatch):
     return r
 
 
-def _run(rec, compact: bool, ragged: bool, monkeypatch):
+def _run(rec, compact: bool, ragged: bool, monkeypatch, host_rows: bool = False):
     monkeypatch.setenv("TND_V4_RAGGED", "1" if ragged else "0")
     # T_group 8 is "wide" for the ragged gate, or never wide for the per-kind route
     monkeypatch.setenv("TND_V4_PREFILL_GRAPH_MAX_STEP_TOKENS", "4" if ragged else str(_T))
@@ -67,6 +68,10 @@ def _run(rec, compact: bool, ragged: bool, monkeypatch):
         runner = _runner(_RaggedStack() if ragged else _Stack())
         runner.sampled_rows_only = compact
         tok, pos, slots, bt, qsl, pads = _batch(rows, _T)
+        if host_rows:
+            # what the model runner hands over (`_hand_host_inputs`): the lockstep roads
+            # read first positions from it (`_first_positions`), not from the device
+            runner._host_rows = (np.asarray(qsl), pos.numpy())
         runner.set_ep_lockstep(EpLockstepPlan(_T, multi, single, True, pads))
         outs.append(runner._forward_paged(tok, pos, slots, bt, qsl, len(qsl) - 1,
                                           torch.device("cpu"), torch.float32))
@@ -80,6 +85,21 @@ def test_compact_rows_equal_the_full_rows_the_sampler_reads(rec, monkeypatch, ra
     comp, _, seq_comp = _run(rec, True, ragged, monkeypatch)
     # the head follows every MoE layer: the exchanges do not change
     assert seq_comp == seq_full, (seq_comp, seq_full)
+    # the runner's host rows (`_first_positions`' host branch): the same step, the same
+    # result and exchanges as the device read gives
+    from tnd.models import deepseek_v4_runner as v4
+    real, used = v4.host_rows_for, []
+
+    def host_rows_for(host, qsl, n):
+        got = real(host, qsl, n)
+        used.append(got is not None)
+        return got
+    monkeypatch.setattr(v4, "host_rows_for", host_rows_for)
+    host, _, seq_host = _run(rec, True, ragged, monkeypatch, host_rows=True)
+    assert any(used), "no lockstep road read the host rows"
+    assert seq_host == seq_comp, (seq_host, seq_comp)
+    for rank in range(len(_STEP)):
+        assert torch.equal(host[rank], comp[rank]), rank
     for rank, rows in enumerate(_STEP):
         n_seqs = len(rows)
         assert tuple(comp[rank].shape) == (n_seqs, _V), (rank, comp[rank].shape)

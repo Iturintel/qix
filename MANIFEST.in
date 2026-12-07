@@ -10,7 +10,6 @@
 #   patch_tokenizers.py       tokenizers-cpp's PATCH_COMMAND (CMakeLists.txt FetchContent)
 # Third-party code CMake fetches at configure time (abseil, xxHash, ...) is not
 # carried: FetchContent downloads it, as in a git checkout.
-# Plan: (W5).
 include CMakeLists.txt
 include patch_tokenizers.py
 # The shell launcher tnd-serve starts each rank through; setup.py

@@ -38,17 +38,6 @@ FAIL_CHUNK = (128, 512)
 FAIL_SELECT = (2, 128)
 
 
-class _NoGraphs:
-    """The model runner's decode family stand-in (contexts up to `graph_ctx_limit`):
-    no recording, so those steps run eager as the runner's eager fallback does."""
-
-    def capture(self, slot, rows, warm):
-        raise RuntimeError("not captured in this test")
-
-    def drop(self, slot):
-        pass
-
-
 def run(mode: str, out_path: str) -> None:
     os.environ.update({
         "TND_V4_MOE_KERNEL": "mx4", "TND_V4_MOE_FORCE_MX4": "1",
@@ -156,18 +145,16 @@ def run(mode: str, out_path: str) -> None:
         if mode == "room":
             for C in (512, 1024):
                 gf.NEED[f"chunk context {C}"] = {256: 1 << 40, 128: 1}
-            for w in (128, 256):
+            # the non-selecting lane is V4's own decode family under the limit (the
+            # model runner records none for V4), so it gets the same room rule
+            for w in ("128", "256", "none (no selection)"):
                 gf.NEED[f"decode lane width {w}"] = {4: 1 << 40, 2: 1, 1: 1}
-        host.add_family(_NoGraphs(), "decode graphs", "decode", m.graph_ctx_limit, 1, 8,
-                        adapt=False)
         with torch.inference_mode():
             m.capture_prefill_graphs(host=host)
             m.capture_select_graphs(host=host)
         host.planner.set_adapt(False)
         host.planner.start(threaded=False)
         for fam, name in sorted(host.names.items()):
-            if fam == 0:
-                continue
             got = sorted(host.planner.slot_rows(fam, s) for s in range(64)
                          if host.planner.slot_rows(fam, s))
             families[name] = got
@@ -245,8 +232,11 @@ def run(mode: str, out_path: str) -> None:
                                                "chunk": m._chunk_graphs.replays,
                                                "select": m._select_graphs.replays},
         "families": families,
-        "select_keys": [] if mode == "eager" else sorted(k[:2] for k in m._select_graphs._graphs),
-        "select_failed": [] if mode == "eager" else sorted(k[:2] for k in m._select_graphs.failed),
+        # lane width None (the non-selecting lane) sorts first
+        "select_keys": [] if mode == "eager" else sorted(
+            (k[:2] for k in m._select_graphs._graphs), key=lambda k: (k[0], -1 if k[1] is None else k[1])),
+        "select_failed": [] if mode == "eager" else sorted(
+            (k[:2] for k in m._select_graphs.failed), key=lambda k: (k[0], -1 if k[1] is None else k[1])),
         "chunk_rows": () if mode == "eager" else m._chunk_graphs.rows,
         "chunk_replays_by_rows": {} if mode == "eager" else {
             r: mm.replays for r, mm in m._chunk_graphs._by_rows.items()},

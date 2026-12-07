@@ -798,9 +798,9 @@ def _accepts_on_device(model) -> bool:
 def _deferred_out(ids, sampled, spec_accept, spec_verify_mask) -> dict:
     """`_forward_impl`'s ``materialize=False`` result: ids on the host, tokens and
     finished flags on the device. A verify step's accept decision rides along
-    (``spec_accept``: the device pair, and the host verify mask) for the split's
-    join (`GenerationModelRunner._join_verify`), which hands both to
-    `spec_accept_outputs`."""
+    (``spec_accept``: the device pair, and the host verify mask) for the async
+    loop's `forward_launch` and for the split's join
+    (`GenerationModelRunner._join_verify`)."""
     (req_ids, req_indices), (next_tokens, finished) = ids, sampled
     out = {
         "req_ids": req_ids.astype(np.uint64),
@@ -976,17 +976,23 @@ def _family_poison_reason() -> str | None:
 # The graph families a model captures itself, once the runner's decode warmup
 # has bound its arenas -- never inside a request. In call order:
 #   prefill            DeepSeek-V4's prefill graphs (TND_V4_PREFILL_GRAPHS)
-#   selecting decode   DeepSeek-V4's decode past graph_ctx_limit
+#   decode             DeepSeek-V4's own decode graphs (`_SelectGraphs`): the
+#                      non-selecting lane up to graph_ctx_limit, in place of the
+#                      runner's decode graphs, and the selecting lanes past it
 #                      (TND_V4_SELECT_GRAPHS); every key, on one GPU and under
-#                      expert parallelism alike
+#                      expert parallelism, except with MTP on and no expert
+#                      parallelism: there nothing at load, a key on first use
 #   verify             DeepSeek-V4's MTP verify step (`_VerifyGraphs`), every
 #                      (bucket, lane width) key; only with MTP on (M1c)
 # Each method decides from its own flag. A failure leaves that family's eager
 # path in place, says so, and does not stop the next family. The startup memory
 # probe (`_measure_memory`) runs them too, so their memory is in the KV reserve.
+# For DeepSeek-V4 the runner's own decode graphs are never recorded
+# (`plain_decode_graphs_skip`): the warmup is then one eager forward
+# (`warm_decode_eager`), which binds the arenas these families need.
 _MODEL_OWNED_GRAPHS = (
     ("capture_prefill_graphs", "prefill", "prefill runs eager"),
-    ("capture_select_graphs", "select", "long-context decode runs eager"),
+    ("capture_select_graphs", "select", "decode runs eager"),
     ("capture_verify_graphs", "verify", "each verify graph is captured on first use"),
 )
 
@@ -999,8 +1005,15 @@ def capture_model_owned_graphs(model, host=None) -> None:
     the planner (`graph_family.capture_at_load`), and one failed size costs that
     size only. The except below is a last resort for what escapes a family's own
     loop (an eager price run, an arena check); a family registers a recording only
-    once its capture returned, so the planner's view stays what was captured."""
+    once its capture returned, so the planner's view stays what was captured.
+
+    One failure is not walked past: `tnd._ep_load_agree.LoadSequenceBroken`, which a
+    family raises under expert parallelism when this rank left the agreed capture
+    sequence part-way (DeepSeek-V4's verify graphs, `capture_verify_graphs`). Its peers
+    no longer call the same collectives, so the start stops here. One GPU and MTP off
+    never raise it."""
     import inspect
+    from tnd._ep_load_agree import LoadSequenceBroken
     for attr, family, fallback in _MODEL_OWNED_GRAPHS:
         fn = getattr(model, attr, None)
         if not callable(fn):
@@ -1012,11 +1025,75 @@ def capture_model_owned_graphs(model, host=None) -> None:
         try:
             with torch.inference_mode():
                 fn(host=host) if takes_host else fn()
+        except LoadSequenceBroken:
+            raise
         except Exception as e:  # noqa: BLE001 -- last resort; see the docstring
             logger.warning("model-owned %s graph capture failed (%s); %s for the sizes "
                            "not recorded before the failure", family, e, fallback)
         else:
             log_gpu_memory(f"after {family} graph capture")
+
+
+def decode_graphs_skip_reason(model, graph_runner) -> str | None:
+    """Why the decode warmup records no graph of ``graph_runner`` (the model runner's own
+    decode graphs), or None when it records them all, as before.
+
+    The model alone says it (`plain_decode_graphs_skip`). DeepSeek-V4 always gives a
+    reason when it can capture: it records its own decode graphs (`_SelectGraphs`, the
+    non-selecting lane on the same buckets), so a decode step runs this model's eager
+    forward, which replays them, and the sampler runs outside any graph. Every other
+    model answers None and every graph records as before."""
+    if graph_runner is None:
+        return None
+    fn = getattr(model, "plain_decode_graphs_skip", None)
+    return fn() if callable(fn) else None
+
+
+def warm_decode_eager(graph_runner) -> int:
+    """Run the decode warmup's forward once, eagerly, and record nothing. Returns its rows.
+
+    One forward at the largest bucket, on the current stream. It uses the graph runner's
+    static input buffers, seeded as `CUDAGraphRunner._capture` seeds them (token 1,
+    position 0, slot -1 so no KV is written, block 0, length 1), and its forward and greedy
+    sample (`_forward_and_sample`, which passes the trash request slot to a model that keys
+    MTP state by slot). It is not `_capture`'s warm-up: that runs twice per bucket on a side
+    stream, and inside `_own_attention_planned` for a model that plans its own attention;
+    this runs once and does neither (DeepSeek-V4, the only model that asks for it, does not
+    plan its own attention). It is the first forward
+    on the KV cache, so a model that binds its arenas on its first forward (DeepSeek-V4:
+    `_window`, the block-table shape `_bt_like`, the MTP draft store) binds them here, and
+    the model-owned families captured next (`capture_model_owned_graphs`) find them bound."""
+    gr = graph_runner
+    b = int(max(gr.buckets))
+    token_ids = gr._in_token_ids[:b]
+    positions = gr._in_positions[:b]
+    slot_mapping = gr._in_slot_mapping[:b]
+    block_table = gr._in_block_table[:b]
+    seq_lens = gr._in_seq_lens[:b]
+    query_start_loc = gr._in_query_start_loc[:b + 1]
+    with torch.no_grad():
+        token_ids.fill_(1)
+        positions.fill_(0)
+        slot_mapping.fill_(-1)
+        block_table.fill_(0)
+        seq_lens.fill_(1)
+        query_start_loc.copy_(torch.arange(b + 1, device=query_start_loc.device,
+                                           dtype=query_start_loc.dtype))
+    gr._forward_and_sample(
+        b, token_ids=token_ids, positions=positions, kv_cache=gr.kv_cache,
+        slot_mapping=slot_mapping, block_table=block_table, seq_lens=seq_lens,
+        query_start_loc=query_start_loc, num_decodes=b, num_prefills=0, max_seq_len=0)
+    if token_ids.is_cuda:
+        torch.cuda.synchronize(token_ids.device)
+    return b
+
+
+#: The settings `GenerationModelRunner._agree_ep_start` agrees, as its error names them.
+MTP_BUILT_SETTING = "the DeepSeek-V4 MTP block (built when TND_V4_MTP=1)"
+MTP_REQUESTED_SETTING = "--mtp-speculative (-1: not given by the entry)"
+MTP_RAGGED_SETTING = "the ragged forward (TND_V4_RAGGED and TND_V4_FEED_FUSED)"
+MTP_SLOTS_SETTING = ("the pre-load max_num_seqs (each rank's slot space; with the MTP block "
+                     "built every rank must hold the same: pass the same --max-num-seqs)")
 
 
 class GenerationModelRunner(BaseModelRunner):
@@ -1058,7 +1135,15 @@ class GenerationModelRunner(BaseModelRunner):
         quantization: str | None = None,
         eos_token_ids: list[int] | None = None,
         max_prefill_tokens: int | None = None,
+        mtp_entry: str | None = None,
+        mtp_requested: bool = False,
     ):
+        # Which entry built this runner and whether it asked for DeepSeek-V4 MTP (`tnd.serve`
+        # passes "serve" and --mtp-speculative, `tnd.LLM` "llm" and mtp_speculative). Under
+        # EP the ranks agree both at load and refuse MTP where it has no convoy road
+        # (`_agree_ep_start`, `tnd.config.mtp_under_ep_refusal`). None: no entry check.
+        self._mtp_entry = mtp_entry
+        self._mtp_requested = bool(mtp_requested)
         # The per-step prefill budget, when the caller knows it (`tnd.LLM`):
         # the startup memory probe prices a step of that many rows
         # (`BaseModelRunner._probe_rows`). None: `TND_MAX_PREFILL_TOKENS`.
@@ -1133,6 +1218,9 @@ class GenerationModelRunner(BaseModelRunner):
             max_batch_size=max_batch_size,
             max_num_batched_tokens=max_num_batched_tokens,
         )
+        # Under EP with peers: the ranks agree the bound of their exchange pads, here,
+        # the first point where they can talk and before any forward (`_agree_ep_start`).
+        self._agree_ep_start()
         # TND_EP_LOAD_STATS=1: the group's expert-load counter (moe_lb). Here,
         # before capture, for the same reason as the dispatcher: the counting op
         # must be inside the captured graphs. None unless asked for.
@@ -1166,6 +1254,11 @@ class GenerationModelRunner(BaseModelRunner):
         self._enable_cuda_graph = enable_cuda_graph
         self._use_cuda_graph = False
         self._graph_runner: CUDAGraphRunner | None = None
+        # True when the decode warmup recorded none of the runner's decode graphs on
+        # purpose (`decode_graphs_skip_reason`; DeepSeek-V4 records its own). Every
+        # decode step then runs the model's eager forward. Pad mode (serve.py, llm.py)
+        # keys off the model's `mtp_skips_load_decode_graphs`, not off this flag.
+        self._decode_graphs_skipped = False
         self._graph_host = None
         self._step_plan = None
         self._verify_graph_runner = None
@@ -1357,15 +1450,15 @@ class GenerationModelRunner(BaseModelRunner):
         # (python/tnd/_ep_runner.py). V4-Flash EP8 logged "L1-C dual-stream
         # overlap ENABLED" on the 2026-09-24 run that trapped.
         #
-        # Steps with verify rows: refused per step (`_splits_mixed_step`), unless
-        # TND_MTP_OVERLAP=1 and the model makes the accept decision on the device
-        # (DeepSeek-V4 MTP). The two old reasons do not hold there: since phase R
-        # (plan-2026-11-10) its verify rows are decode rows, so the cut at the
-        # decode token count keeps them in the decode half; and since M1a it reads
-        # no per-position argmax back mid-forward, so the decode half defers its
-        # result like any other and the join returns the accept decision
-        # (`_join_verify`). The FlashInfer decode workspace each half's graphs
-        # use is its own (`v4_fi_sparse_decode.capture_family`).
+        # Steps with verify rows split by the same rule as steps without them when
+        # the model makes the accept decision on the device (DeepSeek-V4 MTP,
+        # `_splits_verify_step`). Its verify rows are decode rows (phase R of
+        # plan-2026-11-10), so the cut at the decode token count keeps them in the
+        # decode half. It reads no per-position argmax back mid-forward (M1a), so the
+        # decode half defers its result like any other, and the join returns the
+        # accept decision (`_join_verify`), deferred on the async loop too. The
+        # FlashInfer decode workspace each half's graphs use is its own
+        # (`v4_fi_sparse_decode.capture_family`).
         from tnd.config import overlap_decode_priority_enabled
         # Never for a model that plans its own attention (gpt-oss): its eager prefill would plan
         # and run its sink runners on the side stream while the decode graph replays its
@@ -1524,6 +1617,7 @@ class GenerationModelRunner(BaseModelRunner):
         # meet its peers must not serve.
         _ep_warmup_barrier(
             self, _EP_BARRIER_DECODE_WARMUP if _warm else _EP_BARRIER_NO_WARMUP)
+        self._decode_graphs_skipped = False
         if _warm:
             # THE GRAPH PLANNER is made before the captures (not started), so the
             # model's families record size by size through it and the room it
@@ -1547,27 +1641,33 @@ class GenerationModelRunner(BaseModelRunner):
                         # of it depends on the KV pool.
                         _prep(self._graph_runner.buckets)
                         self._graph_prep_done = True
-                    if not self._decode_graphs_through_planner(_host):
-                        self._graph_runner.capture_all(
-                            barrier=_tp_capture_barrier_for(self))
-                logger.info(
-                    "CUDA graph warmup complete — pre-captured buckets %s "
-                    "(avoids lazy capture corrupting a live request)",
-                    self._graph_runner.buckets,
-                )
+                    _skip_why = self._warm_decode_graphs(_host)
+                if _skip_why is None:
+                    logger.info(
+                        "CUDA graph warmup complete — pre-captured buckets %s "
+                        "(avoids lazy capture corrupting a live request)",
+                        self._graph_runner.buckets,
+                    )
                 log_gpu_memory("after graph capture")
                 _req = list(self._graph_runner.buckets)
                 _got = list(self._graph_runner.captured_buckets)
-                logger.info("graph family (decode graphs): recorded rows %s%s", _got or "none",
-                            f"; capture failed {[b for b in _req if b not in _got]} (see the "
-                            f"warnings above)" if len(_got) < len(_req) else "")
+                if self._decode_graphs_skipped:
+                    logger.info("graph family (decode graphs): recorded rows none -- not "
+                                "recorded on purpose (see the line above); decode steps run "
+                                "the model's forward, which replays the model's own decode "
+                                "graphs, and sample outside them")
+                else:
+                    logger.info("graph family (decode graphs): recorded rows %s%s",
+                                _got or "none",
+                                f"; capture failed {[b for b in _req if b not in _got]} (see the "
+                                f"warnings above)" if len(_got) < len(_req) else "")
                 # A model that names its own decode path (gpt-oss: graphs or eager, window ring)
                 _report = getattr(self.model, "report_decode_graphs", None)
                 if callable(_report):
                     _report(_req, _got, self._graph_runner.capture_root_error)
-                # A model that graphs its own prefill or long-context decode
-                # (DeepSeek-V4) captures those HERE, once the decode warmup has
-                # bound its arenas -- never inside a request.
+                # A model that graphs its own prefill and decode (DeepSeek-V4: every
+                # decode graph, the runner records none for it) captures those HERE,
+                # once the decode warmup has bound its arenas -- never inside a request.
                 capture_model_owned_graphs(self.model, _host)
                 from tnd import graph_pool as _graph_pool
                 logger.info("%s", _graph_pool.summary())
@@ -1620,7 +1720,8 @@ class GenerationModelRunner(BaseModelRunner):
                     self._graph_runner.max_batch_size, _got[-1],
                     list(self._graph_runner.buckets), list(_got), _got[-1],
                 )
-            elif not _got:
+            elif not _got and not getattr(self, "_decode_graphs_skipped", False):
+                # (skipped on purpose: `_warm_decode_graphs` said why)
                 logger.error(
                     "NO decode CUDA graph captured (requested buckets %s). "
                     "All decode runs eager.",
@@ -1957,6 +2058,10 @@ class GenerationModelRunner(BaseModelRunner):
                 "lanes": [[d.lane, d.format] for d in (getattr(self, "kv_lane_decisions", None) or [])],
                 "ep": [ep_world_size(), ep_rank()],
             }
+            if self._serves_pairs():
+                # the mixed step measured MTP pairs (`_probe_mixed_step`); an MTP-off key
+                # keeps its form
+                inputs["decode_tokens"] = 2
             env_names = [n for n in os.environ if n.startswith("TND_")] + ["PYTORCH_CUDA_ALLOC_CONF"]
             key, path, value = sc.lookup("memory_probe", inputs, code=sc.tnd_package_files(),
                                          env_names=env_names, device=self.device)
@@ -2287,7 +2392,8 @@ class GenerationModelRunner(BaseModelRunner):
             steps.extend(mp.serve_steps(rows, int(self.max_batch_size),
                                         int(self._kvb.block_size), int(self.max_blocks_per_seq),
                                         vocab, cap, int(self.num_gpu_blocks),
-                                        depth=int(walk[-1][0]) if walk else 0))
+                                        depth=int(walk[-1][0]) if walk else 0,
+                                        pairs=self._serves_pairs()))
             on_thread(False, "tnd-serve-step-first")
             first = free_before - reading()[0]
             logger.info("KV growth: kernels warmed before the pool grows, by %d serving steps "
@@ -2418,9 +2524,16 @@ class GenerationModelRunner(BaseModelRunner):
         merge = ew.merge_context_on()
         steps, why = [], ""
         try:
-            steps = ew.ep_warm_steps(rows, int(self.max_batch_size), int(self._kvb.block_size),
+            # Under MTP with pad mode (`_serves_pairs`) every decode row is a pair and every
+            # step with a real row is an MTP convoy step: the steps are built as pairs, so
+            # each runs `_lockstep_mtp_step` with its MTP exchange, as served steps do.
+            # A model with an agreed exchange-pad bound (V4, `_agree_ep_start`) warms that
+            # many decode rows, the same on every rank; others their own row count, as before.
+            decodes = int(getattr(self.model, "_ep_pad_bound", 0) or self.max_batch_size)
+            steps = ew.ep_warm_steps(rows, decodes, int(self._kvb.block_size),
                                      int(self.max_blocks_per_seq), vocab, cap, blocks, depth,
-                                     routes=ew.warm_routes(static), merge_context=merge)
+                                     routes=ew.warm_routes(static), merge_context=merge,
+                                     pairs=GenerationModelRunner._serves_pairs(self))
         except Exception as e:  # noqa: BLE001 -- every rank learns it below
             why = f"{type(e).__name__}: {e}"
         if not agree_all_ok(exchange, not why, dev):
@@ -2623,15 +2736,20 @@ class GenerationModelRunner(BaseModelRunner):
         bs = int(self._kvb.block_size)
         max_rows = int(self.max_batch_size)
         cap = int(self.max_num_batched_tokens or 0) or (int(rows) + max_rows)
+        # under MTP every served decode row is two positions: the step's decode rows are pairs
+        pairs = self._serves_pairs()
+        dt = 2 if pairs else 1
         why = None
         if (tp_world_size() > 1 or ep_world_size() > 1
                 or getattr(self, "_tp_batch_channel", None) is not None):
             why = "tensor or expert parallelism"
         shape = (None if why else
-                 mp.mixed_step_shape(walked, rows, max_rows, cap, pool_blocks, bs, pool_tokens))
+                 mp.mixed_step_shape(walked, rows, max_rows, cap, pool_blocks, bs, pool_tokens,
+                                     dt))
         if why is None and shape is None:
             why = (f"the walk pool's {pool_blocks} blocks cannot hold {rows} prompt rows and "
-                   f"{min(max_rows - 1, cap - rows)} decode rows beside a {walked}-token prefix")
+                   f"{min(max_rows - 1, (cap - rows) // dt)} decode rows beside a "
+                   f"{walked}-token prefix")
         if why is not None:
             logger.info("memory probe: mixed step not measured (%s)", why)
             return []
@@ -2650,7 +2768,7 @@ class GenerationModelRunner(BaseModelRunner):
             for d in [0] + ds:
                 c_dec = max(bs, min(c, int(pool_tokens) // d) // bs * bs) if d else bs
                 b = mp.mixed_batch(r, c, d, c_dec, bs, self.max_blocks_per_seq, vocab,
-                                   c // bs, c // bs + d)
+                                   c // bs, c // bs + d, pairs=pairs)
                 if n_planes:
                     b["window_plane_table"] = mr.window_plane_table(b, bs, {}, n_planes)
 
@@ -2880,6 +2998,77 @@ class GenerationModelRunner(BaseModelRunner):
                     kvb.arena_bytes_per_block = self.kv_spec.bytes_per_block(kvb.block_size)
                 else:
                     kvb.arena_bytes_per_block = int(per_block(kvb.block_size))
+
+    def _agree_ep_start(self) -> None:
+        """Under expert parallelism with peers, for a model that pads its exchanges by a
+        request-slot bound (DeepSeek-V4: `set_ep_pad_bound`), agree that bound: the group's
+        smallest ``max_batch_size`` (the pre-load ``--max-num-seqs``), handed to the model
+        as the bound of its exchange pads (``W_mtp``, the per-kind convoy route's 1-token
+        forward; `V4ForCausalLM._decode_pad`). Everything else keeps this rank's own value:
+        the slot space, its arrays and slot check, Mega MoE's decode buffer, the decode
+        buckets.
+
+        The pre-load value is per rank (the V4 pool estimate needs the checkpoint on disk,
+        the GPUs may differ). With the MTP block NOT built, ranks may hold different ones;
+        they then pad to one width instead of stopping, as before. With the block built they
+        must hold the same one (below): the eager decode warm (`warm_decode_eager`), the
+        dispatcher's ``max_tokens`` and Mega MoE's buffer still read the rank's own value.
+        Under MTP the server caps the engine's ``max_num_seqs`` at the agreed bound
+        (`tnd.serve.cap_ep_max_num_seqs`), so real rows never exceed it.
+
+        Before the bound, in the same place, the ranks agree what decides their forwards'
+        exchanges under DeepSeek-V4 MTP (`agree_settings`, one exchange): whether the MTP
+        block is built (``TND_V4_MTP``), whether the entry asked for MTP
+        (``--mtp-speculative``, ``mtp_requested``) and, with the block built, whether the
+        ragged forward is on (`deepseek_v4_runner.ragged_off_by`) and the pre-load
+        ``max_batch_size``. The vector has four items on every rank, whatever is built. A
+        mismatch stops every
+        rank here with one error naming each setting and each rank's value, before any
+        forward: a rank with the block would otherwise make one more exchange per forward
+        than its peers from the memory probe on. Then, from the agreed values, the same on
+        every rank, `tnd.config.mtp_under_ep_refusal` stops every rank together where MTP
+        has no convoy road (the `LLM` API, a bare ``TND_V4_MTP=1``, the ragged forward
+        off). An entry that names none (``mtp_entry`` None: tests, other callers) skips the
+        refusal; the agreement still runs.
+
+        Collectives, the first of the load on every rank of such a model (two exchanges),
+        right after the dispatcher attaches and before any forward. Every rank of an EP
+        group loads the same model, so every rank reaches them or none does. Any other
+        model, one GPU, or an EP world of 1: no exchange and no change."""
+        setter = getattr(self.model, "set_ep_pad_bound", None)
+        if not callable(setter):
+            return
+        from tnd._ep_load_agree import agree_min, agree_settings, runner_exchange
+        exchange = runner_exchange(self)
+        if exchange is None:
+            return
+        from tnd.config import ep_world_size, mtp_under_ep_refusal
+        from tnd.models.deepseek_v4_runner import ragged_off_by
+        dev = torch.device(self.device)
+        built = bool(getattr(self.model, "spec_active", False))
+        entry = getattr(self, "_mtp_entry", None)
+        requested = bool(getattr(self, "_mtp_requested", False))
+        off = ragged_off_by()
+        items = [(MTP_BUILT_SETTING, int(built)),
+                 (MTP_REQUESTED_SETTING, -1 if entry is None else int(requested)),
+                 (MTP_RAGGED_SETTING, 1 if off is None else 0),
+                 (MTP_SLOTS_SETTING, int(self.max_batch_size))]
+        # the ragged forward and the slot space matter only with the block built, which is
+        # checked first: every rank reads the same rows, so every rank checks the same
+        # settings. MTP off: unequal slot spaces stay allowed (one agreed pad width below).
+        agree_settings(exchange, items, dev,
+                       check=lambda rows: [0, 1] if not rows[0][0] else [0, 1, 2, 3])
+        if entry is not None:
+            why = mtp_under_ep_refusal(entry, requested, ep_world_size(), built, off)
+            if why is not None:
+                raise RuntimeError(why)
+        own = int(self.max_batch_size)
+        bound = agree_min(exchange, own, dev)
+        setter(bound)
+        if bound != own:
+            logger.info("EP exchange pad bound: %d (the group's smallest max_num_seqs before "
+                        "the load; this rank's own %d keeps sizing its slots and buffers)",
+                        bound, own)
 
     def _register_kv_for_rdma(self) -> None:
         """Transactionally register every persistent GPU KV root, then seal.
@@ -3376,15 +3565,15 @@ class GenerationModelRunner(BaseModelRunner):
                     _step_hooks.arm(_early)
                 else:
                     _early()
-            # The same split rule as `forward`, verify steps excluded: a split
-            # step's join reads its accept decision back with a host wait
-            # (`_join_verify`). Verify steps reach here only when the scheduler
-            # admits speculation on the async loop (set_spec_overlap_ok, which
-            # the serve loop sets when serve.async_spec_choice grants the async
-            # loop under MTP, the default since 2026-11-26). Such a step writes
-            # the shift carry (`_with_carry_key`), its kept token into the store
+            # The same route rule as `forward`. Verify steps reach here only when
+            # the scheduler admits speculation on the async loop (set_spec_overlap_ok,
+            # which the serve loop sets when serve.async_spec_choice grants the
+            # async loop under MTP, the default since 2026-11-26). Such a step,
+            # whole or split, writes the shift carry (`_with_carry_key`; on the
+            # split its decode half does), its kept token into the store
             # (`_store_verify_tokens`) and copies its accept decision to pinned
-            # memory (`_copy_accept_to_host`, A5).
+            # memory (`_copy_accept_to_host`, A5). A split step's join hands the
+            # accept decision over on the device (`_join_verify`).
             try:
                 # TND_SYNC_TRACE (tnd/sync_trace.py): the device syncs of a prompt
                 # step, by Python stack. Off: one attribute check.
@@ -3399,11 +3588,11 @@ class GenerationModelRunner(BaseModelRunner):
                         _st = STEP_CPROFILE.step(_info)
                 if _st is None:
                     out = self._forward_routed(batch, sampling_params, output_token_ids,
-                                               materialize=False, verify_ok=False)
+                                               materialize=False)
                 else:
                     with _st:
                         out = self._forward_routed(batch, sampling_params, output_token_ids,
-                                                   materialize=False, verify_ok=False)
+                                                   materialize=False)
                 if _early is not None:
                     _step_hooks.fire()          # the forward never reached its point
             finally:
@@ -3656,6 +3845,38 @@ class GenerationModelRunner(BaseModelRunner):
             out["tier"] = None
         return out
 
+    def _warm_decode_graphs(self, host) -> str | None:
+        """The decode warmup: record the runner's decode graphs (through the graph planner
+        when there is one, else `capture_all`), or, when `decode_graphs_skip_reason` gives a
+        reason, record none and run `warm_decode_eager` once. Either way the first forward on
+        the KV cache has run, so the model-owned families find their arenas bound. Sets
+        ``_decode_graphs_skipped``, which sends every decode step to the model's eager
+        forward (`_forward_impl`); a model that records its own decode graphs replays them
+        there. Returns the reason, or None when the graphs were recorded."""
+        why = decode_graphs_skip_reason(self.model, self._graph_runner)
+        self._decode_graphs_skipped = why is not None
+        if why is None:
+            if not self._decode_graphs_through_planner(host):
+                self._graph_runner.capture_all(barrier=_tp_capture_barrier_for(self))
+            return None
+        rows = int(max(self._graph_runner.buckets))
+        try:
+            warm_decode_eager(self._graph_runner)
+        except Exception as e:  # noqa: BLE001 -- the model-owned captures must still run
+            # Before the skip a failed bucket was absorbed by `capture_all` and the
+            # model-owned families still captured. Keep that: they run next and each
+            # refuses on its own (with its reason) if the arenas did not get bound.
+            logger.warning("decode graphs not captured at load: %s; the eager %d-row warmup "
+                           "forward that binds the KV cache failed (%s: %s); the model-owned "
+                           "graph captures are still attempted", why, rows, type(e).__name__,
+                           str(e).splitlines()[0][:200] if str(e) else "")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return why
+        logger.info("the runner's decode graphs not captured: %s; the warmup ran one eager "
+                    "%d-row forward to bind the KV cache", why, rows)
+        return why
+
     def _decode_graphs_through_planner(self, host) -> bool:
         """Capture the runner's decode graphs through the graph planner's load
         protocol (`CUDAGraphRunner.load_through_planner`) when there is a planner
@@ -3742,6 +3963,16 @@ class GenerationModelRunner(BaseModelRunner):
         return (callable(getattr(self.model, "bind_request_slots", None))
                 and bool(getattr(self.model, "spec_slots_available", False)))
 
+    def _serves_pairs(self) -> bool:
+        """True when every decode row this server runs is two positions: an MTP pair, or a
+        row without a draft padded to two (DeepSeek-V4 MTP with no collective in the
+        forward). serve.py and llm.py turn the C++ assembler's pad mode on by the same
+        predicate (`mtp_skips_load_decode_graphs`). The steps this runner builds by hand at
+        load (`price_mixed_routes`, `_probe_mixed_step`, `_measure_serve_step`) then build
+        their decode rows as pairs (`memory_probe._row_batch`)."""
+        fn = getattr(getattr(self, "model", None), "mtp_skips_load_decode_graphs", None)
+        return bool(callable(fn) and fn())
+
     def _model_merges(self, batch: dict) -> bool:
         """The static rule: the model runs this mixed step (decode rows and prefill
         rows) whole (DeepSeek-V4's `merges_mixed_step`: one ragged forward from 4,096
@@ -3816,44 +4047,34 @@ class GenerationModelRunner(BaseModelRunner):
         return legacy_spec_view(
             batch, bool(getattr(getattr(self, "model", None), "handles_spec_verify", False)))
 
-    def _splits_mixed_step(self, batch: dict, verify_ok: bool = True) -> bool:
-        """The step takes the two-stream split (`_forward_overlap`): overlap mode
-        is on, the step has decode rows and prefill rows, and the model does not
-        run it as one forward (`_model_merges`).
-
-        A step with verify rows splits only when `_splits_verify_step` says so
-        (``TND_MTP_OVERLAP=1`` and a model that makes the accept decision on the
-        device) and the caller materialises the result (``verify_ok``; the async
-        loop's `forward_launch` passes False: its deferred copy carries tokens and
-        finished flags only). Every other verify step stays whole: a one-forward
-        verify that reads the per-position argmax back with `.cpu().numpy()`
-        mid-forward cannot wait for the split's post-sync point."""
+    def _splits_mixed_step(self, batch: dict) -> bool:
+        """The step takes the two-stream split (`_forward_overlap`) by the static
+        rule: overlap mode is on, the step has decode rows and prefill rows, its
+        verify rows can be cut (`_verify_rows_allow_split`), and the model does not
+        run it as one forward (`_model_merges`)."""
         mixed = batch.get("num_decodes", 0) > 0 and batch.get("num_prefills", 0) > 0
         if not (self._overlap_mode and mixed):
             return False
-        if not self._verify_rows_allow_split(batch, verify_ok):
+        if not self._verify_rows_allow_split(batch):
             return False
         return not self._model_merges(batch)
 
-    def _verify_rows_allow_split(self, batch: dict, verify_ok: bool) -> bool:
-        """True for a step without verify rows; for one with them, what
-        `_splits_verify_step` says, and only on a materialising path."""
+    def _verify_rows_allow_split(self, batch: dict) -> bool:
+        """Can the split cut this step correctly? True for a step without verify
+        rows (an MTP step whose decode rows are all padded rows included: its
+        decode half is a decode-only step of such rows). For one with verify rows,
+        what `_splits_verify_step` says."""
         mask = self._spec_verify_mask(batch, int(batch.get("num_reqs", 0) or 0))
         if mask is None:
             return True
-        if not verify_ok:
-            return False
         return self._splits_verify_step(batch, mask)
 
     def _splits_verify_step(self, batch: dict, mask) -> bool:
-        """A mixed step with verify rows may split in two streams (S1):
-        ``TND_MTP_OVERLAP=1``, the model makes the accept
-        decision on the device (`_accepts_on_device`), and every verify row is a
-        decode row, so the cut at the decode token count keeps them in the
-        decode half."""
-        from tnd.config import mtp_overlap_enabled
-        if not mtp_overlap_enabled():
-            return False
+        """A mixed step with verify rows can be cut in two halves when the model
+        makes the accept decision on the device (`_accepts_on_device`: its verify
+        reads nothing back mid-forward) and every verify row is a decode row, so
+        the cut at the decode token count keeps them in the decode half. Any other
+        such step stays whole."""
         if not _accepts_on_device(getattr(self, "model", None)):
             return False
         return not np.asarray(mask, dtype=bool)[int(batch["num_decodes"]):].any()
@@ -3864,8 +4085,10 @@ class GenerationModelRunner(BaseModelRunner):
         a route or the static rule (`_model_merges`); by default `tnd.mixed_route`
         chooses from the price measured at load (`price_mixed_routes`), and ``timed``
         asks the caller to time the step for the chooser's online correction (only once
-        a price exists). A model that must keep its own rule for this step
-        (`mixed_route_free` False: V4 under MTP or expert parallelism) keeps it."""
+        a price exists). A model that must keep the static rule for this step
+        (`mixed_route_free` False: V4 under expert parallelism) keeps it. The price's
+        prompt size is the step's tokens past its decode region (`_split_point`: two per
+        MTP pair or padded row), its decode size the decode rows."""
         mode = getattr(self, "_mixed_mode", "static")
         if mode in ("whole", "split"):
             return mode, False
@@ -3874,10 +4097,10 @@ class GenerationModelRunner(BaseModelRunner):
         free = getattr(self.model, "mixed_route_free", None)
         if ch is None or mode == "static" or (free is not None and not free(batch)):
             return ("whole" if static_whole else "split"), False
-        nd = int(batch.get("num_decodes", 0) or 0)
+        nd, ndt = _split_point(batch)
         nt = int(batch.get("num_tokens", 0) or 0)
         ctx = int(batch.get("max_seq_len", 0) or 0)
-        return ch.choose(nt - nd, nd, ctx, static_whole), ch.timed
+        return ch.choose(nt - ndt, nd, ctx, static_whole), ch.timed
 
     def price_mixed_routes(self) -> None:
         """Price both routes of a mixed step at load, per shape, and hand the table to the
@@ -3887,7 +4110,9 @@ class GenerationModelRunner(BaseModelRunner):
         `tnd.LLM`). For each context bucket C of `mixed_route.ctx_grid`, each prompt point P
         and each decode-row point D: one dummy mixed step on live KV (`mixed_route.price_batch`:
         D decode rows at position C and a prompt part of P tokens, over a prefix of C tokens
-        walked from position 0 into the pool's first blocks), timed whole and split with
+        walked from position 0 into the pool's first blocks; under MTP each decode row is a
+        pair, `_serves_pairs`, its speculative writes on the trash slot), timed whole and
+        split with
         `tnd.gpu_timing.eager_ms`: started on an idle GPU, the host's launch and every device
         wait inside the step included, the cost a served step pays (a V4 step waits on the
         device inside its launch, so no timing of it is GPU-bound; 1x B200: 220-900 ms of
@@ -3900,7 +4125,10 @@ class GenerationModelRunner(BaseModelRunner):
         Not priced (the static rule decides, as before the price): no chooser
         (``TND_MIXED_ROUTE`` set, or the split is off), tensor or expert parallelism, a model
         that refuses the choice (`mixed_route_free`), a pool too small for the smallest
-        bucket. A failure is logged and leaves the static rule."""
+        bucket. A failure is logged and leaves the static rule. One shape is left unpriced,
+        and logged with its reason, when it runs out of memory, when the step refuses
+        (a deferred refusal or a select fault, drained after each shape so none reaches a
+        served step), or when a pair step would capture a verify graph the load did not."""
         ch = getattr(self, "_mixed_chooser", None)
         if ch is None or ch.table is not None:
             return
@@ -3912,7 +4140,10 @@ class GenerationModelRunner(BaseModelRunner):
         max_rows = int(self.max_batch_size)
         cap = int(self.max_num_batched_tokens or 0) or (budget + max_rows)
         vocab = int(self._engine_vocab_size or self.config.vocab_size)
-        P = mr.prompt_grid(min(budget, cap - 1), bs)
+        # under MTP every served decode row is two positions: the dummy steps use pairs
+        pairs = self._serves_pairs()
+        dt = 2 if pairs else 1
+        P = mr.prompt_grid(min(budget, cap - dt), bs)
         D = mr.decode_grid(max_rows)
         C = mr.ctx_grid((int(self.max_blocks_per_seq) - 1) * bs, bs)
         pool = int(getattr(self, "num_gpu_blocks", 0) or 0)
@@ -3930,7 +4161,7 @@ class GenerationModelRunner(BaseModelRunner):
         else:
             free = getattr(self.model, "mixed_route_free", None)
             sample = mr.price_batch(C[0], P[0], 1, bs, self.max_blocks_per_seq, vocab,
-                                    C[-1] // bs, C[-1] // bs + D[-1])
+                                    C[-1] // bs, C[-1] // bs + D[-1], pairs=pairs)
             if free is not None and not free(sample):
                 why = f"{type(self.model).__name__} keeps its own rule (mixed_route_free)"
         if why is not None:
@@ -3959,6 +4190,9 @@ class GenerationModelRunner(BaseModelRunner):
             "lanes": [[d.lane, d.format] for d in (getattr(self, "kv_lane_decisions", None) or [])],
             "P": P, "D": D, "dec_base": dec_base, "pp_base": pp_base,
         }
+        if pairs:
+            # a table of pair steps is not one of one-token rows (an MTP-off key keeps its form)
+            common["decode_tokens"] = 2
         code, env_names = sc.tnd_package_files(), sc.server_env_names()
 
         # A model that keeps its window in planes gets the plane table the engine would send
@@ -3979,8 +4213,42 @@ class GenerationModelRunner(BaseModelRunner):
 
         walked = [0]
         skipped: list = []
+        unpriced: list = []         # (C, P, D, why): shapes left to the static rule, not OOM
         # timed calls per route and shape (after one untimed call): the median is kept
         REPS = 3
+        lazy = getattr(self.model, "verify_capture_missing", None) if pairs else None
+
+        def why_not(b) -> str | None:
+            # a pair step whose verify graph was not captured at load would capture it here,
+            # in memory the pool was not sized for
+            key = lazy(int(b["num_decodes"]), int(b["max_seq_len"])) if lazy else None
+            return None if key is None else f"verify graph {key} not captured at load"
+
+        cur = [None]            # the shape being priced, for the failure messages
+
+        def drain() -> None:
+            # what the step left for the next served step to raise: the key-coverage
+            # refusals counted on the device and the select-fault counters its selecting
+            # replays queued (V4). Raised here, they mark this shape, not a request.
+            # Both are read even when the first raises, so neither is left for the next
+            # shape; the first error is the one raised.
+            first = None
+            for name in ("check_deferred", "_check_select_faults"):
+                fn = getattr(self.model, name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except (NotImplementedError, RuntimeError) as e:
+                        first = first or e
+            if first is not None:
+                raise first
+
+        def drain_quietly(where: str) -> None:
+            try:
+                drain()
+            except (NotImplementedError, RuntimeError) as e:
+                logger.warning("mixed route price: %s left a refusal behind (%s: %s); dropped",
+                               where, type(e).__name__, str(e)[:200])
 
         def walk_to(c: int) -> None:
             # the live KV: one sequence from position 0, a budget of rows at a time, into
@@ -4002,20 +4270,24 @@ class GenerationModelRunner(BaseModelRunner):
                 row_enq = {r: [] for r in mr.ROUTES}
                 row_d = []
                 for j, d in enumerate(D):
-                    dd, _ = mr.shape_rows(c, p, d, max_rows, cap)
+                    dd, _ = mr.shape_rows(c, p, d, max_rows, cap, dt)
                     row_d.append(dd)
-                    if dd < 1:
+                    b = (mr.price_batch(c, p, dd, bs, self.max_blocks_per_seq, vocab,
+                                        dec_base, pp_base, pairs=pairs) if dd >= 1 else None)
+                    why = why_not(b) if b is not None else None
+                    if why is not None:
+                        unpriced.append((c, p, dd, why))
+                    if b is None or why is not None:
                         for r in mr.ROUTES:
                             row_ms[r].append(None)
                             row_enq[r].append(None)
                         continue
-                    b = mr.price_batch(c, p, dd, bs, self.max_blocks_per_seq, vocab,
-                                       dec_base, pp_base)
                     # from an empty cache, as the probe measured the margin the pool left:
                     # blocks the shapes before cut for other sizes would leave a large shape
                     # short (`_release_for_prompt_step`)
                     torch.cuda.synchronize(dev)
                     torch.cuda.empty_cache()
+                    cur[0] = (c, p, dd)
                     prep(b)
                     got = {}
                     try:
@@ -4028,12 +4300,26 @@ class GenerationModelRunner(BaseModelRunner):
                                 def run(b=b):
                                     self._forward_overlap(b, params, None, materialize=False)
                             got[r] = gpu_timing.eager_ms(run, REPS)
+                        # A device error (an illegal access) raises at this synchronize,
+                        # before the drain, and stops the price below.
+                        torch.cuda.synchronize(dev)
+                        try:
+                            drain()
+                        except (NotImplementedError, RuntimeError) as e:
+                            # a refusal or a select fault the step counted: no price, the
+                            # static rule decides this shape
+                            got = {}
+                            unpriced.append((c, p, dd, f"the step refused: {str(e)[:120]}"))
+                    except NotImplementedError as e:
+                        got = {}
+                        unpriced.append((c, p, dd, f"the step refused: {str(e)[:120]}"))
                     except torch.cuda.OutOfMemoryError:
                         # this shape does not fit beside the pool now: no price (the static
                         # rule decides it), the rest of the grid goes on
                         got = {}
                         torch.cuda.synchronize(dev)
                         torch.cuda.empty_cache()
+                        drain_quietly(f"the out-of-memory shape C{c}/P{p}/D{dd}")
                         skipped.append((c, p, dd))
                     for r in mr.ROUTES:
                         t = got.get(r)
@@ -4065,25 +4351,31 @@ class GenerationModelRunner(BaseModelRunner):
                         "mixed_route_price", keys[c], measure, code=code, env_names=env_names,
                         device=self.device, describe=f"ctx {c}")
         except Exception as e:  # noqa: BLE001 -- the static rule stays
-            logger.warning("mixed route price: failed (%s: %s); the static rule decides",
-                           type(e).__name__, str(e)[:300])
+            logger.warning("mixed route price: failed at shape (C, P, D) = %s (%s: %s); the "
+                           "static rule decides", cur[0], type(e).__name__, str(e)[:300])
             buckets = {}
         finally:
             try:
                 torch.cuda.synchronize(dev)
                 torch.cuda.empty_cache()
+                drain_quietly("the price")
             except Exception as e:  # noqa: BLE001 -- raised below, after the state is reset
                 broken = e
             self._step_plan = None
             if getattr(self, "_graph_host", None) is not None:
                 self.model._step_plan = None
+            # A pair step's accept decision and drafts are the dummy rows', not a request's.
+            # Its other speculative writes went to the trash slot (no `spec_slots` key).
+            if pairs:
+                self.model._spec_last_accept = self.model._spec_last_drafts = None
             # the dummy steps are not served steps: they leave no count or profile behind
             GRAPH_HITS._n, GRAPH_HITS._sizes, GRAPH_HITS._why = hits0
             STEP_PROFILE.reset()
         if broken is not None:
             # a device error (an illegal access) leaves the CUDA context unusable: stop the
             # start here rather than serve on it
-            raise RuntimeError(f"mixed route price: the GPU did not drain after the price "
+            raise RuntimeError(f"mixed route price: the GPU did not drain after the price, "
+                               f"last shape (C, P, D) = {cur[0]} "
                                f"({type(broken).__name__}: {str(broken)[:200]}); the CUDA "
                                f"context is unusable") from broken
         if not buckets:
@@ -4091,28 +4383,31 @@ class GenerationModelRunner(BaseModelRunner):
         table = mr.RoutePrice(buckets)
         ch.set_table(table)
         logger.info("mixed route price: %d shapes in %d context buckets in %.1f s (walked %d "
-                    "tokens of live KV); the chooser starts from it",
+                    "tokens of live KV; decode rows %s); the chooser starts from it",
                     len(P) * len(D) * len(buckets), len(buckets), time.perf_counter() - t0,
-                    walked[0])
+                    walked[0], "MTP pairs, two positions each" if pairs else "one token each")
         for line in table.lines():
             logger.info("mixed route price: %s", line)
         if skipped:
             logger.warning("mixed route price: %d shapes did not fit in free memory beside the "
                            "pool and have no price (the static rule decides them): %s",
                            len(skipped), ", ".join(f"C{c}/P{p}/D{d}" for c, p, d in skipped))
+        if unpriced:
+            logger.warning("mixed route price: %d shapes have no price (the static rule decides "
+                           "them): %s", len(unpriced),
+                           "; ".join(f"C{c}/P{p}/D{d}: {w}" for c, p, d, w in unpriced))
 
     def _forward_routed(self, batch: dict, sampling_params, output_token_ids,
-                        materialize: bool = True, verify_ok: bool = True) -> dict:
+                        materialize: bool = True) -> dict:
         """One step through its route: a mixed step (decode and prefill rows, the
         split on, and verify rows only where `_verify_rows_allow_split` lets them
-        split) whole or split (`_mixed_route`), any other step whole. ``verify_ok``
-        as `_splits_mixed_step` takes it (the async loop's `forward_launch` passes
-        False). A step the chooser decided is timed with two CUDA events on this
-        stream (before the first kernel, after the join), read at a later step
-        without a host wait (`MixedRouteChooser.poll`)."""
+        split) whole or split (`_mixed_route`), any other step whole. A step the
+        chooser decided is timed with two CUDA events on this stream (before the
+        first kernel, after the join), read at a later step without a host wait
+        (`MixedRouteChooser.poll`)."""
         mixed = (self._overlap_mode
                  and batch.get("num_decodes", 0) > 0 and batch.get("num_prefills", 0) > 0
-                 and self._verify_rows_allow_split(batch, verify_ok))
+                 and self._verify_rows_allow_split(batch))
         route, timed = self._mixed_route(batch) if mixed else ("whole", False)
         # the step trace names a mixed step's route (`forward_launch`'s launch marks)
         self._last_route = route if mixed else None
@@ -4134,6 +4429,13 @@ class GenerationModelRunner(BaseModelRunner):
         if timed and ch is not None:
             ev0 = torch.cuda.Event(enable_timing=True)
             ev0.record()
+        # TND_STEP_TRACE: a served step is open, so the model's MTP line is written
+        # (`StepProfile.served_step`); a step built by hand at load never comes here.
+        # The flag is set and cleared, not saved and restored: both callers hold
+        # `_forward_lock`, so this call cannot nest.
+        _tr = bool(STEP_PROFILE.trace_path)
+        if _tr:
+            STEP_PROFILE.served_step = True
         try:
             if route == "split":
                 out = self._forward_overlap(batch, sampling_params, output_token_ids,
@@ -4146,11 +4448,14 @@ class GenerationModelRunner(BaseModelRunner):
                 tp.abort()
                 self._tp = None
             raise
+        finally:
+            if _tr:
+                STEP_PROFILE.served_step = False
         if ev0 is not None:
             ev1 = torch.cuda.Event(enable_timing=True)
             ev1.record()
-            nd = int(batch.get("num_decodes", 0) or 0)
-            ch.record(ev0, ev1, route, int(batch.get("num_tokens", 0) or 0) - nd, nd,
+            nd, ndt = _split_point(batch)       # the prompt size `_mixed_route` priced
+            ch.record(ev0, ev1, route, int(batch.get("num_tokens", 0) or 0) - ndt, nd,
                       int(batch.get("max_seq_len", 0) or 0))
         if in_window and tp.end_step():
             self._tp = None
@@ -4326,6 +4631,12 @@ class GenerationModelRunner(BaseModelRunner):
                 sub["grammar_rows"] = batch["grammar_rows"]
         _copy_per_row_keys(batch, sub, 0, nd)
         _copy_spec_keys(batch, sub, (0, nd), ndt)
+        # An async verify step's two step keys (`_with_carry_key`) go to the half that
+        # holds the verify rows: it writes the shift carry and queues its select-fault
+        # copy into the step's slot buffer, which `forward_collect(slot)` reads.
+        for key in (SPEC_WRITE_CARRY, SPEC_ASYNC_SLOT):
+            if key in batch:
+                sub[key] = batch[key]
         return sub
 
     def _batch_slice_prefill_only(self, batch: dict) -> dict:
@@ -4400,11 +4711,12 @@ class GenerationModelRunner(BaseModelRunner):
         ``wait_stream``), then do ONE ``.cpu().numpy()`` materialization.
 
         A step with verify rows reaches here only when its verify reads nothing
-        back mid-forward (``TND_MTP_OVERLAP=1`` and a model that makes the
-        accept decision on the device, `_splits_mixed_step`); the join then
-        returns the accept decision (`_join_verify`). Every other verify step is
-        gated out by the ``forward()`` dispatcher. MLA, no-graph, and non-fp32 storage modes
-        are gated out by ``self._overlap_mode`` in ``__init__``.
+        back mid-forward (a model that makes the accept decision on the device,
+        `_splits_verify_step`); the join then returns the accept decision
+        (`_join_verify`). On the async loop the decode half also writes the shift
+        carry (`_batch_slice_decode_only` carries the step keys). MLA, no-graph,
+        and non-fp32 storage modes are gated out by ``self._overlap_mode`` in
+        ``__init__``.
         """
         nd = int(batch["num_decodes"])
         # WHERE EACH HALF RUNS. Default (`overlap_prefill_on_main`): the prefill
@@ -4794,19 +5106,19 @@ class GenerationModelRunner(BaseModelRunner):
     @staticmethod
     def _join_verify(decode_out: dict, prefill_out: dict, sampled, materialize: bool) -> dict:
         """The joined result of a split step with verify rows: what `_forward_impl`
-        returns for the unsplit step, through `spec_accept_outputs`, with the
-        decode half's verify mask extended over the prompt rows (none of which
-        verifies) and ONE device-to-host copy. ``sampled``: the concatenated
-        ``(tokens, finished)`` on the device. Only a materialising caller gets
-        here (`_splits_mixed_step` refuses ``verify_ok=False``)."""
-        if not materialize:
-            raise RuntimeError("a split step with verify rows must be materialised "
-                               "(forward_launch keeps verify steps whole)")
+        returns for the unsplit step, with the decode half's verify mask extended
+        over the prompt rows (none of which verifies). ``sampled``: the
+        concatenated ``(tokens, finished)`` on the device. Materialised: through
+        `spec_accept_outputs`, ONE device-to-host copy. Deferred (the async loop's
+        `forward_launch`): `_deferred_out`, the accept pair still on the device,
+        which `forward_launch` stores and copies to pinned memory itself."""
         accept, mask = decode_out["spec_accept"]
         n_pf = len(prefill_out["req_ids"])
         mask_all = np.concatenate([np.asarray(mask, dtype=bool), np.zeros(n_pf, dtype=bool)])
         ids = (np.concatenate([decode_out["req_ids"], prefill_out["req_ids"]]),
                np.concatenate([decode_out["req_indices"], prefill_out["req_indices"]]))
+        if not materialize:
+            return _deferred_out(ids, sampled, accept, mask_all)
         return spec_accept_outputs(ids, sampled, mask_all, accept)
 
     def _spec_slot_kwarg(self, batch, num_reqs: int) -> dict:
@@ -5033,9 +5345,11 @@ class GenerationModelRunner(BaseModelRunner):
         if n == 0 or ri is None:
             return
         qsl = np.asarray(batch["query_start_loc"][:n + 1])
-        # a row's first position is the count of tokens computed before it
+        # a row's first position is the count of tokens computed before it; its
+        # length the positions up to seq_len (a padded MTP row's pad is not one)
+        starts = np.asarray(batch["positions"])[qsl[:-1]]
         args = (np.asarray(batch["block_table"][:n]), np.asarray(ri[:n]),
-                np.asarray(batch["positions"])[qsl[:-1]], qsl[1:] - qsl[:-1])
+                starts, np.asarray(batch["seq_lens"][:n]) - starts)
         # An async verify step moves its rows behind a verify frame on the
         # device (the shift carry): those rows' blocks are bound past the host
         # range, and their slots are not emptied at the host start.
@@ -5217,6 +5531,13 @@ class GenerationModelRunner(BaseModelRunner):
             and num_decodes > 0
             and num_decodes <= self.max_batch_size
             and _ctx_ok
+            # The warmup recorded no decode graph on purpose (DeepSeek-V4, which records
+            # its own: `_warm_decode_graphs`). A replay would capture inside a live
+            # request, so the step runs the model's forward, which replays the model's
+            # graphs, and samples eagerly.
+            and not getattr(self, "_decode_graphs_skipped", False)
+            # These graphs take one token per row: never a padded or verify row.
+            and num_tokens == num_decodes
             and (not flashinfer_active or fi_graph_available)
             and (not mla_active or mla_graph_available)
             and not want_logprobs
@@ -5924,10 +6245,11 @@ class GenerationModelRunner(BaseModelRunner):
         if not materialize:
             # L1-C dual-stream: defer the .cpu() materialization to the caller
             # (_forward_overlap) so this side-stream forward returns without
-            # syncing the host thread. Logprobs and per-position-argmax are
-            # NOT supported under overlap mode (the forward() dispatcher gates
-            # spec-decode out; logprobs would force a host sync inside this
-            # function and serialize the streams). Caller must not set them.
+            # syncing the host thread. Logprobs and the per-position argmax are
+            # NOT supported here (logprobs would force a host sync inside this
+            # function and serialize the streams); a verify step splits only
+            # when the model hands its accept decision over on the device
+            # (`_splits_verify_step`). Caller must not set them.
             return _deferred_out((req_ids, req_indices), (next_tokens, finished),
                                  spec_accept, spec_verify_mask)
 

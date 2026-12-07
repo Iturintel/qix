@@ -93,10 +93,17 @@ using ForwardSampleFn = std::function<int32_t(
 // rows, n)` once with the rows whose request is still running on that same
 // slot (ServeLoop::mark_surviving_cuts_). `cut->n` is 0 on a step with no cut
 // row; the buffers hold one entry per batch row.
+//
+// `rows_cap` rides here because `cut` is the one per-call argument of
+// collect_spec that describes per-row buffers: how many rows the ragged
+// accepted-count buffer holds (the offsets hold rows_cap + 1). The bridge
+// refuses a result with more rows (ragged_check.h check_ragged_rows); -1 = not
+// said, not checked. The cut buffers hold at least rows_cap entries.
 struct SpecCutOut {
     int32_t* rows = nullptr;   // [batch rows] row index in the collected step
     int32_t* slots = nullptr;  // [batch rows] the spec slot that row ran on
     int32_t n = 0;             // cut rows reported
+    int32_t rows_cap = -1;     // rows out_accepted_counts holds
 };
 
 struct AsyncForwardFns {

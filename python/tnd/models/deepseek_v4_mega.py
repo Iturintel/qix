@@ -17,8 +17,9 @@ Pieces:
   * `ffn_backend` reads the flag; `mega_unavailable_reason` says why a host cannot run it.
   * `convert_stack` runs at load. Each layer's routed experts move from the TRT-LLM layout to
     DeepGEMM's (the TRT-LLM copy is freed: 137 GiB does not fit twice), and the shared
-    expert, the mHC parameters and the gate get the forms the kernels read. The MTP block
-    keeps TND's kernels.
+    expert, the mHC parameters and the gate get the forms the kernels read. The MTP block's
+    FFN is converted with the main layers (`ffn_blocks`). It runs `MegaLayer.step` on its
+    fused mHC branch and `MegaLayer.staged` on the other (`V4MTPBlock.block`).
   * `MegaFFNContext` owns Mega MoE's buffers. On one GPU two: D for the decode side and P for
     the prefill side of a mixed step, which runs both on two streams at once
     (`model_runner._forward_overlap`). Under expert parallelism two per GPU on an NCCL group:
@@ -344,13 +345,25 @@ def auto_skip_reason(stack) -> str | None:
                                    int(blocks[0].hc_mult))
 
 
+def ffn_blocks(stack) -> list:
+    """The blocks whose FFN half the conversion covers, in forward order: the main layers,
+    then the MTP block when the stack carries one (`stack.mtp`). The MTP block's FFN comes
+    from the same factory as a main layer's (`V4LayerStack.__init__`), so it meets every
+    condition a main layer does; it is converted with them and never alone."""
+    blocks = list(getattr(stack, "blocks", []))
+    mtp = getattr(stack, "mtp", None)
+    return blocks + ([mtp] if blocks and mtp is not None else [])
+
+
 def convert_stack(stack, backend: str | None = None) -> int:
-    """At load: every main-stack layer's FFN half in the mega kernels' forms (`MegaLayer`),
-    the routed experts' TRT-LLM copy freed one layer at a time (peak extra memory: one
-    layer, ~3.4 GB on one GPU). The MTP block is left as it is. Returns the number of
-    layers converted. ``backend`` (default `ffn_backend()`): ``tnd`` converts nothing;
-    ``auto`` converts unless `auto_skip_reason` names a reason (logged); ``mega`` raises
-    when the host cannot run the kernels."""
+    """At load: every layer's FFN half in the mega kernels' forms (`MegaLayer`), every main
+    layer and the MTP block (`ffn_blocks`), the routed experts' TRT-LLM copy freed one
+    layer at a time (peak extra memory: one layer, ~3.4 GB on one GPU). The decision is
+    the stack's (block 0 is checked), so the MTP block is converted exactly when the main
+    layers are. Returns the number of layers converted, the MTP block included.
+    ``backend`` (default `ffn_backend()`): ``tnd`` converts nothing; ``auto`` converts
+    unless `auto_skip_reason` names a reason (logged); ``mega`` raises when the host
+    cannot run the kernels."""
     backend = backend or ffn_backend()
     if backend == "tnd":
         return 0
@@ -377,7 +390,8 @@ def convert_stack(stack, backend: str | None = None) -> int:
         raise RuntimeError(f"TND_V4_FFN=mega cannot run here: {why}")
     import time
     t0 = time.perf_counter()
-    for blk in blocks:
+    targets = ffn_blocks(stack)
+    for blk in targets:
         moe = blk.ffn
         moe._mega = MegaLayer(blk, moe)
         se = moe.experts_stacked
@@ -385,9 +399,10 @@ def convert_stack(stack, backend: str | None = None) -> int:
             setattr(se, name, torch.empty(0, dtype=torch.uint8, device=getattr(se, name).device))
         torch.cuda.empty_cache()
     logger.info("V4 FFN on DeepGEMM mega kernels (TND_V4_FFN=%s): %d layers converted in %.1f s "
-                "(routed experts moved to DeepGEMM's layout, TRT-LLM copy freed)",
-                backend, len(blocks), time.perf_counter() - t0)
-    return len(blocks)
+                "(%d main layers%s; routed experts moved to DeepGEMM's layout, TRT-LLM copy freed)",
+                backend, len(targets), time.perf_counter() - t0, len(blocks),
+                " and the MTP block" if len(targets) > len(blocks) else "")
+    return len(targets)
 
 
 # ---- buffers ----------------------------------------------------------------------------
@@ -428,12 +443,23 @@ class MegaBuffer:
 
     def shared_rows(self, t: int) -> torch.Tensor:
         """Row of ``shared_l1_acts_sf`` each token's scales go to (DeepGEMM
-        tests/test_mega_moe.py `_to_shared_mega_moe_sf_layout`), for t tokens."""
+        tests/test_mega_moe.py `_to_shared_mega_moe_sf_layout`), for t tokens.
+
+        Cached per t, except when made inside a CUDA-graph capture: a capture records the
+        kernels that would fill the tensor and runs none, so a cached copy would hold
+        nothing until the graph's first replay, and an eager call of the same t before
+        that replay would scatter by garbage. `staged` is captured when the MTP block's FFN
+        runs it in a graph (verify, prefill and chunk graphs, its branch without the fused
+        mHC step); the load's captures each follow an eager warm-up of the same call, which
+        fills the cache first."""
         if t not in self._rows:
             bm = self.block_m(t)
             i = torch.arange(t, device=self.sym.buffer.device)
             blk, m = i // bm, i % bm
-            self._rows[t] = blk * (-(-bm // 128) * 128) + (m // 128) * 128 + (m % 32) * 4 + (m % 128) // 32
+            rows = blk * (-(-bm // 128) * 128) + (m // 128) * 128 + (m % 32) * 4 + (m % 128) // 32
+            if torch.cuda.is_current_stream_capturing():
+                return rows
+            self._rows[t] = rows
         return self._rows[t]
 
 
@@ -460,7 +486,9 @@ class MegaFFNContext:
       * P: the prefill side. Prefill-loop calls, the prefill and chunk graphs, and decode-loop
         calls made by the prefill half of a mixed step (``model._concurrent_decode``,
         set by `model_runner._forward_overlap`) or under `prefill_side()` (the P-bound
-        select-graph family's captures and replays).
+        select-graph family's captures and replays, and the MTP block's calls from a
+        prompt-side forward, `prompt_side`). The MTP block's calls from a decode-side
+        forward (the verify and plain decode steps) follow that forward's side.
     """
 
     def __init__(self, model, layers, world: int, rank: int, decode_rows: int, prefill_rows: int,
@@ -629,11 +657,29 @@ def ep_hosts(world: int, rank: int) -> list:
     return out
 
 
+def prompt_side(moe):
+    """A context in which ``moe``'s Mega MoE calls take the prompt-side buffer P on one GPU
+    (`MegaFFNContext.prefill_side`). A null context when ``moe`` is not converted or its
+    buffers are not made yet, and no effect under EP, where `buffer_for` picks by rows.
+
+    The MTP block's FFN calls (`MegaLayer.step` on its fused mHC branch, `MegaLayer.staged`
+    on the other) pass ``path="decode"``, which names no side, so its caller marks the
+    side: every MTP call made from a prompt-side forward (a first chunk, a later chunk
+    eager or captured, the ragged forward's one pass) runs inside this. A prefill
+    or chunk graph records its buffer at capture, when no overlap split is on, so without
+    it those graphs would bake the decode buffer D into the prompt side."""
+    ctx = getattr(getattr(moe, "_mega", None), "ctx", None)
+    return ctx.prefill_side() if ctx is not None else contextlib.nullcontext()
+
+
 def layers_of(stack) -> list:
-    return [blk.ffn._mega for blk in getattr(stack, "blocks", [])
+    """The converted layers (`MegaLayer`) in forward order, the MTP block's last: the list
+    `MegaFFNContext` gives its buffers to. Layer 0 stays a main layer (the context sizes
+    from it, `_setup_mega_ffn` warms it)."""
+    return [blk.ffn._mega for blk in ffn_blocks(stack)
             if getattr(blk.ffn, "_mega", None) is not None]
 
 
 __all__ = ["FFN_BACKENDS", "AUTO_MEASURED_EP_WORLDS", "ffn_backend", "auto_skip_reason", "mega_unavailable_reason",
-           "ep_decode_buffer_on",
+           "ep_decode_buffer_on", "ffn_blocks", "prompt_side",
            "convert_stack", "MegaLayer", "MegaFFNContext", "MegaBuffer", "ep_group", "layers_of"]

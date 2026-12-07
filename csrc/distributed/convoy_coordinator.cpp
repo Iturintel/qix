@@ -1570,6 +1570,13 @@ void ConvoyCoordinator::server_main_() {
             // count, so it can never sit at t_max > max_num_seqs (the bucket
             // list always ends at max_num_seqs), and every rank has either a
             // positive deficit or a local prefill row and runs eager.
+            // That holds with the pad flag off. Under pad mode (DeepSeek-V4
+            // MTP, csrc/server/ep_row_shape.h) a rank of pairs only reports
+            // T_r = 2 x its rows and prefill-class rows, so it can sit at
+            // t_max above every bucket with no deficit and no local prefill
+            // row (num_prefills == 0). Its model must still run the group's
+            // one forward at T_group; that is the MTP convoy step's job
+            // (E3b), not this rule's.
             // A positive deficit ADDS a pad row to the rank's real rows: a
             // rank holding max_num_seqs real rows has max_num_seqs + 1 (4x
             // B300 EP4 c512, 2026-11-23: three ranks aborted at 129 rows). The
@@ -1937,7 +1944,21 @@ bool convoy_env_present() {
   return true;
 }
 
-ConvoyConfig convoy_config_from_env(int32_t max_num_seqs) {
+int32_t convoy_bucket_cap(int32_t max_num_seqs, int32_t max_num_tokens,
+                          int32_t num_spec_tokens) {
+  // A decode row holds num_spec_tokens + 1 tokens: one without speculation, two for
+  // DeepSeek-V4's MTP pairs (a verify row or a padded row, K = 1), so a rank of such
+  // rows reports T_r up to (K + 1) x max_num_seqs. A bucket past max_num_tokens could
+  // never be assembled (BatchAssembler refuses T_group above it). Never below
+  // max_num_seqs, which the list always keeps.
+  if (num_spec_tokens <= 0) return max_num_seqs;
+  int64_t cap = static_cast<int64_t>(num_spec_tokens + 1) * max_num_seqs;
+  if (max_num_tokens > 0) cap = std::min<int64_t>(cap, max_num_tokens);
+  return static_cast<int32_t>(std::max<int64_t>(cap, max_num_seqs));
+}
+
+ConvoyConfig convoy_config_from_env(int32_t max_num_seqs, int32_t max_num_tokens,
+                                    int32_t num_spec_tokens) {
   ConvoyConfig cfg;
   const char *world = std::getenv("TND_EP_WORLD_SIZE");
   cfg.world_size = world ? std::atoi(world) : 1;
@@ -1972,8 +1993,14 @@ ConvoyConfig convoy_config_from_env(int32_t max_num_seqs) {
   // decode graph family captured on every rank (tnd.serve.export_convoy_buckets).
   // The default is the ladder the runner captures under the convoy
   // (tnd.cuda_graph._CONVOY_BUCKETS). Then the CUDAGraphRunner discipline: drop
-  // buckets above the per-rank request cap and make sure the cap itself is
-  // present.
+  // buckets above the cap and make sure max_num_seqs itself is present. The cap
+  // is max_num_seqs without speculation. With K drafted tokens it is
+  // min((K + 1) x max_num_seqs, max_num_tokens) (convoy_bucket_cap): under
+  // DeepSeek-V4 MTP every decode row is a pair, a rank of pairs reports up to
+  // 2 x max_num_seqs tokens, and tnd-serve exports the token widths 2 x Bb of
+  // the verify graphs it captured (E4 of). The
+  // pushed max_num_seqs keeps a decode-only round of 1-token rows at most
+  // max_num_seqs rows, the assembler's decode-pad limit, whatever K is.
   cfg.graph_buckets.clear();
   const char *bl = std::getenv("TND_EP_CONVOY_BUCKETS");
   if (bl && bl[0] != '\0') {
@@ -1998,9 +2025,11 @@ ConvoyConfig convoy_config_from_env(int32_t max_num_seqs) {
     cfg.graph_buckets = kConvoyGraphBuckets;
   }
   if (max_num_seqs > 0) {
+    const int32_t cap =
+        convoy_bucket_cap(max_num_seqs, max_num_tokens, num_spec_tokens);
     cfg.graph_buckets.erase(
         std::remove_if(cfg.graph_buckets.begin(), cfg.graph_buckets.end(),
-                       [&](int32_t b) { return b > max_num_seqs; }),
+                       [&](int32_t b) { return b > cap; }),
         cfg.graph_buckets.end());
     if (std::find(cfg.graph_buckets.begin(), cfg.graph_buckets.end(),
                   max_num_seqs) == cfg.graph_buckets.end()) {

@@ -1901,8 +1901,16 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
     }
     // A row cut to nothing waits. So does a row behind a frame that the token
     // budget or chunk_fn cut below its 1 + K tokens, and one row_ahead told
-    // to wait (min_row = kRowWaits): it runs after the fold.
-    if (num_new < ahead.min_row) {
+    // to wait (min_row = kRowWaits): it runs after the fold. Under
+    // set_pad_decode_rows a 1-token (decode) row also costs its pad position.
+    // total_tokens below counts the row's one real token. On an EP convoy the
+    // rank's report adds the pad position to its T_r (ep_row_shape.h), as the
+    // assembler pads a convoy batch too. Pad mode is not reachable on a convoy
+    // yet: serve.py and llm.py turn it on only where the model attached no EP
+    // dispatcher (mtp_skips_load_decode_graphs) until E3b of
+    // turns that switch on.
+    const int32_t pad = (pad_decode_rows_ && num_new == 1) ? 1 : 0;
+    if (num_new < ahead.min_row || num_new + pad > token_budget) {
       if constexpr (kTrackFrames)
         num_eos_floor_waits_ += static_cast<int64_t>(ahead.floor_only);
       still_running_scratch_.push_back(req_idx);
@@ -2057,7 +2065,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
     // in fold_rows_ uses the same boundary.
     result_.emits_token[out] = row_emits(req, num_new);
 
-    token_budget -= num_new;
+    token_budget -= num_new + pad;
     if (prefill_class) {
       prefill_budget -= num_new;
       time_step_work += static_cast<double>(num_new) *

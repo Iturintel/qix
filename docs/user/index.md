@@ -15,9 +15,12 @@ These pages describe the tree as it is. A feature that is still in review is not
 | Page | What it covers |
 |---|---|
 | [installation.md](installation.md) | The two ways to install (the wheel with `uv` or `pip`, or a source build), what the machine needs, and what each way puts where |
+| [cloud-images.md](cloud-images.md) | Machine images for AWS, Google Cloud and Azure that start qix from user-data |
+| [install-script.md](install-script.md) | The one-command installer for Linux: what it checks, what it puts where (with FlashInfer's prebuilt kernels), the optional systemd service, and how to remove it |
 | [linux-packages.md](linux-packages.md) | Install with apt or dnf: the `.deb` and `.rpm` packages, the `qix` service and its settings file |
 | [build-from-source.md](build-from-source.md) | The CMake commands, the CUDA architectures a build targets, and the tests |
 | [doctor.md](doctor.md) | `qix-doctor`: check a machine (OS, driver, GPUs, torch, FlashInfer, disk, a model's size) and get the fix for each problem |
+| [container.md](container.md) | Run the server from the container image with one `docker run`: settings, the cache volume, the port and who can reach it |
 | [quickstart.md](quickstart.md) | Start a server on one GPU, send a request, read the start-up log |
 | [openai-server.md](openai-server.md) | Every HTTP route, the request fields read and ignored, tool calls, structured output, streaming |
 | [configuration.md](configuration.md) | The `QIX_` settings every launch reads, what auto-configuration derives, serving profiles, and the flags `qix-serve` takes |
@@ -26,6 +29,8 @@ These pages describe the tree as it is. A feature that is still in review is not
 | [plugins.md](plugins.md) | The plugin ABI headers, what the plugin host loads, which hooks the engine calls, and the Python provider registry |
 | [not-included.md](not-included.md) | Parts that are not in this repository |
 | [trusted-network.md](trusted-network.md) | What qix listens on and what it trusts |
+| [cloud-recipes.md](cloud-recipes.md) | One-command recipes for SkyPilot, RunPod, Vast.ai, Modal and Hugging Face Inference Endpoints, the settings they share, and who can reach each |
+| [kubernetes.md](kubernetes.md) | Run the server on Kubernetes with the Helm chart or one manifest: GPUs, the cache volume, the probes and who can reach it |
 | [operations.md](operations.md) | Readiness, shutdown, sleep and wake, the queue cap and upgrades |
 | [metrics.md](metrics.md) | What `GET /metrics` returns |
 

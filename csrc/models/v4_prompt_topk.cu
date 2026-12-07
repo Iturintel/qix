@@ -1,5 +1,4 @@
 // V4 prompt top-k for wide rows: one 1,024-thread block per score row.
-// plan
 //
 // Adapted from SGLang 0.5.23 (Apache-2.0): sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh and
 // sglang/kernels/jit/include/sgl_kernel/deepseek_v4/topk_impl.cuh (`TopKStreaming`, `handle_tie`,

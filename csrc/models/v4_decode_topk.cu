@@ -1,5 +1,4 @@
 // V4 decode top-k for wide lanes: one thread-block cluster per score row, one launch per layer.
-// plan: (row G3)
 //
 // Design from SGLang 0.5.23 (Apache-2.0): `topk_small_batch_cluster_kernel` and `TopKCluster` in
 // sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh and sglang/kernels/jit/include/sgl_kernel/deepseek_v4/

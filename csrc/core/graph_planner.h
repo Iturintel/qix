@@ -340,8 +340,8 @@ class GraphPlanner {
   // Rows [0, num_decodes) are 1-token decode rows. The next `num_draft_rows`
   // rows are decode rows that carry drafts (a speculative verify row: one
   // confirmed token plus its drafts). The runner runs those in a forward of
-  // their own (or, under TND_V4_MTP_RAGGED=1, one ragged forward that reads
-  // no row plan), whichever way the step's prompt rows go, so they are no part
+  // their own (or, when the step goes ragged, inside the one ragged forward,
+  // which reads no row plan), whichever way the step's prompt rows go, so they are no part
   // of the chunk decision: no row plan, and no share of the step's eager
   // price. Every later row of more than one token is a multi-token row.
   // The draft rows get the step's VERIFY PART instead: the entry of the

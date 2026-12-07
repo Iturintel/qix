@@ -360,9 +360,14 @@ def maybe_attach_ep_dispatcher(
         # through it (`V4MoE._forward_a2a`); the dispatcher stays attached, it
         # is what marks a layer as an EP layer.
         a2a = make_moe_a2a(world, rank, n_routed, top_k, hidden, max_tokens)
-        for m in moe:
-            if hasattr(m, "_ep_a2a"):
-                m._ep_a2a = a2a
+        layers = [m for m in moe if hasattr(m, "_ep_a2a")]
+        for m in layers:
+            m._ep_a2a = a2a
+        # Every rank reaches this line, right after the exchange's own rendezvous and before
+        # any forward: the first collective over the dispatcher's byte all-to-all of the load
+        # (GenerationModelRunner._agree_ep_start comes next).
+        from tnd._ep_load_agree import load_exchange
+        agree_a2a_arm(layers, load_exchange(dispatcher))
     logger.info(
         "EP Phase 0 wiring: EpDispatcher world=%d rank=%d E=%d E_loc=%d "
         "top_k=%d hidden=%d max_tokens=%d attached to %d MoE layer(s).",
@@ -377,6 +382,26 @@ def maybe_attach_ep_dispatcher(
     )
     log_gpu_memory("after ep attach")
     return dispatcher
+
+
+#: The graph banks a model owns itself (DeepSeek-V4: prefill, chunk 2+, its decode
+#: family `_SelectGraphs`, MTP verify). Under EP or TP each one recorded the forward's
+#: collective, so a teardown drops them before the communicator.
+MODEL_GRAPH_BANKS = ("_pf_graphs", "_chunk_graphs", "_select_graphs", "_verify_graphs")
+
+
+def drop_model_graph_banks(model) -> None:
+    """Set each of the model's own graph banks (`MODEL_GRAPH_BANKS`) to None, so their
+    ``cudaGraphExec`` objects can die before an NCCL communicator is destroyed. Never
+    raises."""
+    if model is None:
+        return
+    for attr in MODEL_GRAPH_BANKS:
+        try:
+            if getattr(model, attr, None) is not None:
+                setattr(model, attr, None)
+        except Exception:  # noqa: BLE001 -- teardown must never raise
+            pass
 
 
 def teardown_ep_dispatcher(runner) -> None:
@@ -406,12 +431,7 @@ def teardown_ep_dispatcher(runner) -> None:
     # runner, so dropping the runner's banks alone left them alive beside the
     # communicator (an autobench run on 4 EP ranks: rank 0 printed
     # degraded_batches= and did not exit for 60 s).
-    for attr in ("_pf_graphs", "_chunk_graphs", "_select_graphs", "_verify_graphs"):
-        try:
-            if model is not None and getattr(model, attr, None) is not None:
-                setattr(model, attr, None)
-        except Exception:  # noqa: BLE001
-            pass
+    drop_model_graph_banks(model)
     try:
         import gc
         gc.collect()
@@ -827,6 +847,55 @@ def destroy_moe_deepep() -> None:
             buf.destroy()
         except Exception as exc:  # noqa: BLE001 — teardown must never raise
             logger.warning("EP exchange: DeepEP buffer destroy failed: %s", exc)
+
+
+#: The setting `agree_a2a_arm` agrees, as its error names it.
+A2A_ARM_SETTING = ("the all-to-all expert arm (1 = MXFP8 into forward_fi_local, 0 = BF16 into the "
+                   "stacks' own forward, -1 = refused: a fused layout on the sm_100 family whose "
+                   "mxfp8_quantize probe failed, -2 = this rank's layers disagree)")
+_ARM_CODE = {"mxfp8": 1, "bf16": 0, "refused": -1}
+_ARM_NAME = {1: "MXFP8 into forward_fi_local", 0: "BF16 into the stacks' own forward"}
+
+
+def agree_a2a_arm(layers, exchange) -> str | None:
+    """Decide the expert arm of FlashInfer's all-to-all (`V4MoE._forward_a2a`) once, on every
+    rank, and make every rank hold the same one.
+
+    Each rank decides its arm from its own layers (`deepseek_v4_moe.expert_arm`: the stack
+    layout, `sm100_family`, the `mxfp8_quantize` probe). Under the exchange the two arms send
+    different payloads (MXFP8 + scale bytes + ids + weights against BF16 + ids + weights), so a
+    rank on one arm would read its peer's activation bytes as expert ids and nothing would
+    raise. So the ranks exchange their codes (`_ep_load_agree.agree_settings`, one exchange)
+    and every rank raises, naming each rank's value, when they differ. Every rank also raises
+    when they agree on "refused". Otherwise the agreed arm is kept on every layer
+    (`V4MoE._set_a2a_arm`), where no later call overwrites it, and one INFO line names it.
+
+    A collective: every rank calls it at the same point (`maybe_attach_ep_dispatcher`, after
+    `make_moe_a2a`), whatever its layers say. ``exchange`` None (no peer, a test rig): the
+    rank's own decision is kept. Returns the arm, or None with no layer."""
+    if not layers:
+        return None
+    import torch
+    dev = layers[0].gate.weight.device
+    arms = [m._decide_a2a_arm(dev) for m in layers]
+    names = {a for a, _ in arms}
+    own = -2 if len(names) != 1 else _ARM_CODE[arms[0][0]]
+    if exchange is not None:
+        from tnd._ep_load_agree import agree_settings
+        agree_settings(exchange, [(A2A_ARM_SETTING, own)], torch.device(dev))
+    if own == -2:
+        raise RuntimeError(f"EP exchange: this rank's MoE layers take different expert arms "
+                           f"({sorted(names)}); one all-to-all carries one format")
+    arm, why = arms[0]
+    if arm == "refused":
+        from tnd.models.deepseek_v4_moe import a2a_mxfp8_refusal
+        raise RuntimeError(a2a_mxfp8_refusal(why))
+    for m in layers:
+        m._set_a2a_arm(arm, why)
+    logger.info("EP exchange: FlashInfer all-to-all expert arm = %s, %s (%d MoE layers)",
+                _ARM_NAME[own], "agreed by every rank" if exchange is not None
+                else "this rank only (no peer exchange)", len(layers))
+    return arm
 
 
 def make_moe_a2a(world: int, rank: int, n_experts: int, top_k: int, hidden: int,

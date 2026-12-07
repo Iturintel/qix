@@ -20,7 +20,8 @@ replicas: on 4x B300 (TND as 4 replicas, `q_nc4` c512) three runs of near-identi
 
 THE TABLE (`RoutePrice`). For each context bucket C (`ctx_grid`), the ms from launch to last
 kernel of a dummy mixed step of P prompt tokens (`prompt_grid`) and D decode rows
-(`decode_grid`) by each route, on an idle GPU with the host's launch and the step's own device
+(`decode_grid`; under DeepSeek-V4 MTP each an MTP pair of two positions, as every served
+decode row is) by each route, on an idle GPU with the host's launch and the step's own device
 waits included (`tnd.gpu_timing.eager_ms`: a V4 step waits on the device inside its launch, so
 no timing of it is GPU-bound), timed at load on live KV
 (`GenerationModelRunner.price_mixed_routes`, the dummy step `price_batch`) and kept in the
@@ -108,34 +109,41 @@ def ctx_grid(max_ctx: int, block_size: int) -> list:
 
 def blocks_needed(c_max: int, p_max: int, d_max: int, block_size: int) -> int:
     """Pool blocks the dummy steps of a grid use (`price_batch`): the walked prefix, one block
-    per decode row, the prompt part's own blocks."""
+    per decode row (a pair's two positions share it), the prompt part's own blocks."""
     bs = int(block_size)
     return -(-int(c_max) // bs) + int(d_max) + -(-int(p_max) // bs)
 
 
-def shape_rows(C: int, P: int, D: int, max_rows: int, token_cap: int) -> tuple:
+def shape_rows(C: int, P: int, D: int, max_rows: int, token_cap: int,
+               decode_tokens: int = 1) -> tuple:
     """``(decode rows, prompt rows)`` of the dummy step of (C, P, D): the prompt part is one
     later chunk when P <= C, else ceil(P / C) fresh prompts; the decode rows are cut so every
-    row fits ``max_rows`` and every token ``token_cap``, as the scheduler cuts a step."""
+    row fits ``max_rows`` and every token ``token_cap``, as the scheduler cuts a step.
+    ``decode_tokens``: the tokens of one decode row (2 for an MTP pair)."""
     n_pr = 1 if P <= C else -(-int(P) // int(C))
-    d = min(int(D), int(max_rows) - n_pr, int(token_cap) - int(P))
+    d = min(int(D), int(max_rows) - n_pr,
+            (int(token_cap) - int(P)) // max(1, int(decode_tokens)))
     return max(0, d), n_pr
 
 
 def price_batch(C: int, P: int, D: int, block_size: int, max_blocks_per_seq: int,
-                vocab_size: int, dec_base: int, pp_base: int) -> dict:
+                vocab_size: int, dec_base: int, pp_base: int, pairs: bool = False) -> dict:
     """One dummy mixed step on live KV, as the C++ BatchAssembler publishes it (decode rows
-    first). Blocks ``0 .. C/bs - 1`` hold a walked prefix of C tokens (live KV).
+    first, `memory_probe._row_batch`). Blocks ``0 .. C/bs - 1`` hold a walked prefix of C
+    tokens (live KV).
 
     * ``D`` decode rows: each reads the prefix and writes its token at position C, the first
       slot of its own block ``dec_base + r`` (a block boundary: V4's HCA accumulator of the
       row's request slot starts empty, as at an admission). Request slots ``0 .. D - 1``.
+      With ``pairs`` (MTP) each row is a pair: it also writes its draft at C + 1, in the
+      same block.
     * The prompt part, ``P`` tokens: when ``P <= C`` one later chunk from position ``C - P``
       that reads prefix blocks ``0 .. (C - P)/bs - 1`` and writes blocks ``pp_base ..``; else
       ceil(P / C) fresh prompts of at most C tokens from position 0 in blocks ``pp_base ..``.
       The prefix the decode rows read is never written. Request slots ``D ..``.
 
     C and P must be multiples of the block size."""
+    from tnd.memory_probe import _row_batch
     bs = int(block_size)
     C, P, D = int(C), int(P), int(D)
     if C % bs or P % bs:
@@ -144,49 +152,19 @@ def price_batch(C: int, P: int, D: int, block_size: int, max_blocks_per_seq: int
     if k_pre + 1 > int(max_blocks_per_seq):
         raise ValueError(f"price_batch: a decode row at {C} tokens needs {k_pre + 1} blocks, the "
                          f"table holds {max_blocks_per_seq}")
-    rows = []           # (block ids, first position, tokens)
-    for r in range(D):
-        rows.append((list(range(k_pre)) + [dec_base + r], C, 1))
+    rows = [(C, 1, list(range(k_pre)) + [dec_base + r]) for r in range(D)]  # (start, tokens, blocks)
     if P <= C:
         start = C - P
-        k0 = start // bs
-        rows.append((list(range(k0)) + list(range(pp_base, pp_base + P // bs)), start, P))
+        rows.append((start, P, list(range(start // bs)) + list(range(pp_base, pp_base + P // bs))))
     else:
         nxt, left = pp_base, P
         while left > 0:
             n = min(C, left)
-            k = n // bs
-            rows.append((list(range(nxt, nxt + k)), 0, n))
-            nxt += k
+            rows.append((0, n, list(range(nxt, nxt + n // bs))))
+            nxt += n // bs
             left -= n
-    nr = len(rows)
-    T = sum(n for _, _, n in rows)
-    bt = np.zeros((nr, int(max_blocks_per_seq)), dtype=np.int32)
-    pos, slots, lens = [], [], []
-    for i, (blocks, p0, n) in enumerate(rows):
-        bt[i, :len(blocks)] = blocks
-        p = np.arange(p0, p0 + n, dtype=np.int64)
-        pos.append(p)
-        slots.append(bt[i, p // bs].astype(np.int64) * bs + p % bs)
-        lens.append(p0 + n)
-    qsl = np.zeros(nr + 1, dtype=np.int32)
-    qsl[1:] = np.cumsum([n for _, _, n in rows])
-    return {
-        # spread over the vocabulary, so the MoE routes like text (`memory_probe.prompt_batch`)
-        "token_ids": ((np.arange(T, dtype=np.int64) * 7919 + 13) % max(1, int(vocab_size))
-                      ).astype(np.int32),
-        "positions": np.concatenate(pos).astype(np.int32),
-        "slot_mapping": np.concatenate(slots).astype(np.int32),
-        "block_table": bt,
-        "seq_lens": np.asarray(lens, dtype=np.int32),
-        "query_start_loc": qsl,
-        "sample_indices": (qsl[1:] - 1).astype(np.int32),
-        "req_ids": np.arange(nr, dtype=np.uint64),
-        "req_indices": np.arange(nr, dtype=np.int32),
-        "num_reqs": nr, "num_tokens": T,
-        "num_decodes": D, "num_prefills": nr - D,
-        "max_seq_len": int(max(lens)),
-    }
+    return _row_batch(rows, D, bs, int(max_blocks_per_seq), vocab_size, pairs=pairs,
+                      first_req_id=0)
 
 
 def window_plane_table(batch: dict, block_size: int, plane_of: dict, n_planes: int) -> np.ndarray:

@@ -1,0 +1,23 @@
+{
+  "name": "qix",
+  "imageName": "ghcr.io/iturintel/qix:latest",
+  "category": "NVIDIA",
+  "isServerless": false,
+  "isPublic": false,
+  "containerDiskInGb": 30,
+  "volumeInGb": 200,
+  "volumeMountPath": "/cache",
+  "ports": ["8000/http"],
+  "dockerEntrypoint": [],
+  "dockerStartCmd": [],
+  "env": {
+    "QIX_MODEL": "Qwen/Qwen2.5-7B-Instruct",
+    "QIX_HOST": "0.0.0.0",
+    "QIX_PORT": "8000",
+    "QIX_ARGS": "",
+    "QIX_CACHE_DIR": "/cache/qix",
+    "HF_HOME": "/cache/huggingface",
+    "HF_TOKEN": ""
+  },
+  "readme": "qix serves one model with the OpenAI API on port 8000. Set QIX_MODEL to a Hugging Face id, and HF_TOKEN for a gated model. The pod's port 8000 is reachable at https://<pod id>-8000.proxy.runpod.net by anyone who has the address; qix has no authentication. Readiness: GET /health answers 200 once the model is loaded."
+}

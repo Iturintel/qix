@@ -32,50 +32,72 @@ def overlap_enabled() -> bool:
     )
 
 
-_MTP_OVERLAP_DEFAULT = "0"
-"""Default value of ``TND_MTP_OVERLAP``: off until a server curve measures the
-two-stream split of a mixed step that carries verify rows."""
-
-
-def mtp_overlap_enabled() -> bool:
-    """True when a mixed step WITH verify rows may also take the L1-C split
-    (``TND_MTP_OVERLAP=1``; default off). It applies only on top of
-    `overlap_enabled` and only to a model that makes the accept decision on the
-    device (DeepSeek-V4 MTP, `GenerationModelRunner._splits_mixed_step`).
-
-    NOT FOR SERVING. On 2026-11-12 a DeepSeek-V4-Flash server on a B300 with
-    this on failed with ``CUDA error: an illegal memory access`` at concurrency
-    128, after 433 split verify steps; the cause was not found. It is correct on
-    the CPU and on the dummy model, and ran clean at concurrency 32."""
-    return os.environ.get("TND_MTP_OVERLAP", _MTP_OVERLAP_DEFAULT) in (
-        "1", "true", "True",
-    )
-
-
-def set_mtp_env(environ=None) -> bool:
+def set_mtp_env(environ=None) -> None:
     """Called where DeepSeek-V4 MTP is switched on (`tnd.serve`, `LLM`), before
-    the runner is built: ask for the MTP block (``TND_V4_MTP=1`` unless set) and
-    turn the L1-C split off (``TND_OVERLAP_MODE=0``) unless ``TND_MTP_OVERLAP=1``
-    asks for it. Returns whether the split stays on.
+    the runner is built: ask for the MTP block (``TND_V4_MTP=1`` unless set).
 
-    MTP used to turn the split off always. The reason given was the scheduler's
-    overlap mode, but that is the C++ scheduler's `overlap_mode_`, which only the
-    async serve loop sets (`serve_loop.cpp`, refused under speculation) and which
-    never reads ``TND_OVERLAP_MODE``. This variable only gates the runner's
-    two-stream split, and a verify step may take it since the two-stream split
-    landed. Found on a B300 on 2026-11-12:
-    with the unconditional override ``TND_MTP_OVERLAP=1`` had no effect."""
+    It leaves ``TND_OVERLAP_MODE`` alone. That variable gates the runner's
+    two-stream split of a mixed step, and a step with verify rows takes the
+    split by the same rule as a step without them
+    (`GenerationModelRunner._splits_mixed_step`)."""
     environ = os.environ if environ is None else environ
     environ.setdefault("TND_V4_MTP", "1")
-    keep = environ.get("TND_MTP_OVERLAP", _MTP_OVERLAP_DEFAULT) in ("1", "true", "True")
-    if not keep:
-        environ["TND_OVERLAP_MODE"] = "0"
-        return False
-    import logging
-    logging.getLogger(__name__).warning(
-        "TND_MTP_OVERLAP=1 is not for serving: it crashed a V4-Flash server with an illegal "
-        "memory access at concurrency 128 on 2026-11-12; the cause was not found")
-    return True
+
+
+#: The entries that can build DeepSeek-V4's MTP block (`mtp_under_ep_refusal`).
+MTP_ENTRIES = ("serve", "llm")
+
+
+def mtp_under_ep_refusal(entry: str, mtp_on: bool, ep_world: int, built: bool,
+                         ragged_off: Optional[str] = None) -> Optional[str]:
+    """Why this process must not serve with DeepSeek-V4's MTP block under expert
+    parallelism with peers (EP world above 1), or None. Pure: the caller raises.
+
+    Under EP the MTP block's experts are split across the ranks, so every MTP pass is one
+    more exchange, and every rank must make it in the same step at the same width. Only
+    the convoy's MTP step does that (`V4ForCausalLM._lockstep_mtp_step`, plan
+    2026-12-03 MTP under EP, E3), and only with the assembler's pad mode on and the ragged
+    forward on. The model runner asks this AFTER the EP ranks agreed ``built``,
+    ``mtp_on`` and the ragged forward at load (`GenerationModelRunner._agree_ep_start`),
+    so every rank gets the same answer and stops at the same point: a refusal never
+    leaves a peer waiting in a collective. Refused:
+
+    - ``entry == "llm"`` (`tnd.LLM`) with the block built: it runs no convoy, so its
+      steps are not agreed between the ranks;
+    - ``entry == "serve"`` with the block built by a bare ``TND_V4_MTP=1`` while
+      ``--mtp-speculative`` resolved to off: nothing drafts and no pad mode is set, but the
+      block's exchanges still run;
+    - ``entry == "serve"`` with ``--mtp-speculative on`` and the ragged forward off
+      (``ragged_off``, `deepseek_v4_runner.ragged_off_by`: ``TND_V4_RAGGED`` or
+      ``TND_V4_FEED_FUSED`` not ``1``): a prompt-bearing MTP convoy step has no
+      one-forward road then (the engineer's decision of 2026-12-03, "refuse at start").
+
+    ``built``: the MTP block is in the model (`spec_active`); ``mtp_on``: the entry asked
+    for MTP. A world of 1 has no peer, and a model without the block has nothing to
+    refuse."""
+    if entry not in MTP_ENTRIES:
+        raise ValueError(f"mtp_under_ep_refusal: entry {entry!r} is not one of {MTP_ENTRIES}")
+    if int(ep_world) <= 1 or not built:
+        return None
+    if entry == "llm":
+        return (f"DeepSeek-V4 MTP under expert parallelism (EP world {int(ep_world)}) runs "
+                "only through tnd-serve: the LLM API runs no EP convoy, so its steps are "
+                "not agreed between the ranks and the MTP block's exchange would run at "
+                "each rank's own rows. Serve it with tnd-serve --mtp-speculative on, or drop "
+                "mtp_speculative here and unset TND_V4_MTP (DeepSeek-V4's MTP-block switch)")
+    if not mtp_on:
+        return ("TND_V4_MTP=1 builds DeepSeek-V4's MTP block (the variable belongs to "
+                f"DeepSeek-V4's MTP) under expert parallelism (EP world {int(ep_world)}), but "
+                "--mtp-speculative is not on: no pad mode is set and nothing drafts, while the "
+                "block's exchanges still run in every step. Pass --mtp-speculative on, or "
+                "unset TND_V4_MTP in every rank's environment")
+    if ragged_off is not None:
+        name = ragged_off.split("=", 1)[0]
+        return (f"--mtp-speculative on under expert parallelism needs the ragged forward, "
+                f"and {ragged_off} turns it off: every prompt-bearing MTP convoy step is one "
+                "ragged forward per rank, and no other road keeps the ranks' exchanges equal. "
+                f"Unset {name}, or drop --mtp-speculative")
+    return None
 
 
 _OVERLAP_DECODE_PRIORITY_DEFAULT = "0"

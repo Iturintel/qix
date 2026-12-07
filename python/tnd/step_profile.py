@@ -106,10 +106,11 @@ WHAT IT MEASURES. Call sites record (phase, rows, ms) triples:
     v4_host_other    v4_forward minus the prefill and decode sections — the
                      adapter's own host prep (CSR unpack, index tensors).
 
-    MTP steps (V4ForCausalLM._forward_spec, every step with a verify row):
+    MTP steps (every step with a verify row: V4ForCausalLM._verify_only_step
+    when every row verifies, _forward_paged otherwise):
     v4_spec_prompt   the forward of the step's non-verify rows (rows = their
                      token rows). Only steps that carry such rows record it.
-    v4_spec_verify   the verify forward, `_verify_paged` (rows = verify
+    v4_spec_verify   the verify forward, `_decode_pairs` (rows = verify
                      request rows). Every MTP step records it.
     v4_spec_verify_mixed  the same verify forward, mixed steps only.
     v4_spec_step_mixed    the whole step, when it carries prompt rows (rows =
@@ -225,7 +226,8 @@ check. The file stops growing at `TRACE_MAX_BYTES` (64 MiB, about 1.1 million
 steps): the last line says so and one line on stdout says it once.
 
 MTP lines. Under MTP (``--mtp-speculative``) the model's own forward
-(`deepseek_v4_runner._forward_spec`) adds a second line for the step, written
+(`deepseek_v4_runner._forward_paged`, or `_verify_only_step` when every
+row verifies) adds a second line for the step, written
 before the step line above because the forward ends before the collect. It is
 an object, not an array, so a reader of step lines can skip it:
 
@@ -233,19 +235,28 @@ an object, not an array, so a reader of step lines can skip it:
              other_forward_ms, verify_forward_ms, forward_ms]}
 
 The header names these columns under ``mtp_columns``. ``t_ms`` is the start of
-``_forward_spec`` on the same clock. ``kind`` is "SV" (every row is a verify
+that call on the same clock. ``kind`` is "SV" (every row is a verify
 row), "SM" (verify rows and prompt rows) or "SS" (the decode half of a step
-split over two streams, ``TND_MTP_OVERLAP=1``). ``verify_rows`` counts verify
+split over two streams, `GenerationModelRunner._forward_overlap`). ``verify_rows`` counts verify
 requests. ``other_token_rows`` counts the token rows of the requests that are
 not verify rows: the prompt rows in "SM", the 1-token rows in "SS", 0 in "SV".
 ``other_forward_ms`` is the forward of those rows, ``verify_forward_ms`` the
-verify forward, and ``forward_ms`` the whole ``_forward_spec`` call. That call
+verify forward, and ``forward_ms`` the whole call. That call
 is the inner part of the step: the step line's ``step_ms`` also holds the input
 copies, sampling and the wait for the result. The three times are host clock
 readings taken when the kernels are enqueued; with ``TND_V4_SPEC_PROFILE=1``
 each waits for the device first. An MTP line is not counted as a step, and it
 uses the same byte budget, so a trace of MTP steps holds about half as many
-steps. A line
+steps. An MTP line is written only inside a served step, one that goes through
+``GenerationModelRunner._forward_routed`` (the road of ``forward`` and
+``forward_launch``, which write the step line; `StepProfile.served_step`). A step
+the runner builds by hand at load (the mixed-route price, the memory probe's
+walk and mixed steps) calls ``_forward_impl`` / ``_forward_overlap`` directly,
+writes no step line, and so writes no MTP line either: every MTP line has its
+step line, except in a step whose forward raised after the model wrote the MTP
+line (that step writes no step line). Load-time steps that do go through ``forward_launch`` (the KV-growth
+serving steps, the EP serve warm) write both lines, before a ``reset`` line. A
+line
 ``{"reset": true}`` marks `reset`, after which the startup probe's steps end. A
 file that cannot be opened or written ends the trace with one stdout line.
 
@@ -648,6 +659,11 @@ class StepProfile:
         self._trace_bytes = 0
         self._trace_steps = 0
         self._trace_off = False
+        # True only inside a served step's forward (`GenerationModelRunner._forward_routed`,
+        # the road of `forward` and `forward_launch`, set only while the trace is on).
+        # `trace_mtp_step` writes nothing outside one: a step built by hand at load
+        # writes no step line, so its MTP line would have no step to belong to.
+        self.served_step = False
         self._alloc_last: tuple | None = None
         self.device = DeviceSpans(self)
 
@@ -998,8 +1014,9 @@ class StepProfile:
         """Write one MTP line, ``{"mtp": [...]}`` with the columns
         `_TRACE_MTP_COLUMNS` (the module docstring, "MTP lines"). It is not a
         step: the step's own line counts it. Does nothing when
-        ``TND_STEP_TRACE`` is unset or the trace has stopped."""
-        if not self.trace_path or self._trace_off:
+        ``TND_STEP_TRACE`` is unset, the trace has stopped, or no served step is
+        open (`served_step`: a load-time dummy step writes no line)."""
+        if not self.trace_path or self._trace_off or not self.served_step:
             return
         self._trace_line(json.dumps(
             {"mtp": [self._t_ms(t0), kind, int(verify_rows), int(other_token_rows),

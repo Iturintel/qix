@@ -187,6 +187,40 @@ class PriceBatchTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             mr.price_batch(1000, 256, 1, bs, 16, 1000, 8, 9)         # C not a block multiple
 
+    def test_without_pairs_the_dict_is_the_old_code_s(self):
+        """MTP off: `price_batch` (now on `memory_probe._row_batch`) gives the dict of its
+        own code before the shared builder (b89f3b6b0), byte for byte."""
+        for args in ((1024, 256, 3, 128, 16, 1000, 8, 11), (512, 1280, 2, 128, 16, 1000, 4, 6),
+                     (4096, 4096, 1, 256, 40, 129280, 16, 17), (256, 256, 128, 256, 4, 7, 1, 129)):
+            same_dict(self, mr.price_batch(*args), _old_price_batch(*args))
+
+    def test_pairs_follow_the_assembler_layout(self):
+        """MTP pairs (csrc/core/batch_assembler.cpp `place_decode_rows`): two positions C and
+        C + 1 in the row's own block, both written, seq_len C + 2, sampled at the second, the
+        draft's token 0; the step's speculative keys as the bridge sends them, no spec_slots
+        (every row on the trash slot)."""
+        bs, C = 128, 1024
+        b = mr.price_batch(C, 256, 3, bs, 16, 1000, dec_base=8, pp_base=11, pairs=True)
+        self.assertEqual((b["num_reqs"], b["num_decodes"], b["num_prefills"]), (4, 3, 1))
+        self.assertEqual((b["num_tokens"], b["num_decode_tokens"], b["num_spec_rows"]),
+                         (6 + 256, 6, 3))
+        self.assertEqual(list(b["query_start_loc"][:4]), [0, 2, 4, 6])
+        for r in range(3):
+            self.assertEqual(list(b["positions"][2 * r:2 * r + 2]), [C, C + 1])
+            self.assertEqual(list(b["slot_mapping"][2 * r:2 * r + 2]),
+                             [(8 + r) * bs, (8 + r) * bs + 1])
+            self.assertEqual(int(b["token_ids"][2 * r + 1]), 0)
+        self.assertEqual(list(b["seq_lens"]), [C + 2] * 3 + [C])
+        self.assertEqual(list(b["sample_indices"]), [1, 3, 5, 261])
+        self.assertEqual(list(b["spec_k"]), [1, 1, 1, 0])
+        self.assertEqual(b["max_seq_len"], C + 2)
+        self.assertNotIn("spec_slots", b)
+        # the prompt part is the MTP-off one, shifted by the drafts
+        off = mr.price_batch(C, 256, 3, bs, 16, 1000, dec_base=8, pp_base=11)
+        self.assertEqual(list(b["positions"][6:]), list(off["positions"][3:]))
+        self.assertEqual(list(b["slot_mapping"][6:]), list(off["slot_mapping"][3:]))
+        self.assertTrue((b["block_table"] == off["block_table"]).all())
+
     def test_window_plane_table(self):
         """The plane table the engine would send: a plane for the block a row's window reads
         and the block of its last token, middle blocks of a long prompt -1 (the model's stage
@@ -220,6 +254,9 @@ class PriceBatchTest(unittest.TestCase):
         # the top decode point beside 4 fresh prompts: 124 rows within max_num_seqs 128
         self.assertEqual(mr.shape_rows(4096, 16384, 128, 128, 16512), (124, 4))
         self.assertEqual(mr.shape_rows(65536, 16384, 128, 128, 16512), (127, 1))
+        # MTP pairs: two tokens each, so 128 tokens of room beside the prompt hold 64 rows
+        self.assertEqual(mr.shape_rows(4096, 16384, 128, 128, 16512, 2), (64, 4))
+        self.assertEqual(mr.shape_rows(65536, 2048, 128, 128, 16512, 2), (127, 1))
         self.assertEqual(mr.blocks_needed(262144, 16384, 128, 128), 2048 + 128 + 128)
 
 
@@ -254,6 +291,86 @@ class RunnerRouteTest(unittest.TestCase):
         self.assertEqual(mixed_route_mode({"TND_MIXED_ROUTE": "Static"}), "static")
 
 
+    def test_the_prompt_size_of_a_pair_step_is_past_its_decode_tokens(self):
+        """Under MTP a decode row is two tokens: the price's prompt size is the step's tokens
+        past ``num_decode_tokens``, its decode size the rows (as `merges_mixed_step` counts)."""
+        seen = []
+        ch = MixedRouteChooser(make_table())
+        ch.choose = lambda p, d, ctx, sw: seen.append((p, d, ctx)) or "split"
+        from tnd import model_runner as MR
+        ns = types.SimpleNamespace(_mixed_mode="auto", _mixed_chooser=ch,
+                                   model=types.SimpleNamespace(merges_mixed_step=lambda b: False,
+                                                               mixed_route_free=lambda b: True))
+        ns._model_merges = lambda b: False
+        pairs = {"num_tokens": 64 + 1024, "num_decodes": 32, "num_decode_tokens": 64,
+                 "num_spec_rows": 32, "max_seq_len": 9000}
+        MR.GenerationModelRunner._mixed_route(ns, pairs)
+        MR.GenerationModelRunner._mixed_route(ns, {"num_tokens": 32 + 1024, "num_decodes": 32,
+                                                   "max_seq_len": 9000})
+        self.assertEqual(seen, [(1024, 32, 9000), (1024, 32, 9000)])
+
+
+def same_dict(test, a: dict, b: dict) -> None:
+    """Equal keys, and per key equal values: arrays of the same dtype and contents."""
+    test.assertEqual(sorted(a), sorted(b))
+    for k in a:
+        if isinstance(a[k], np.ndarray):
+            test.assertEqual(a[k].dtype, np.asarray(b[k]).dtype, k)
+            test.assertTrue(np.array_equal(a[k], b[k]), k)
+        else:
+            test.assertEqual(type(a[k]), type(b[k]), k)
+            test.assertEqual(a[k], b[k], k)
+
+
+def _old_price_batch(C, P, D, block_size, max_blocks_per_seq, vocab_size, dec_base, pp_base):
+    """`mixed_route.price_batch` at b89f3b6b0, verbatim but for its checks."""
+    bs = int(block_size)
+    C, P, D = int(C), int(P), int(D)
+    k_pre = C // bs
+    rows = []
+    for r in range(D):
+        rows.append((list(range(k_pre)) + [dec_base + r], C, 1))
+    if P <= C:
+        start = C - P
+        k0 = start // bs
+        rows.append((list(range(k0)) + list(range(pp_base, pp_base + P // bs)), start, P))
+    else:
+        nxt, left = pp_base, P
+        while left > 0:
+            n = min(C, left)
+            k = n // bs
+            rows.append((list(range(nxt, nxt + k)), 0, n))
+            nxt += k
+            left -= n
+    nr = len(rows)
+    T = sum(n for _, _, n in rows)
+    bt = np.zeros((nr, int(max_blocks_per_seq)), dtype=np.int32)
+    pos, slots, lens = [], [], []
+    for i, (blocks, p0, n) in enumerate(rows):
+        bt[i, :len(blocks)] = blocks
+        p = np.arange(p0, p0 + n, dtype=np.int64)
+        pos.append(p)
+        slots.append(bt[i, p // bs].astype(np.int64) * bs + p % bs)
+        lens.append(p0 + n)
+    qsl = np.zeros(nr + 1, dtype=np.int32)
+    qsl[1:] = np.cumsum([n for _, _, n in rows])
+    return {
+        "token_ids": ((np.arange(T, dtype=np.int64) * 7919 + 13) % max(1, int(vocab_size))
+                      ).astype(np.int32),
+        "positions": np.concatenate(pos).astype(np.int32),
+        "slot_mapping": np.concatenate(slots).astype(np.int32),
+        "block_table": bt,
+        "seq_lens": np.asarray(lens, dtype=np.int32),
+        "query_start_loc": qsl,
+        "sample_indices": (qsl[1:] - 1).astype(np.int32),
+        "req_ids": np.arange(nr, dtype=np.uint64),
+        "req_indices": np.arange(nr, dtype=np.int32),
+        "num_reqs": nr, "num_tokens": T,
+        "num_decodes": D, "num_prefills": nr - D,
+        "max_seq_len": int(max(lens)),
+    }
+
+
 class RouteTraceTest(unittest.TestCase):
     """`GenerationModelRunner._forward_routed` names a mixed step's route for the step trace
     (`forward_launch` puts it in the launch marks); any other step has none."""
@@ -270,6 +387,7 @@ class RouteTraceTest(unittest.TestCase):
             _forward_impl=lambda b, sp, o, materialize: calls.append("whole") or {})
         r._model_merges = lambda b: MR.GenerationModelRunner._model_merges(r, b)
         r._mixed_route = lambda b: MR.GenerationModelRunner._mixed_route(r, b)
+        r._verify_rows_allow_split = lambda b: True        # no verify rows in these steps
 
         def fr(b):
             return MR.GenerationModelRunner._forward_routed(r, b, None, None, materialize=False)

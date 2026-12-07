@@ -8,8 +8,8 @@ pinned memory with ``non_blocking=True`` instead; the copy stays on the same
 stream at the same point, and only the host wait goes.
 
 THE CHANGE THIS PINS (non-blocking MTP index copies,
-step 1). Ten index copies in `deepseek_v4_runner.py` (`_forward_spec`, and the
-merged MTP step's `_region_spec`, `_live_rows`, `_fill_drafts`,
+step 1). The index copies in `deepseek_v4_runner.py` (`_pairs_into`, through
+`_host_ints`, and the merged MTP step's `_region_spec`, `_live_rows`, `_fill_drafts`,
 `_decode_region_tail`, `_seed_segments`) go through `_to_device`, and
 `CUDAGraphRunner._populate_spec_slots` pins its slots and copies non-blocking.
 
@@ -49,7 +49,8 @@ from tnd.models import deepseek_v4_runner as v4  # noqa: E402
 from tnd.models.deepseek_v4_attention import _to_device  # noqa: E402
 
 # function -> how many index copies it makes, each one a `_to_device(` call
-SITES = {"_forward_spec": 3, "_region_spec": 1, "_live_rows": 1, "_fill_drafts": 2,
+SITES = {"_pairs_into": 0, "_region_spec": 1,
+         "_live_rows": 1, "_fill_drafts": 2,
          "_decode_region_tail": 2, "_seed_segments": 1}
 # torch.tensor( or torch.as_tensor( ... device= inside the same call
 _DEVICE_TENSOR = re.compile(r"torch\.(?:tensor|as_tensor)\((?:[^()]|\([^()]*\))*device=")
@@ -85,24 +86,29 @@ class SourceGuardTest(unittest.TestCase):
         self.assertRegex(code, r"\.copy_\([^()]*non_blocking=True\)")
 
 
-class SplitStepRouteTest(unittest.TestCase):
-    """`_forward_spec`: the three index lists, their values and int64 dtype."""
+@mock.patch.dict(os.environ, {"TND_V4_RAGGED": "0"})
+class PairsRouteTest(unittest.TestCase):
+    """`_pairs_into`: its two index lists go through `_host_ints` (`_to_device`),
+    with their values. The step has a prompt beside a verify row, so it pins the
+    per-kind road with the ragged forward off (by default the step goes ragged)."""
 
-    def test_rows_sub_last_and_verify_rows_go_through_to_device(self):
+    def test_flat_rows_and_pair_rows_go_through_host_ints(self):
         import test_v4_mtp_spec_logits_last_row as last_row
         import test_v4_spec_sub_batch_host_rows as sub
         rows = last_row.step_rows()      # A verify (2), D (1), B chunk (3), C prompt (24)
-        rec = _Recorder()
-        with mock.patch.object(v4, "_to_device", rec):
+        calls, real = [], v4._host_ints
+
+        def rec(values, dev):
+            calls.append((sys._getframe(1).f_code.co_name, list(values)))
+            return real(values, dev)
+        with mock.patch.object(v4, "_host_ints", rec):
             sub.step(copy.deepcopy(sub.fixture()["base"]), rows)
-        mine = [(v, d, t) for c, v, d, t in rec.calls if c == "_forward_spec"]
-        self.assertEqual([([1, 2, 3], torch.int64, "cpu"),          # rows_t: the others
-                          ([0, 3, 27], torch.int64, "cpu"),         # sub_last
-                          ([0], torch.int64, "cpu")], mine)         # rows_v: verify rows
+        self.assertEqual([[0, 1], [0]],                   # A's two flat rows, A's step row
+                         [v for c, v in calls if c == "_pairs_into"])
 
 
 class MergedStepRouteTest(unittest.TestCase):
-    """The merged MTP step (`TND_V4_MTP_RAGGED=1`): every index goes through
+    """The ragged MTP step (`TND_V4_RAGGED=1`): every index goes through
     `_to_device` as a CPU int64 tensor."""
 
     def test_merged_step_indices_go_through_to_device(self):

@@ -131,6 +131,35 @@ def gate_scores_bf16(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 _A2A_EMPTY_SLOT = -1
 
 
+def expert_arm(se, device) -> tuple:
+    """``(arm, why)``: how a layer's experts take the rows an EP exchange delivered.
+
+    * ``"mxfp8"``: the stacks ``se`` hold the trtllm or interleave64 layout, the GPU is in the
+      sm_100 family and FlashInfer's `mxfp8_quantize` runs here: MXFP8 travels into
+      `V4StackedExperts.forward_fi_local`.
+    * ``"bf16"``: any other GPU (sm_120, Hopper), or the halves layout on any GPU: BF16
+      travels into the stacks' own forward.
+    * ``"refused"``: a fused layout on the sm_100 family whose `mxfp8_quantize` probe failed;
+      ``why`` is the probe's reason. No kernel here reads that layout without MXFP8 input.
+
+    Runs the probe, so it must not run inside a CUDA-graph capture."""
+    from tnd.kernels import sm100_family
+    layout = bool(getattr(se, "trtllm_layout", False) or getattr(se, "w13_interleave64", False))
+    if not layout or device.type != "cuda":
+        return "bf16", ""
+    if not sm100_family(device.index if device.index is not None else torch.cuda.current_device()):
+        return "bf16", ""
+    from tnd.flashinfer_toolchain import mxfp8_quantize_usable
+    ok, why = mxfp8_quantize_usable()
+    return ("mxfp8", "") if ok else ("refused", why)
+
+
+def a2a_mxfp8_refusal(why: str) -> str:
+    """The error of the ``"refused"`` arm (`expert_arm`)."""
+    return (f"TND_EP_A2A=flashinfer quantises with FlashInfer's mxfp8_quantize, which cannot "
+            f"run here ({why}); unset TND_EP_A2A")
+
+
 def ep_pad_dispatch_rows(xf: torch.Tensor, indices: torch.Tensor,
                          weights: torch.Tensor, rows: int, n_experts: int):
     """Pad one EP dispatch to ``rows`` tokens with inert rows.
@@ -680,14 +709,15 @@ class V4MoE(nn.Module):
         rank sends only its real tokens, and slots no token filled reach the
         kernel with an id outside this rank's range.
 
-        The tokens are quantised with FlashInfer's `mxfp8_quantize`, so the exchange
-        refuses with the reason when that kernel has no image for this GPU
-        (`tnd.flashinfer_toolchain.mxfp8_quantize_usable`)."""
-        from tnd.flashinfer_toolchain import mxfp8_quantize_usable
-        usable, why = mxfp8_quantize_usable()
-        if not usable:
-            raise RuntimeError(f"TND_EP_A2A=flashinfer quantises with FlashInfer's mxfp8_quantize, "
-                               f"which cannot run here ({why}); unset TND_EP_A2A")
+        Which arm runs is `_deepep_fi_local`, decided once at attach and agreed by every
+        rank (`tnd._ep_runner.agree_a2a_arm`): MXFP8 here where the stacks hold a fused
+        layout on the sm_100 family and FlashInfer's `mxfp8_quantize` runs; BF16 and the
+        stacks' own forward everywhere else (`_forward_a2a_bf16`: sm_120, Hopper, and the
+        halves layout on any GPU). A fused layout on the sm_100 family whose
+        `mxfp8_quantize` probe failed is refused with the probe's reason
+        (`a2a_mxfp8_refusal`)."""
+        if not self._deepep_fi_local(xf.device):
+            return self._forward_a2a_bf16(a2a, xf, indices, weights)
         from flashinfer import mxfp8_quantize
         n, dim, k = int(xf.shape[0]), self.dim, int(indices.shape[1])
         rows = int(self._ep_pad_rows) if self._ep_pad_rows is not None else n
@@ -727,27 +757,105 @@ class V4MoE(nn.Module):
         _LEDGER.closed(self)
         return y[:n].float()
 
+    def _forward_a2a_bf16(self, a2a, xf: torch.Tensor, indices: torch.Tensor,
+                          weights: torch.Tensor) -> torch.Tensor:
+        """`_forward_a2a` for experts that take BF16 input: the stacked experts' own
+        forward (`V4StackedExperts.forward`), which picks its kernel as the one-GPU path
+        does (on sm_120: the pair-GEMV below 32 pairs, the tile above). Same exchange,
+        same row bound, same combine; three things differ:
+
+        * BF16 travels, not MXFP8 + scales. FlashInfer sizes the workspace for BF16
+          hidden states (`MoeAlltoAll.get_moe_workspace_size_per_rank`), so it fits.
+        * Each received slot's GLOBAL id becomes this rank's LOCAL id. A slot of another
+          rank, or a row no token filled (id `_A2A_EMPTY_SLOT`), gets the sentinel id
+          ``n_routed_local`` and weight 0. Every route gives exactly 0 for an id >= E
+          (GEMV: a select after the dot product; tile: the pair is never written into the
+          zeroed output; mx4: bin E is dropped), so the stale activations of an unfilled
+          row never reach the output.
+        * The forward returns this rank's weighted sum in fp32; it is rounded to BF16
+          into the combine workspace, as the fused kernels write it.
+
+        Each expert sees the same BF16 row the one-GPU path gives it, so the products
+        are the one-GPU path's; the sum differs by the BF16 rounding of each rank's
+        share and the order of the combine.
+
+        Each rank runs ``world`` forwards of ``rows`` rows, filled or not, so the peak
+        expert memory is one slab's whatever the world size, while the time and the
+        FlashInfer workspace grow with it."""
+        arm = getattr(self, "_a2a_arm_cached", None)
+        if arm is not None and arm[0] == "refused":
+            raise RuntimeError(a2a_mxfp8_refusal(arm[1]))
+        n, dim, k = int(xf.shape[0]), self.dim, int(indices.shape[1])
+        rows = int(self._ep_pad_rows) if self._ep_pad_rows is not None else n
+        if n > rows:
+            raise RuntimeError(
+                f"EP lockstep: a forward exchanged {n} tokens but the group agreed "
+                f"T_group={rows} for this step")
+        x = xf.to(torch.bfloat16).contiguous()
+        ids = indices.to(torch.int32).contiguous()
+        wts = weights.to(torch.float32).contiguous()
+        _LEDGER.opened(self)
+        rx, rids, rw = a2a.dispatch(ids, [x, ids, wts], rows,
+                                    invalid_token_expert_id=_A2A_EMPTY_SLOT,
+                                    expert_id_payload_index=1)
+        world, slab = int(rx.shape[0]), int(rx.shape[1])      # [world, rows, dim]
+        try:
+            local = rids.reshape(world, slab, k) - self.ep_expert_offset
+            mine = (local >= 0) & (local < self.n_routed_local)
+            lids = torch.where(mine, local, torch.full_like(local, self.n_routed_local))
+            lw = rw.reshape(world, slab, k)
+            lw = torch.where(mine, lw, torch.zeros_like(lw))
+            out = a2a.get_combine_payload_tensor_in_workspace(rows, dim, torch.bfloat16)
+            out = out.view(world, slab, dim)
+            # One call per source rank's slab of ``rows`` rows: the shape a one-GPU forward of
+            # ``rows`` tokens has. One call over all world x rows rows held world times the
+            # forward's fp32 intermediates at once: on 2x RTX PRO 6000 (golem-v4, 2026-12-04)
+            # the EP prefill graphs took 51.09 GiB and the KV pool kept 1 block; per slab the
+            # same capture took 25.85 GiB and the pool 259,328 blocks.
+            for s in range(world):
+                out[s].copy_(self.experts_stacked(rx[s].reshape(slab, dim), lids[s], lw[s]))
+        except Exception:
+            a2a._state.phase = "idle"          # as in `_forward_a2a`
+            raise
+        y = a2a.combine(out, rows, payload_in_workspace=True)
+        _LEDGER.closed(self)
+        return y[:n].float()
+
     def _deepep_fi_local(self, device) -> bool:
         """Whether received rows go to `V4StackedExperts.forward_fi_local` (Blackwell: the trtllm
         or interleave64 layout, MXFP8 input, GLOBAL ids) rather than the stacked experts' own
-        forward (Hopper's mx4 route, LOCAL ids, the empty-slot sentinel id >= E).
+        forward (Hopper's mx4 route, sm_120's tile, LOCAL ids, the empty-slot sentinel id >= E).
+        Both exchanges ask it: DeepEP (`_forward_deepep`) and FlashInfer's all-to-all
+        (`_forward_a2a`).
 
         "Blackwell" here is the sm_100 family (B200, B300), not "major >= 10": both layouts
         are read only by FlashInfer kernels built for capability 10.x, and an sm_120 GPU
-        (RTX 50-series, RTX PRO 6000) has none of them."""
-        cached = getattr(self, "_deepep_fi_local_cached", None)
-        if cached is None:
-            from tnd.kernels import sm100_family
-            se = self.experts_stacked
-            layout = bool(getattr(se, "trtllm_layout", False) or getattr(se, "w13_interleave64", False))
-            blackwell = device.type == "cuda" and sm100_family(
-                device.index if device.index is not None else torch.cuda.current_device())
-            if layout and blackwell:
-                # MXFP8 on the wire needs FlashInfer's mxfp8_quantize to run on this GPU.
-                from tnd.flashinfer_toolchain import mxfp8_quantize_usable
-                blackwell = mxfp8_quantize_usable()[0]
-            cached = self._deepep_fi_local_cached = layout and blackwell
-        return cached
+        (RTX 50-series, RTX PRO 6000) has none of them.
+
+        Decided once per layer (`expert_arm`) and kept. Under the all-to-all the attach
+        decides it and the ranks agree it (`tnd._ep_runner.agree_a2a_arm`); nothing later
+        overwrites it. A first call inside a CUDA-graph capture raises: there the
+        `mxfp8_quantize` probe answers "not decided", and keeping that answer as BF16 would
+        fix the wrong arm for good."""
+        arm = getattr(self, "_a2a_arm_cached", None)
+        if arm is None:
+            if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "V4MoE: the expert arm of the EP exchange must be decided before a CUDA-graph "
+                    "capture (the attach decides it); inside a capture the mxfp8_quantize probe "
+                    "cannot run")
+            arm = V4MoE._set_a2a_arm(self, *expert_arm(self.experts_stacked, device))
+        return arm[0] == "mxfp8"
+
+    def _decide_a2a_arm(self, device) -> tuple:
+        """This layer's `expert_arm`, computed now, not kept."""
+        return expert_arm(self.experts_stacked, device)
+
+    def _set_a2a_arm(self, arm: str, why: str = "") -> tuple:
+        """Keep the arm ``(arm, why)`` for this layer: the attach's agreed value, or the
+        first eager decision. Returns it."""
+        self._a2a_arm_cached = (arm, why)
+        return self._a2a_arm_cached
 
     def _forward_deepep(self, buf, xf: torch.Tensor, indices: torch.Tensor,
                         weights: torch.Tensor) -> torch.Tensor:

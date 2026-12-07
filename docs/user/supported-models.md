@@ -39,6 +39,10 @@ Notes:
 - gpt-oss's MXFP4 expert GEMM is built for sm_90 only, so gpt-oss runs on H100 and H200.
 - `KimiK25ForConditionalGeneration` is a multimodal wrapper. qix loads its text tower and drops
   the vision tower; the server reads only text parts of a message.
+- The qix entry proposed for Hugging Face model pages
+  (`deploy/huggingface/` in the repository) shows its button on exactly the
+  architectures in this table. A change to this table changes its `QIX_ARCHITECTURES` list too;
+  `tests/test_package_hf_local_app.py` fails until they agree.
 
 ### Weight formats
 

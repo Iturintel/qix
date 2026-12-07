@@ -64,7 +64,7 @@ class _Rank:
     """The parts of a GenerationModelRunner the warm reads. ``forward_launch`` records what
     the step makes this rank exchange."""
 
-    def __init__(self, exchange, blocks, rows):
+    def __init__(self, exchange, blocks, rows, mtp=False):
         self.device = "cpu"
         self._exchange = exchange
         self._ep_dispatcher = object()
@@ -78,22 +78,26 @@ class _Rank:
         self._kvb = types.SimpleNamespace(block_size=BS)
         self.max_blocks_per_seq = MBPS
         self.plans = []
-        self.model = types.SimpleNamespace(lockstep_route_static_tokens=lambda: 4096,
-                                           set_ep_lockstep=self.plans.append)
+        # MTP with pad mode: the model's predicate holds and no route is priced
+        # (`lockstep_route_static_tokens` is None under MTP)
+        self.model = types.SimpleNamespace(
+            lockstep_route_static_tokens=(lambda: None) if mtp else (lambda: 4096),
+            set_ep_lockstep=self.plans.append, mtp_skips_load_decode_graphs=lambda: mtp)
+        self.mtp = mtp
         self.seen = []
 
     def forward_launch(self, batch, params, out, slot):
-        self.seen.append(ew.exchange_signature(batch))
+        self.seen.append(ew.exchange_signature(batch, mtp_bound=DECODES if self.mtp else None))
 
     def forward_collect(self, slot):
         pass
 
 
-def _warm_on(world, inputs, monkeypatch):
+def _warm_on(world, inputs, monkeypatch, mtp=False):
     """Run the real `_warm_serve_steps_ep` on ``world`` simulated ranks; their `_Rank`s."""
     monkeypatch.setattr(la, "runner_exchange", lambda r: r._exchange)
     group = _Group(world)
-    ranks = [_Rank(group.exchange_for(r), *inputs[r]) for r in range(world)]
+    ranks = [_Rank(group.exchange_for(r), *inputs[r], mtp=mtp) for r in range(world)]
     errs = [None] * world
 
     def body(r):
@@ -146,6 +150,38 @@ def test_the_warm_builds_every_served_step_class_on_both_routes():
             real = int((np.asarray(b["req_indices"])[: int(b["num_reqs"])] >= 0).sum())
             assert real == DECODES, real
             assert int(b["num_reqs"]) > DECODES
+
+
+def test_under_mtp_every_warm_step_is_an_mtp_convoy_step_of_pairs(monkeypatch):
+    """Item 8 of the last E3b piece of. With MTP pad mode
+    (the model's predicate, `GenerationModelRunner._serves_pairs`) the warm builds every
+    decode row as a pair (`memory_probe._row_batch(pairs=True)`, ``spec_k`` 1, two
+    positions), every step is prompt-class in its agreement (no decode-shaped round: a
+    peer's decode is a peer's pairs, this rank idle, prompt-shaped pads), and every rank
+    makes the same exchanges: one forward, the main layers at T_group and the MTP FFN at
+    ``W_mtp = min(T_group, max_num_seqs)``. With MTP off the steps are what they were."""
+    steps = ew.ep_warm_steps(64, DECODES, BS, MBPS, VOCAB, 64 + 2 * DECODES, 280, 192,
+                             pairs=True)
+    assert {c for _, c, _ in steps} == set(ew.SERVED_STEP_CLASSES)
+    for label, _, b in steps:
+        plan = plan_from_batch(b)
+        assert plan.has_prefill, label
+        dec, qsl = int(b["num_decodes"]), np.asarray(b["query_start_loc"])
+        assert all(qsl[i + 1] - qsl[i] == 2 for i in range(dec)), label
+        if dec:
+            assert list(np.asarray(b["spec_k"])[:dec]) == [1] * dec, label
+            assert len(b["spec_k"]) == int(b["num_reqs"]), label
+        assert ew.exchange_signature(b, mtp_bound=DECODES)[-1] == min(plan.tokens, DECODES)
+    idle = [b for _, c, b in steps if c == "peer_decode_pads"][0]
+    assert int(idle["num_decodes"]) == 0 and int(idle["num_tokens"]) == 2 * DECODES
+    off = ew.ep_warm_steps(64, DECODES, BS, MBPS, VOCAB, 64 + DECODES, 280, 192, routes=ROUTES)
+    again = ew.ep_warm_steps(64, DECODES, BS, MBPS, VOCAB, 64 + DECODES, 280, 192,
+                             routes=ROUTES, pairs=False)
+    assert [(lbl, c) for lbl, c, _ in off] == [(lbl, c) for lbl, c, _ in again]
+    assert all("spec_k" not in b for _, _, b in off)
+    ranks = _warm_on(2, [(300, 64), (280, 64)], monkeypatch, mtp=True)
+    assert ranks[0].seen == ranks[1].seen and len(ranks[0].seen) >= 10
+    assert all(sig[1] and sig[2] == "one forward" for sig in ranks[0].seen)
 
 
 # ---- a fake JIT, keyed as the failing run's kernels were ------------------------------------

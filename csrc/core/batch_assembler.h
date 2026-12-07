@@ -182,8 +182,9 @@ public:
         // Token rows of the decode region: query_start_loc[num_decodes]. Equals
         // num_decodes while every decode row holds one token.
         int32_t num_decode_tokens = 0;
-        // Rows of the decode region with spec_k > 0 (verify rows). They are
-        // the last num_spec_rows rows of the decode region.
+        // Decode rows of more than one token: the verify rows (spec_k > 0)
+        // and, under set_pad_decode_rows, the padded rows. They are the last
+        // num_spec_rows rows of the decode region.
         int32_t num_spec_rows = 0;
         int32_t num_embed_reqs;     // count for the embed_* arrays
         // The largest position count any row can reach on the device:
@@ -252,7 +253,10 @@ public:
     // always has room for its pads:
     //   * decode-shaped pads fill the batch to exactly T_group rows (every row
     //     of a decode-only step is one token), and T_group there is a capture
-    //     bucket, which convoy_config_from_env caps at max_num_seqs. A
+    //     bucket no larger than max_num_seqs: convoy_config_from_env always
+    //     keeps max_num_seqs in the list, and a decode-only round's t_max is at
+    //     most max_num_seqs (under speculation the list may go past it, up to
+    //     convoy_bucket_cap, for rounds of verify rows, which are prefill-class). A
     //     decode-shaped batch past max_num_seqs rows throws: the decode graphs
     //     hold max_num_seqs rows;
     //   * prefill-shaped pads take pad_rows(deficit, true, ...) rows on top of
@@ -295,6 +299,15 @@ public:
     // Per-row arrays a caller sizes for one batch (the serve loop's outputs,
     // is_pad_req_id's bound) use this, not max_num_seqs.
     int32_t max_rows() const { return max_rows_; }
+
+    // DeepSeek-V4 MTP (K = 1): a 1-token decode row gets a dead second position
+    // (token 0, slot -1, ring slot -1, position 0: a CUDA-graph dummy's), so
+    // every decode row has two. seq_len and spec_k stay; it samples its first
+    // position. On an EP convoy batch (pad_to_tokens > 0) too: the padded rows
+    // come first in the decode region and the convoy's own pad rows after every
+    // real row; the rank's report counts the dead positions in T_r
+    // (csrc/server/ep_row_shape.h). Off by default.
+    void set_pad_decode_rows(bool on) { pad_decode_rows_ = on; }
 
     // Alternate between two buffer sets (async serve loop). Allocates the
     // second set on first use. Off by default: one set, the original layout.
@@ -341,6 +354,7 @@ private:
     int32_t max_num_tokens_;
     int32_t block_size_;
     int32_t max_rows_;      // max_rows(): max_num_seqs + max_prefill_pad_rows()
+    bool pad_decode_rows_ = false;  // see set_pad_decode_rows
     int32_t vocab_size_;
     int32_t bitmask_size_;  // (vocab_size + 31) / 32
     int32_t block_shift_;   // log2(block_size) for fast division

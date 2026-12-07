@@ -9,18 +9,24 @@ rows, and `num_decodes` counts the verify rows. DeepSeek-V4 opts in to that
 layout (`handles_spec_verify`), so it receives the new counts as they are.
 
 WHAT V4 READS. `V4ForCausalLM.forward` uses `num_decodes` and `num_prefills`
-only for its pure-decode shortcut (`num_prefills == 0 and num_decodes == T`).
-A verify row has two tokens, so with any verify row `num_decodes < T` and the
-shortcut is skipped under both labels. The step then goes to `_forward_spec`
-by the verify mask, which picks verify rows by index and runs every other row
-through `_forward_paged` by its own `query_start_loc`.
+only for its decode-only shortcut: every row one token (`num_prefills == 0
+and num_decodes == T`), or under MTP every row a verify row (`num_prefills ==
+0 and T == 2 * num_decodes`, `_decode_only_width`). With the new labels an
+all-verify step takes that shortcut (`_verify_only_step`); with the old ones
+(`num_decodes = 0`) it does not. Every other step goes to
+`_forward_paged` under both labels. By default that is one ragged forward over
+every row (`_forward_ragged`, then `_ragged_spec_rows` for the verify rows). With
+`TND_V4_RAGGED=0` it is the per-kind road: every other row by the step's
+`query_start_loc`, then the verify rows, picked by the mask, through
+`_pairs_into`.
 
 THE TEST. Each step runs twice from identical model state: once with the old
 layout and counts (verify rows in the prefill region, in schedule order among
-the prompt rows) and once with the new ones. Per request, the logits must be
-identical, the drafts the step verified (`take_spec_drafts`) identical, and
+the prompt rows) and once with the new ones. Per request, the logits the step
+writes must be equal (up to the fp32 summation order of the ragged forward,
+`_same_logits`), the drafts the step verified (`take_spec_drafts`) identical, and
 the stored drafts (`_spec_draft`) and reject flags (`_spec_reject`) identical.
-One more verify step on each copy must also give identical logits, which
+One more verify step on each copy must also give equal logits, which
 catches any difference in the compressor shadows or arenas the first step
 left. Three steps: (a) verify rows only; (b) verify rows and a prompt row;
 (c) a plain 1-token decode row, a verify row and a prompt row.
@@ -123,6 +129,27 @@ def _counts(rows, verify_is_decode):
     return one_token, len(rows) - one_token
 
 
+def _written(logits, is_verify):
+    """The rows of one request's logits the forward writes: both rows of a verify row,
+    the last row of any other row (`a4_fixup_util.flat_rows` states the same rule). The
+    other rows of the ``[T, vocab]`` result are never written and hold whatever the
+    buffer held."""
+    return logits if is_verify else logits[-1:]
+
+
+LABEL_ATOL = 1e-6    # measured maximum 3.6e-7, see `_same_logits`
+
+
+def _same_logits(got_old, got_new, what):
+    """Equal up to fp32 summation order. A mixed step takes the ragged forward under
+    both labels (`TND_V4_RAGGED`, default on), and the two layouts order its segments
+    differently (the prompt before or after the verify row). A row's result from the
+    CPU fp32 GEMM depends on its position among the rows, so step (c) moves by 3.0e-7
+    and its next step by 3.6e-7 (CPU, 2026-12-02; steps (a) and (b) and every step
+    with `TND_V4_RAGGED=0` measure 0.0). `LABEL_ATOL` is about 3x that."""
+    torch.testing.assert_close(got_old, got_new, rtol=0, atol=LABEL_ATOL, msg=what)
+
+
 class VerifyRowLabelTest(unittest.TestCase):
 
     def _run_both(self, old_rows, new_rows):
@@ -136,8 +163,11 @@ class VerifyRowLabelTest(unittest.TestCase):
             drafts = [int(d) for d in m.take_spec_drafts()]
             results.append((m, logits, drafts))
         (m_old, lo_old, d_old), (m_new, lo_new, d_new) = results
+        verifying = {r[0] for r in new_rows if r[3]}
         for name in lo_old:
-            self.assertTrue(torch.equal(lo_old[name], lo_new[name]), f"logits of {name}")
+            got_old = _written(lo_old[name], name in verifying)
+            got_new = _written(lo_new[name], name in verifying)
+            _same_logits(got_old, got_new, f"logits of {name}")
         self.assertEqual(d_old, d_new, "verified drafts")
         self.assertTrue(torch.equal(m_old._spec_draft, m_new._spec_draft), "stored drafts")
         self.assertTrue(torch.equal(m_old._spec_reject, m_new._spec_reject), "reject flags")
@@ -152,8 +182,7 @@ class VerifyRowLabelTest(unittest.TestCase):
         after_old = _call(m_old, nxt, len(nxt), 0)
         after_new = _call(m_new, nxt, len(nxt), 0)
         for name in after_old:
-            self.assertTrue(torch.equal(after_old[name], after_new[name]),
-                            f"next-step logits of {name}")
+            _same_logits(after_old[name], after_new[name], f"next-step logits of {name}")
 
     def test_a_verify_only_step(self):
         rows = [verify_row("A"), verify_row("D")]

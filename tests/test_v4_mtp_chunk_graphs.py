@@ -31,7 +31,7 @@ padded replays.
   * a row cut into two pieces (`_replay_context_row`): every piece writes the
     MTP block's cache; a piece that is not last is fed the real next token;
     only the last piece's draft is stored;
-  * a later chunk beside a verify row (through `_forward_spec`);
+  * a later chunk beside a verify row (one `_forward_paged`, the verify row through `_pairs_into`);
   * the capture form with MTP makes no device-to-host read and no Python-scalar
     index-put; GRAPH_HITS records a replayed later chunk as a hit.
 
@@ -191,8 +191,8 @@ class LaterChunkGraphTest(unittest.TestCase):
         with _fused_feed([]):
             eager, cand = pair([[(0, p0, 0)], [(1, p1[:72], 0)]])
             tok = int(G.step(copy.deepcopy(eager), [(0, [p0[-1]], 39)])[0].argmax())
-            with mock.patch.object(R.V4ForCausalLM, "_forward_spec", autospec=True,
-                                   side_effect=R.V4ForCausalLM._forward_spec) as fs:
+            with mock.patch.object(R.V4ForCausalLM, "_pairs_into", autospec=True,
+                                   side_effect=R.V4ForCausalLM._pairs_into) as fs:
                 self._same(eager, cand, [(0, [tok, 0], 40), (1, p1[72:136], 72)], verify=(0,))
             self.assertEqual(2, fs.call_count)
             self.assertEqual(1, cand._chunk_graphs.replays)

@@ -66,6 +66,10 @@ class PlannerLoadCapture(unittest.TestCase):
         self.assertEqual(fams["chunk context 1024"], [128, 256])
         self.assertEqual(fams["decode lane width 128"], [1, 4])
         self.assertEqual(fams["decode lane width 256"], [1, 2, 4])
+        # V4's own decode family under the limit (no "decode graphs" family exists for V4)
+        self.assertEqual(fams["decode lane width none (no selection)"], [1, 2, 4])
+        self.assertNotIn("decode graphs", fams)
+        self.assertEqual(fams["_plan_select_2"][None][1], [2], "the non-selecting lane replays its own 2-row graph")
         self.assertEqual(x["select_failed"], [(2, 128)])
         self.assertNotIn((2, 128), x["select_keys"])
         # the planner covers the failed sizes with the recordings that captured
@@ -84,8 +88,8 @@ class PlannerLoadCapture(unittest.TestCase):
         fams = x["families"]
         for C in (512, 1024):
             self.assertEqual(fams[f"chunk context {C}"], [128])
-        for w in (128, 256):
-            self.assertEqual(fams[f"decode lane width {w}"], [1, 2])
+        for w, name in ((128, "128"), (256, "256"), (None, "none (no selection)")):
+            self.assertEqual(fams[f"decode lane width {name}"], [1, 2])
             route, rows = fams["_plan_select_4"][w]
             self.assertEqual((route, rows), (1, [2, 2]), "4 rows replay as 2 + 2, not eager")
         self.assertIn("refused for room 4 (needs 1024.00 GiB, room 0.00 GiB)", x["log"])
@@ -108,7 +112,7 @@ class PlannerLoadCapture(unittest.TestCase):
         self.assertIn("the KV pool holds 400 now", x["log"])
         got = fams["chunk context 512"]
         self.assertTrue(got and got == sorted(got) and set(got) <= {128, 256}, got)
-        for w in (128, 256):                 # decode-like: every size records
+        for w in ("128", "256", "none (no selection)"):    # decode-like: every size records
             self.assertEqual(fams[f"decode lane width {w}"], [1, 2, 4])
         self.assertEqual(x["poison"], [])
         self._same_as_eager(x)

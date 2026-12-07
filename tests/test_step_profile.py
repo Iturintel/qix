@@ -926,10 +926,17 @@ class TheStepTrace(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "trace.json")
             p = self._profile(path)
-            # one MTP step: the forward's line comes first, then the step's own
+            # outside a served step (a load-time dummy step): no line
+            p.trace_mtp_step(0.5, "SS", 8, 0, 0.0, 1.0, 1.0)
+            # one MTP step: the forward's line comes first, then the step's own; the
+            # runner opens the served step around the forward (`_forward_routed`)
+            p.served_step = True
             p.trace_mtp_step(1.0, "SM", 30, 4096, 12.3456, 7.8911, 20.5)
+            p.served_step = False
             self._step(p, 0, (1, 4096, 40960))
+            p.served_step = True
             p.trace_mtp_step(2.0, "SV", 30, 0, 0.0, 7.5, 7.6)
+            p.served_step = False
             self._step(p, 1)
             with redirect_stdout(io.StringIO()):
                 p.flush()
@@ -950,6 +957,7 @@ class TheStepTrace(unittest.TestCase):
 
             # unset: nothing is written
             u = self._profile("")
+            u.served_step = True
             u.trace_mtp_step(1.0, "SV", 1, 0, 0.0, 1.0, 1.0)
             self.assertIsNone(u._trace_f)
 

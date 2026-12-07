@@ -119,7 +119,8 @@ def _lanes(cols, limit=2051, ratio=4):
                               _indexed_ratio=lambda: ratio)
     # perf/mtp moved the width arithmetic into `_select_lane_widths` (verify graphs share it)
     m._select_lane_widths = lambda c, b: R.V4ForCausalLM._select_lane_widths(m, c, b)
-    return sorted({w for _, w in R.V4ForCausalLM.select_graph_keys(m, cols, BS)})
+    # the selecting widths only: None is the non-selecting lane
+    return sorted({w for _, w in R.V4ForCausalLM.select_graph_keys(m, cols, BS) if w is not None})
 
 
 class SelectPricePositionTest(unittest.TestCase):

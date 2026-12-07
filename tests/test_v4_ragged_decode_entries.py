@@ -74,6 +74,47 @@ class CompactDecodeEntries(unittest.TestCase):
         moved = [segs[1], segs[0]]
         self.assertIs(A.compact_decode_entries(moved, off, flat, sel, ent_flat, dec)[0], flat)
 
+    def test_verify_rows_compact_per_row_and_a_two_row_chunk_does_not(self):
+        """Decode-region segments named by ``dec_segs``: two 1-token rows, then two MTP
+        verify rows of two rows each (both rows of a pair select DIFFERENT entries), then
+        a 64-row prompt and a 2-row later chunk that is not in ``dec_segs``. Every decode
+        ROW keeps its own top-k span (6 rows), the prompt and the 2-row chunk keep all
+        their entries, and every row reads the same flat ids in the same order."""
+        g = torch.Generator().manual_seed(3)
+        k = 64
+        rows_of = [1, 1, 2, 2, 64, 2]
+        n = [4000, 5000, 6000, 7000, 300, 200]
+        segs, lo = [], 0
+        for r in rows_of:
+            segs.append((lo, lo + r, 1000))
+            lo += r
+        off, acc = [], 0
+        for x in n:
+            off.append(acc)
+            acc += x
+        flat = torch.randperm(10 * acc, generator=g)[:acc].long()
+        sel = torch.full((lo, k), -1, dtype=torch.long)
+        for i, (a, b_) in enumerate((s_[0], s_[1]) for s_ in segs):
+            for t in range(a, b_):
+                m = min(k, n[i])
+                sel[t, :m] = off[i] + torch.randperm(n[i], generator=g)[:m]
+        ent_flat = torch.where(sel >= 0, flat[sel.clamp(min=0)], torch.full_like(sel, -1))
+        dec_segs = [0, 1, 2, 3]
+        dec_rows = torch.arange(6)
+        self.assertFalse(torch.equal(sel[2], sel[3]), "a pair's rows select the same entries")
+        flat2, sel2 = A.compact_decode_entries(segs, off, flat, sel, ent_flat, dec_rows,
+                                               dec_segs)
+        self.assertEqual(flat2.numel(), 300 + 200 + 6 * k)
+        ok = sel >= 0
+        self.assertTrue(torch.equal(sel2 >= 0, ok))
+        self.assertTrue(torch.equal(flat2[sel2[ok]], flat[sel[ok]]))
+        # the 2-row chunk (segment 5) keeps its whole entry range, end to end
+        self.assertTrue(torch.equal(flat2[300:500], flat[off[5]:off[5] + 200]))
+        # without ``dec_segs`` the 2-row verify segments are prompt-like: the 1-token rows
+        # sit before them, so only those two rows compact
+        f_old, _ = A.compact_decode_entries(segs, off, flat, sel, ent_flat, torch.arange(2))
+        self.assertEqual(f_old.numel(), acc - 4000 - 5000 + 2 * k)
+
     def test_the_override_keeps_the_whole_contexts(self):
         """``TND_V4_COMPACT_DECODE_ENTRIES=0`` (read at import; the module flag here)."""
         segs, off, flat, sel, ent_flat, dec = _step([5000], 16, 900, 512)

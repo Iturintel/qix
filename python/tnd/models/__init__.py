@@ -139,9 +139,14 @@ def get_model_class(architecture: str) -> type[nn.Module]:
     from tnd import nvrtc_toolchain
     nvrtc_toolchain.report()
     if architecture in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"):
+        from tnd import flashinfer_toolchain
+        # V4's default route loads FlashInfer modules. With no nvcc, refuse a start
+        # that would have to compile them, and make a single missing kernel fail by
+        # name at first use (tnd.flashinfer_toolchain.startup_check). Other models
+        # run the check where they attach a FlashInfer runner (model_runner_base).
+        flashinfer_toolchain.require_kernels()
         # One line per FlashInfer module V4's default route loads: does this GPU
         # have a kernel image in it (tnd.flashinfer_toolchain).
-        from tnd import flashinfer_toolchain
         flashinfer_toolchain.report()
     if architecture in TRITON_REQUIRED_ARCHITECTURES:
         triton_toolchain.require_for(architecture)

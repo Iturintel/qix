@@ -3,7 +3,7 @@ decoding stays lossless through it (V4 selecting
 decode graphs, row 5).
 
 WHY THESE TESTS EXIST. With MTP on, the decode step is the verify step
-(`V4ForCausalLM._verify_paged`): two rows per sequence, group-major, through
+(`V4ForCausalLM._decode_pairs`): two rows per sequence, group-major, through
 one `_decode_paged(groups=2)`. Past `graph_ctx_limit` its CSA layers select,
 and before this change `_VerifyGraphs` replayed only under the limit, so at
 32k-token prompts every verify step ran eagerly. B300's per-GPU target needs
@@ -137,7 +137,7 @@ class LosslessThroughTheSelectingVerifyTest(MTPSpecTest):
 
 
 class VerifyGraphKeyTest(unittest.TestCase):
-    """The replay decision in `_verify_paged`, without a GPU: which key a step
+    """The replay decision in `_decode_pairs`, without a GPU: which key a step
     would replay, from host ints only."""
 
     def setUp(self):

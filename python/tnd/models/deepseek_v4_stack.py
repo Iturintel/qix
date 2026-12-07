@@ -55,6 +55,7 @@ import torch.nn as nn
 from tnd.kernels.mhc import hc_expand, hc_reduce_head
 from tnd.models.deepseek_v4_attention import V4Attention, _to_device, precompute_freqs_cis
 from tnd.models.deepseek_v4_block import V4Block
+from tnd.models.deepseek_v4_mega import prompt_side
 from tnd.kernels import v4_window_plan as _wplan
 
 __all__ = ["RopeTables", "V4LayerStack"]
@@ -1022,10 +1023,11 @@ class V4LayerStack(nn.Module):
         plan = window.plan_window(bt_rows, positions, self.mtp.attn.window_size,
                                   graph_safe=True)
         keep = torch.full((1,), k - 1, dtype=torch.long, device=stream.device)
-        dl = self.mtp.decode_rows(stream, ids, embed=self.embed, lm_head=self.lm_head,
-                                  freqs_cis=self.mtp_freqs(), window=window,
-                                  block_table=bt_rows, positions=positions, slots=slots,
-                                  win_plan=plan, chunk_start=chunk_start, keep=keep)
+        with prompt_side(self.mtp.ffn):    # a later chunk: Mega MoE's prompt buffer P
+            dl = self.mtp.decode_rows(stream, ids, embed=self.embed, lm_head=self.lm_head,
+                                      freqs_cis=self.mtp_freqs(), window=window,
+                                      block_table=bt_rows, positions=positions, slots=slots,
+                                      win_plan=plan, chunk_start=chunk_start, keep=keep)
         return dl[-1].float().argmax(-1).view(1)
 
     def _mtp_may_narrow(self, window) -> bool:
@@ -1126,10 +1128,12 @@ class V4LayerStack(nn.Module):
         else:
             bt_rows, pos, plan = _flat_rows(window, brow.view(1, -1), (S, W), p0=p_dev)
             slots = slots.reshape(-1)
-        dl = self.mtp.decode_rows(stream, ids_shift, embed=self.embed, lm_head=self.lm_head,
-                                  freqs_cis=self.mtp_freqs(), window=window,
-                                  block_table=bt_rows, positions=pos,
-                                  slots=slots, win_plan=plan, keep=last)
+        # a chunk graph records its Mega MoE buffer here, at capture: P, the prompt side's
+        with prompt_side(self.mtp.ffn):
+            dl = self.mtp.decode_rows(stream, ids_shift, embed=self.embed, lm_head=self.lm_head,
+                                      freqs_cis=self.mtp_freqs(), window=window,
+                                      block_table=bt_rows, positions=pos,
+                                      slots=slots, win_plan=plan, keep=last)
         return dl[-1].float().argmax(-1).view(1)
 
     def _mtp_captured_rows(self, per_row: tuple, where):
@@ -1257,7 +1261,8 @@ class V4LayerStack(nn.Module):
         from tnd.models.deepseek_v4_regions import region
         B, S = token_ids.shape
         rows, last = _last_rows(token_ids, length_t)
-        with region("prefill: mtp"):
+        # a prefill graph records its Mega MoE buffer here, at capture: P, the prompt side's
+        with region("prefill: mtp"), prompt_side(self.mtp.ffn):
             ids_shift = torch.cat([token_ids[:, 1:], token_ids[:, :1]], dim=1).clone()
             ids_shift[rows, last] = n
             bt = brow if brow.dim() == 2 else brow.unsqueeze(0)
@@ -1289,7 +1294,9 @@ class V4LayerStack(nn.Module):
         ``start .. start + hi - lo - 1`` of one sequence whose arenas hold every
         position before ``start`` (a fresh prompt starts at 0, a decode row is one
         row). The rows of a segment MUST be consecutive positions from ``start``,
-        and no two segments may belong to one sequence (`RaggedStep`).
+        and no two segments may belong to one sequence (`RaggedStep`). One
+        exception: an MTP verify row of an async step that the device did not move
+        starts at ``start - 1`` (`RaggedStep.first`).
         ``trash_block``: where a segment whose first slot is ``-1`` writes.
 
         Returns ``(logits [N, vocab], rows [N])``: the head runs only on each
@@ -1325,7 +1332,8 @@ class V4LayerStack(nn.Module):
         from tnd.step_profile import STEP_PROFILE
         _prof = STEP_PROFILE.enabled
         _t0 = time.perf_counter() if _prof else 0.0
-        rg = RaggedStep(segs, positions, block_rows, slots=slots, trash_block=trash_block)
+        rg = RaggedStep(segs, positions, block_rows, slots=slots, trash_block=trash_block,
+                        decode_segs=spec[0] if spec is not None else None)
         rg.spec = RaggedDecodeRegion.of(rg, spec)
         stream = hc_expand(self.embed(ids), self.hc_mult)
         layers = (self._prefill_layers_fused
@@ -1527,7 +1535,7 @@ class V4LayerStack(nn.Module):
         number of entries and the whole step, top-k included, is capturable.
         Without ``graph_safe`` it is ignored and the lane stays dynamic.
 
-        ``groups`` / ``spec``: the VERIFY step (`V4ForCausalLM._verify_paged`).
+        ``groups`` / ``spec``: the VERIFY step (`V4ForCausalLM._decode_pairs`).
         The B rows are ``groups`` consecutive tokens per sequence laid out
         group-major (``[G, B/G]``: rows ``g*B/G .. (g+1)*B/G - 1`` are group g),
         so each layer feeds its compressor one group at a time -- two tokens of

@@ -1,6 +1,5 @@
 // sleep_control.h -- put a serving rank to sleep and wake it (D46 §6 item 2).
 //
-// Plan
 //
 // SleepControl is the state machine behind POST /sleep, POST /wake_up and
 // GET /is_sleeping (http_server.cpp) and behind the version-0 lifecycle table

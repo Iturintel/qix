@@ -34,6 +34,7 @@
 #include "csrc/core/scheduler_core.h"
 #include "csrc/distributed/convoy_coordinator.h"
 #include "csrc/server/ep_row_shape.h"
+#include "csrc/server/ragged_check.h"
 #include "csrc/server/serve_loop.h"
 
 namespace tnd {
@@ -1139,6 +1140,246 @@ TEST(EpRowShape, AVerifyOnlyStepStillReportsPrefillRows) {
   expect_same_shape(f, server::ep_row_shape(today, false));
 }
 
+// Pad mode (DeepSeek-V4 MTP): a decode-labelled 1-token row is reported as the
+// pair the assembler makes of it: 2 tokens in T_r, prefill-class, a 2-token
+// context row like a verify row, not has_single. A 1-token prefill row is not
+// padded. With the flag off every field is today's and T_r is total_tokens.
+TEST(EpRowShape, APaddedRowReportsAsAPairUnderPadMode) {
+  // a 1-token decode, a verify row (1 + 1 draft), a 1-token prompt, a prompt
+  const std::vector<int32_t> k = {0, 1, 0, 0};
+  const ScheduleResult r = with_drafts(
+      {{1, 77, false}, {2, 90, false}, {1, 0, true}, {300, 0, true}}, k);
+  ASSERT_EQ(r.total_tokens, 304);
+  for (const bool merge : {false, true}) {
+    const server::EpRowShape on = server::ep_row_shape(r, merge, /*pad_decode_rows=*/true);
+    EXPECT_EQ(on.n_padded_rows, 1);
+    EXPECT_EQ(on.tokens, 305) << "the dead position is in T_r";
+    EXPECT_EQ(on.n_prefill_rows, 4) << "the padded row is prefill-class, like the verify row";
+    EXPECT_TRUE(on.has_single) << "the 1-token prompt is not padded";
+    // Merge off: the padded row (first 77) and the verify row (first 90) are
+    // context forwards, the prompt a fresh one. Merge on: the two context rows
+    // end at 79 and 92, one band; the prompt is its own forward.
+    EXPECT_EQ(on.n_multi_rows, merge ? 2 : 3);
+    EXPECT_EQ(on.n_context_rows, merge ? 1 : 2);
+    // Flag off: today's rule, by hand. Prefill-class: the verify row and the
+    // two prompts. Forwards: the verify row (context, first 90) and the
+    // 300-token prompt; with merge the verify row is a band of one. The
+    // 1-token decode row and the 1-token prompt set has_single.
+    const server::EpRowShape off = server::ep_row_shape(r, merge, /*pad_decode_rows=*/false);
+    EXPECT_EQ(off.n_padded_rows, 0);
+    EXPECT_EQ(off.tokens, 304) << "T_r is total_tokens with the flag off";
+    EXPECT_EQ(off.n_prefill_rows, 3);
+    EXPECT_EQ(off.n_multi_rows, 2);
+    EXPECT_EQ(off.n_context_rows, 1);
+    EXPECT_TRUE(off.has_single);
+  }
+  // Only padded rows: no 1-token row is left, so has_single is not set.
+  const ScheduleResult d = with_drafts({{1, 77, false}, {2, 90, false}}, {0, 1});
+  const server::EpRowShape s = server::ep_row_shape(d, false, true);
+  EXPECT_FALSE(s.has_single);
+  EXPECT_EQ(s.n_prefill_rows, 2);
+  EXPECT_EQ(s.tokens, 4);
+  EXPECT_TRUE(server::ep_row_shape(d, false, false).has_single);
+}
+
+// The chain a convoy step runs under pad mode: schedule, the rank's report
+// (ep_row_shape, what convoy_edge sends as T_r), the padded assemble. The
+// batch must be exactly the width the group agreed: at T_group == T_r no
+// convoy pad row, at T_group == T_r + d exactly d tokens of convoy pads after
+// every real row, never pairs. A width that leaves the dead positions out is
+// refused loudly (it would hang or corrupt the convoy).
+namespace {
+void fold_sampled(SchedulerCore &sch, const ScheduleResult &s) {
+  std::vector<uint64_t> ids;
+  for (int32_t i = 0; i < s.num_scheduled; ++i)
+    if (s.emits_token[i])
+      ids.push_back(s.req_ids[i]);
+  std::vector<int32_t> toks(ids.size(), 7);
+  std::unique_ptr<bool[]> fin(new bool[ids.size() + 1]());
+  sch.update_from_output(ModelOutput{static_cast<int32_t>(ids.size()), ids.data(),
+                                     nullptr, toks.data(), fin.get()});
+}
+} // namespace
+
+TEST(ConvoyServeLoop, PadModeReportMatchesTheAssembledWidth) {
+  // The scheduler's budget of 48 tokens cuts request 5's 17-token prompt to
+  // 16 in the first step, so its last chunk is ONE token in the second step.
+  constexpr int32_t kBlock = 16, kSeqs = 8, kBudget = 48, kTokens = 512, kBlocksPerSeq = 32;
+  BlockManager bm(128, kBlock, 256, false);
+  SchedulerCore sch(bm, kBudget, kSeqs, kBlock, false);
+  BatchAssembler as(kSeqs, kBlocksPerSeq, kTokens, kBlock, /*vocab=*/1000);
+  sch.set_pad_decode_rows(true);
+  as.set_pad_decode_rows(true);
+  // Request 1 drafts (K = 1), request 2 does not (K = 0).
+  for (uint64_t id = 1; id <= 2; ++id) {
+    std::vector<int32_t> p(16, static_cast<int32_t>(100 * id));
+    sch.add_request(id, p.data(), 16, 32, TaskType::GENERATE, nullptr,
+                    /*num_spec_tokens=*/id == 1 ? 1 : 0);
+  }
+  std::vector<int32_t> p5(17, 500);
+  sch.add_request(5, p5.data(), 17, 8);
+  const ScheduleResult first = sch.schedule();
+  ASSERT_EQ(first.num_scheduled, 3);
+  ASSERT_EQ(first.total_tokens, 48) << "request 5 is cut to 16 of its 17 prompt tokens";
+  fold_sampled(sch, first);
+  const int32_t one = 5;
+  sch.add_request(3, &one, 1, 8);  // a 1-token prompt from the waiting queue
+  std::vector<int32_t> p4(10, 400);
+  sch.add_request(4, p4.data(), 10, 32);
+  const ScheduleResult s = sch.schedule();
+  ASSERT_EQ(s.num_scheduled, 5);
+  // By hand: 1 verify (2) + 2 decode (1) + 5 last chunk (1) + 3 prompt (1) +
+  // 4 prompt (10) = 15 scheduled tokens; requests 2 and 5 are padded.
+  ASSERT_EQ(s.total_tokens, 15);
+  for (int32_t i = 0; i < s.num_scheduled; ++i) {
+    if (s.req_ids[i] == 5) {
+      EXPECT_EQ(s.num_scheduled_tokens[i], 1);
+      EXPECT_FALSE(s.is_prefill[i]) << "a running prompt's 1-token last chunk is decode-labelled";
+    }
+    if (s.req_ids[i] == 3) {
+      EXPECT_EQ(s.num_scheduled_tokens[i], 1);
+      EXPECT_TRUE(s.is_prefill[i]) << "a waiting-queue admission is prefill-labelled";
+    }
+  }
+
+  for (const bool merge : {false, true}) {
+    const server::EpRowShape shape = server::ep_row_shape(s, merge, /*pad_decode_rows=*/true);
+    const int32_t T_r = shape.tokens;
+    EXPECT_EQ(T_r, 17) << "15 scheduled tokens + 2 dead positions, merge " << merge;
+    EXPECT_EQ(shape.n_prefill_rows, 5) << "every row is prefill-class, merge " << merge;
+    EXPECT_TRUE(shape.has_single) << "the 1-token waiting-queue admission is not padded";
+
+    // T_group == T_r: no convoy pad row.
+    auto b = as.assemble(s, bm, sch, /*pad_to_tokens=*/T_r, /*pad_as_prefill=*/true);
+    EXPECT_EQ(b.num_tokens, T_r);
+    EXPECT_EQ(b.num_reqs, s.num_scheduled);
+    // The padded rows, read off the ASSEMBLED batch: a decode row of two
+    // positions without a draft whose second position writes no KV.
+    int32_t padded = 0;
+    for (int32_t i = 0; i < b.num_reqs; ++i) {
+      EXPECT_FALSE(BatchAssembler::is_pad_req_id(b.req_ids[i], as.max_rows())) << i;
+      const int32_t lo = b.query_start_loc[i];
+      const int32_t q = b.query_start_loc[i + 1] - lo;
+      const bool dead = i < b.num_decodes && q == 2 && b.spec_k[i] == 0 &&
+                        b.slot_mapping[lo + 1] == -1;
+      padded += dead ? 1 : 0;
+      if (b.req_ids[i] == 5)
+        EXPECT_TRUE(dead) << "the 1-token last chunk is padded";
+      if (b.req_ids[i] == 3) {
+        EXPECT_GE(i, b.num_decodes) << "the 1-token admission sits in the prefill region";
+        EXPECT_EQ(q, 1) << "the 1-token admission is not padded";
+      }
+    }
+    EXPECT_EQ(padded, 2);
+    EXPECT_EQ(T_r, s.total_tokens + padded) << "the report counts the assembled dead positions";
+
+    // T_group == T_r + d: exactly d tokens of convoy pads, after every real row.
+    constexpr int32_t d = 5;
+    auto c = as.assemble(s, bm, sch, /*pad_to_tokens=*/T_r + d, /*pad_as_prefill=*/true);
+    EXPECT_EQ(c.num_tokens, T_r + d);
+    EXPECT_EQ(c.query_start_loc[s.num_scheduled], T_r) << "the real rows end at T_r";
+    ASSERT_GT(c.num_reqs, s.num_scheduled);
+    for (int32_t i = 0; i < c.num_reqs; ++i) {
+      const bool pad = BatchAssembler::is_pad_req_id(c.req_ids[i], as.max_rows());
+      EXPECT_EQ(pad, i >= s.num_scheduled) << "convoy pads come after every real row: " << i;
+      if (pad) {
+        EXPECT_GE(i, c.num_decodes) << "a convoy pad is prompt-shaped, never a decode pair";
+        EXPECT_EQ(c.spec_k[i], 0);
+        for (int32_t t = c.query_start_loc[i]; t < c.query_start_loc[i + 1]; ++t)
+          EXPECT_EQ(c.slot_mapping[t], -1);
+      }
+    }
+  }
+
+  // The report pad mode replaced: T_r without the dead positions.
+  EXPECT_THROW(as.assemble(s, bm, sch, /*pad_to_tokens=*/s.total_tokens,
+                           /*pad_as_prefill=*/true),
+               std::runtime_error);
+}
+
+// The wiring: ServeLoop::convoy_edge reports ep_row_shape's T_r with the pad
+// flag the loop was given. World 1, one request of temperature 0 and no
+// drafting (num_spec_tokens 0), so every decode step holds one 1-token decode
+// row: T_r is 2 with pad mode on (1 scheduled token + its dead position) and
+// 1 with it off. The one bucket 8 keeps T_group at 8 either way, so a wrong
+// T_r shows in the [TND-CONVOY-STEP] line (which prints the T_r sent), not
+// as an assembler abort.
+namespace {
+std::vector<int> convoy_step_t_r(bool pad_mode) {
+  const int32_t port = free_port();
+  EXPECT_GT(port, 0);
+  ::setenv("TND_EP_WORLD_SIZE", "1", 1);
+  ::setenv("TND_EP_WORLD1", "1", 1);
+  ::setenv("TND_EP_RANK", "0", 1);
+  const std::string port_str = std::to_string(port);
+  ::setenv("TND_EP_CONVOY_PORT", port_str.c_str(), 1);
+  ::setenv("TND_EP_CONVOY_BUCKETS", "8", 1);
+  ::setenv("TND_EP_CONVOY_LOG_STEPS", "1", 1);
+  server::ForwardSampleFn stub =
+      [&](const tnd::BatchAssembler::AssembledBatch &b, const server::ServerSamplingParams &,
+          const std::vector<std::vector<int32_t>> *, const tnd::server::RowSampling *,
+          uint64_t *rid, int32_t *tok, bool *fin, int32_t *, int32_t *, int32_t *) -> int32_t {
+    for (int32_t i = 0; i < b.num_reqs; ++i) {
+      rid[i] = b.req_ids[i];
+      tok[i] = 5;
+      fin[i] = false;
+    }
+    return b.num_reqs;
+  };
+  server::DecodeFn decode = [](const std::vector<int32_t> &ids) {
+    return std::string(ids.size(), 'x');
+  };
+  std::string err;
+  {
+    server::ServeConfig cfg;
+    cfg.num_blocks = 256;
+    cfg.max_num_seqs = 8;
+    cfg.max_num_tokens = 4096;
+    server::ServeLoop loop(cfg, stub, decode);
+    if (pad_mode)
+      loop.set_pad_decode_rows(true);
+    loop.open_for_test();
+    auto sink = std::make_shared<server::CollectingSink>();
+    server::ServerSamplingParams sp;
+    sp.max_new_tokens = 3;
+    sp.temperature = 0.0f;
+    EXPECT_TRUE(loop.submit({1, 2, 3}, sp, sink).accepted);
+    ::testing::internal::CaptureStderr();
+    loop.run_until_drained_for_test(/*max_steps=*/20);
+    err = ::testing::internal::GetCapturedStderr();
+    EXPECT_TRUE(sink->done);
+    EXPECT_EQ(sink->deltas.size(), 3u);
+  }
+  for (const char *v : {"TND_EP_WORLD_SIZE", "TND_EP_WORLD1", "TND_EP_RANK",
+                        "TND_EP_CONVOY_PORT", "TND_EP_CONVOY_BUCKETS", "TND_EP_CONVOY_LOG_STEPS"})
+    ::unsetenv(v);
+  std::vector<int> t_r;
+  const std::string key = "[TND-CONVOY-STEP] rank=0 ";
+  for (size_t at = err.find(key); at != std::string::npos; at = err.find(key, at + 1)) {
+    const size_t p = err.find(" T_r=", at);
+    if (p != std::string::npos)
+      t_r.push_back(std::atoi(err.c_str() + p + 5));
+  }
+  return t_r;
+}
+} // namespace
+
+TEST(ConvoyServeLoop, TheEdgeReportsThePadFlagsTr) {
+  // The prompt step reports 3 either way; the decode steps 2 (on) or 1 (off).
+  const std::vector<int> on = convoy_step_t_r(/*pad_mode=*/true);
+  ASSERT_FALSE(on.empty()) << "no [TND-CONVOY-STEP] line was printed";
+  EXPECT_EQ(on.front(), 3);
+  EXPECT_NE(std::find(on.begin(), on.end(), 2), on.end());
+  EXPECT_EQ(std::find(on.begin(), on.end(), 1), on.end())
+      << "a padded row was reported as one token";
+  const std::vector<int> off = convoy_step_t_r(/*pad_mode=*/false);
+  ASSERT_FALSE(off.empty());
+  EXPECT_EQ(off.front(), 3);
+  EXPECT_NE(std::find(off.begin(), off.end(), 1), off.end());
+  EXPECT_EQ(std::find(off.begin(), off.end(), 2), off.end())
+      << "the flag-off report changed";
+}
+
 // ---------------------------------------------------------------------------
 // The async serve loop under the convoy (Phase 4 of the
 // V4.1-Flash 8x B300 placement work). Until 2026-10-11 set_async_forward refused whenever a
@@ -1365,6 +1606,710 @@ TEST(ConvoyServeLoop, AsyncTwoRanksLaunchEveryStepTogether) {
   }
   EXPECT_GT(all_pad_on_rank1, 0)
       << "rank 1 never launched an all-pad step after its own requests ended";
+}
+
+// ---------------------------------------------------------------------------
+// E3b: the collect order
+// and the step-time sample under pad mode. With pad mode on, every decode row
+// is a pair and prefill-class, so every round with a real row pads
+// prompt-shaped. Rank 0 holds 4 pairs (T_r 8 = T_group, no convoy pad), rank 1
+// holds 1 pair (T_r 2, a prompt-shaped convoy pad row of 6 tokens). Counting
+// that pad row as a prompt row, rank 1 collected behind on every decode round
+// and rank 0 ahead. Under pad mode the collect rule reads this rank's real
+// prompt rows, so on a pairs-only round both ranks collect ahead.
+//
+// The step-time sample under pad mode (sample_prompt_tokens_) has three cases:
+// the padded width when this rank prefills, or when the round's agreement
+// proves a peer does (group_has_single, or group_multi_rows >
+// group_context_rows); 0 when this rank holds pairs only and no convoy pad; no
+// sample when it holds no prompt row but convoy pads and nothing proves a
+// peer's prompt. Once rank 0 has launched 3 steps, rank 1 gets a 20-token and
+// a 1-token prompt, so rank 0 pads for a peer's prompt that group_has_single
+// proves. With pad mode off every value is what it was. Both loops (the sync
+// loop has no collect order). No speculation: pad mode alone makes every
+// decode row a pair (as TheEdgeReportsThePadFlagsTr does). Async speculation
+// under the convoy is PadModeRanksRunAsyncSpeculation, below.
+namespace {
+
+struct OrderLaunch {
+  bool outstanding = false;  // async: step k-1 was not yet collected when step k launched
+  int32_t num_prefills = 0, real_prompt_rows = 0, pad_rows = 0;
+  int32_t query_tokens = 0, group_prefill = 0;
+  int32_t group_single = 0, group_multi = 0, group_context = 0;
+};
+
+OrderLaunch read_launch(const tnd::BatchAssembler::AssembledBatch &b) {
+  OrderLaunch l;
+  l.num_prefills = b.num_prefills;
+  l.query_tokens = b.num_tokens - b.num_decode_tokens;
+  l.group_prefill = b.ep_group_has_prefill;
+  l.group_single = b.ep_group_has_single;
+  l.group_multi = b.ep_group_multi_rows;
+  l.group_context = b.ep_group_context_rows;
+  for (int32_t i = 0; i < b.num_reqs; ++i) {
+    const bool pad = tnd::BatchAssembler::is_pad_req_id(b.req_ids[i], 1 << 16);
+    l.pad_rows += pad ? 1 : 0;
+    if (!pad && i >= b.num_decodes)
+      ++l.real_prompt_rows;
+  }
+  return l;
+}
+
+// The sample the loop must take for one launch, written from the rule; -1 = none.
+int64_t expected_sample(const OrderLaunch &l, bool pad_mode) {
+  const int64_t width = l.group_prefill ? std::max(0, l.query_tokens) : 0;
+  if (!pad_mode || l.real_prompt_rows > 0)
+    return width;
+  if (l.pad_rows == 0)
+    return 0;
+  if (l.group_single != 0 || l.group_multi > l.group_context)
+    return width;
+  return -1;
+}
+
+struct OrderEcho {
+  std::mutex mu;
+  std::vector<OrderLaunch> launches;
+  std::map<int32_t, std::vector<uint64_t>> pending;
+
+  size_t count() {
+    std::lock_guard<std::mutex> lk(mu);
+    return launches.size();
+  }
+  server::AsyncForwardFns fns() {
+    server::AsyncForwardFns f;
+    f.launch = [this](const tnd::BatchAssembler::AssembledBatch &b,
+                      const server::ServerSamplingParams &,
+                      const tnd::server::RowSampling *, int32_t slot) {
+      OrderLaunch l = read_launch(b);
+      std::lock_guard<std::mutex> lk(mu);
+      l.outstanding = !pending.empty();
+      launches.push_back(l);
+      pending[slot] = std::vector<uint64_t>(b.req_ids, b.req_ids + b.num_reqs);
+    };
+    f.collect = [this](int32_t slot, uint64_t *rid, int32_t *tok, bool *fin) -> int32_t {
+      std::vector<uint64_t> rows;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        rows = std::move(pending.at(slot));
+        pending.erase(slot);
+      }
+      for (size_t i = 0; i < rows.size(); ++i) {
+        rid[i] = rows[i];
+        tok[i] = 5;
+        fin[i] = false;
+      }
+      return static_cast<int32_t>(rows.size());
+    };
+    return f;
+  }
+  server::ForwardSampleFn sync_fn() {
+    return [this](const tnd::BatchAssembler::AssembledBatch &b,
+                  const server::ServerSamplingParams &, const std::vector<std::vector<int32_t>> *,
+                  const tnd::server::RowSampling *, uint64_t *rid, int32_t *tok, bool *fin,
+                  int32_t *, int32_t *, int32_t *) -> int32_t {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        launches.push_back(read_launch(b));
+      }
+      for (int32_t i = 0; i < b.num_reqs; ++i) {
+        rid[i] = b.req_ids[i];
+        tok[i] = 5;
+        fin[i] = false;
+      }
+      return b.num_reqs;
+    };
+  }
+};
+
+struct OrderRun {
+  std::vector<OrderLaunch> launches[2];
+  int64_t samples[2] = {0, 0}, sample_tokens[2] = {0, 0}, skipped[2] = {0, 0};
+  bool all_done = true;
+};
+
+OrderRun run_pad_order(bool pad_mode, bool async) {
+  OrderRun out;
+  const int32_t port = free_port();
+  EXPECT_GT(port, 0);
+  ::setenv("TND_EP_WORLD_SIZE", "2", 1);
+  const std::string port_str = std::to_string(port);
+  ::setenv("TND_EP_CONVOY_PORT", port_str.c_str(), 1);
+  ::setenv("TND_EP_CONVOY_TIMEOUT_MS", "10000", 1);
+  ::setenv("TND_EP_CONVOY_BUCKETS", "8,16,32", 1);
+  server::ServeConfig cfg;
+  cfg.num_blocks = 512;
+  cfg.max_num_seqs = 16;
+  cfg.max_num_tokens = 4096;
+  OrderEcho echo[2];
+  ::setenv("TND_EP_RANK", "0", 1);
+  server::ServeLoop loop0(cfg, async ? no_sync_forward() : echo[0].sync_fn(), x_decode());
+  ::setenv("TND_EP_RANK", "1", 1);
+  server::ServeLoop loop1(cfg, async ? no_sync_forward() : echo[1].sync_fn(), x_decode());
+  server::ServeLoop *loops[2] = {&loop0, &loop1};
+  std::vector<std::shared_ptr<server::CollectingSink>> sinks;
+  auto submit = [&](int r, std::vector<int32_t> prompt) {
+    auto s = std::make_shared<server::CollectingSink>();
+    server::ServerSamplingParams sp;
+    sp.max_new_tokens = 12;
+    sp.temperature = 0.0f;
+    EXPECT_TRUE(loops[r]->submit(prompt, sp, s).accepted);
+    sinks.push_back(s);
+  };
+  for (int r = 0; r < 2; ++r) {
+    if (pad_mode)
+      loops[r]->set_pad_decode_rows(true);
+    loops[r]->open_for_test();
+    if (async)
+      EXPECT_TRUE(loops[r]->set_async_forward(echo[r].fns()));
+    for (int i = 0; i < (r == 0 ? 4 : 1); ++i)
+      submit(r, {1, 2, 3});
+  }
+  std::thread t0([&] { loop0.run_until_drained_for_test(/*max_steps=*/4000); });
+  std::thread t1([&] { loop1.run_until_drained_for_test(/*max_steps=*/4000); });
+  // While rank 0 decodes: a fresh 20-token prompt and a one-token admission on
+  // rank 1, wider than rank 0's 4 pairs.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (echo[0].count() < 3 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+  submit(1, std::vector<int32_t>(20, 9));
+  submit(1, {5});
+  t0.join();
+  t1.join();
+  for (const char *v : {"TND_EP_WORLD_SIZE", "TND_EP_RANK", "TND_EP_CONVOY_PORT",
+                        "TND_EP_CONVOY_TIMEOUT_MS", "TND_EP_CONVOY_BUCKETS"})
+    ::unsetenv(v);
+  for (auto &s : sinks)
+    out.all_done = out.all_done && s->done && s->deltas.size() == 12u;
+  for (int r = 0; r < 2; ++r) {
+    out.launches[r] = echo[r].launches;
+    out.samples[r] = async ? loops[r]->prefill_step_samples()
+                           : loops[r]->sync_prefill_step_samples();
+    out.sample_tokens[r] = async ? loops[r]->prefill_step_sample_tokens()
+                                 : loops[r]->sync_prefill_step_sample_tokens();
+    out.skipped[r] = loops[r]->prefill_step_samples_skipped();
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST(ConvoyServeLoop, PadModeRanksCollectByTheirOwnPromptRows) {
+  for (const bool async : {true, false}) {
+    for (const bool pad_mode : {true, false}) {
+      SCOPED_TRACE(std::string(async ? "async" : "sync") +
+                   (pad_mode ? ", pad mode on" : ", pad mode off"));
+      const OrderRun run = run_pad_order(pad_mode, async);
+      EXPECT_TRUE(run.all_done) << "every request gets exactly its own 12 tokens";
+      ASSERT_EQ(run.launches[0].size(), run.launches[1].size()) << "lockstep broken";
+      ASSERT_FALSE(run.launches[0].empty());
+      int own_prompt = 0, pairs_only = 0, peer_proven = 0, unknown = 0;
+      for (int r = 0; r < 2; ++r) {
+        const std::vector<OrderLaunch> &ls = run.launches[r];
+        int64_t want_tokens = 0, want_samples = 0, want_skipped = 0;
+        for (size_t i = 0; i < ls.size(); ++i) {
+          const OrderLaunch &l = ls[i];
+          if (async) {
+            // A step with prompt rows collects step k-1 behind (before its
+            // launch); any other launches first, with step k-1 still out.
+            // Every launch of this run follows a launch of the previous round.
+            const int32_t prompt = pad_mode ? l.real_prompt_rows : l.num_prefills;
+            if (prompt > 0)
+              EXPECT_FALSE(l.outstanding) << "rank " << r << " step " << i << " collects behind";
+            else if (i > 0)
+              EXPECT_TRUE(l.outstanding) << "rank " << r << " step " << i << " collects ahead";
+          }
+          const int64_t want = expected_sample(l, pad_mode);
+          if (want < 0) {
+            ++want_skipped;
+          } else {
+            ++want_samples;
+            want_tokens += want;
+          }
+          if (pad_mode) {
+            if (l.real_prompt_rows > 0)
+              ++own_prompt;
+            else if (l.pad_rows == 0)
+              ++pairs_only;
+            else if (want >= 0)
+              ++peer_proven;
+            else
+              ++unknown;
+          }
+        }
+        EXPECT_EQ(run.sample_tokens[r], want_tokens) << "rank " << r << ": sampled prompt tokens";
+        EXPECT_EQ(run.samples[r], want_samples) << "rank " << r << ": samples";
+        EXPECT_EQ(run.skipped[r], want_skipped) << "rank " << r << ": steps without a sample";
+        if (!pad_mode)
+          EXPECT_EQ(run.skipped[r], 0) << "pad mode off never skips a sample";
+      }
+      if (!pad_mode)
+        continue;
+      EXPECT_GT(own_prompt, 0) << "case (i), a rank's own prompt, never occurred";
+      EXPECT_GT(pairs_only, 0) << "case (ii), pairs only at T_group, never occurred";
+      EXPECT_GT(peer_proven, 0) << "a peer's prompt proven by the agreement never occurred";
+      EXPECT_GT(unknown, 0) << "case (iii), pads with nothing proven, never occurred";
+      if (!async)
+        continue;
+      // The round the old collect rule split: rank 0 at exactly T_group with no
+      // pad, rank 1 narrower with a prompt-shaped pad and no real prompt row.
+      // Both collect ahead now; counting the pad, rank 1 collected behind.
+      int split_rounds = 0;
+      for (size_t i = 1; i < run.launches[0].size(); ++i) {
+        const OrderLaunch &a = run.launches[0][i];
+        const OrderLaunch &b = run.launches[1][i];
+        if (a.real_prompt_rows == 0 && b.real_prompt_rows == 0)
+          EXPECT_EQ(a.outstanding, b.outstanding) << "step " << i << ": the ranks disagree";
+        if (a.pad_rows == 0 && a.real_prompt_rows == 0 && b.pad_rows > 0 &&
+            b.num_prefills > 0 && b.real_prompt_rows == 0) {
+          ++split_rounds;
+          EXPECT_TRUE(a.outstanding && b.outstanding) << "step " << i;
+        }
+      }
+      EXPECT_GT(split_rounds, 0) << "the run never made the pad-mode case it tests";
+    }
+  }
+}
+
+// The last E3b piece of (item 13): async
+// speculation under the convoy, now that spec_async_refusal admits it. Two
+// ranks, pad mode on, K = 1, a trash block, and a collect_spec stub in the
+// file's style: a verify row (spec_k 1) accepts its draft on every other step
+// of its request (2 tokens, else 1), every other row (a padded row, a prompt
+// row, a convoy pad row) yields 1 token. Rank 0 decodes 3 long requests; rank 1
+// finishes a short one, sits idle (all-pad steps), then gets a 20-token and a
+// 1-token prompt. The stub checks each result against the loop's capacities as
+// the bridge does (check_ragged_rows, check_ragged_fits). The stub forward makes
+// no exchange: what this proves is the loop and the rendezvous, not the model.
+namespace {
+
+struct SpecLaunch {
+  int32_t ep_tokens = 0, num_tokens = 0, real_rows = 0, verify_rows = 0, prompt_rows = 0;
+  int32_t flagged = 0;  // rows built behind an unsettled verify frame (the shift carry)
+};
+
+struct SpecEcho {
+  std::mutex mu;
+  std::vector<SpecLaunch> launches;
+  struct Out {
+    std::vector<uint64_t> rid;
+    std::vector<int32_t> acc;
+  };
+  std::map<int32_t, Out> pending;
+  std::map<uint64_t, int32_t> verify_seen;  // per request: verify rows so far
+  int32_t rows_cap = -1, ids_cap = -1, max_rows = 0;
+  int64_t accepted_two = 0;
+
+  server::AsyncForwardFns fns() {
+    server::AsyncForwardFns f;
+    f.launch = [this](const tnd::BatchAssembler::AssembledBatch &b,
+                      const server::ServerSamplingParams &, const tnd::server::RowSampling *,
+                      int32_t slot) {
+      std::lock_guard<std::mutex> lk(mu);
+      SpecLaunch l;
+      l.ep_tokens = b.ep_group_tokens;
+      l.num_tokens = b.num_tokens;
+      Out o;
+      for (int32_t i = 0; i < b.num_reqs; ++i) {
+        const bool pad = tnd::BatchAssembler::is_pad_req_id(b.req_ids[i], 1 << 16);
+        const bool verify = b.spec_k != nullptr && b.spec_k[i] > 0;
+        l.real_rows += pad ? 0 : 1;
+        l.verify_rows += verify ? 1 : 0;
+        l.prompt_rows += (!pad && i >= b.num_decodes) ? 1 : 0;
+        l.flagged += (b.row_token_in_flight != nullptr && b.row_token_in_flight[i] != 0) ? 1 : 0;
+        int32_t acc = 1;
+        if (verify && (verify_seen[b.req_ids[i]]++ % 2) == 0) {
+          acc = 2;
+          ++accepted_two;
+        }
+        o.rid.push_back(b.req_ids[i]);
+        o.acc.push_back(acc);
+      }
+      launches.push_back(l);
+      pending[slot] = std::move(o);
+    };
+    f.collect = [](int32_t, uint64_t *, int32_t *, bool *) -> int32_t {
+      ADD_FAILURE() << "the plain collect ran on a speculating loop";
+      return 0;
+    };
+    f.collect_spec = [this](int32_t slot, uint64_t *rid, int32_t *tok, bool *fin, int32_t *acc,
+                            int32_t *ids, int32_t *off, int32_t cap,
+                            server::SpecCutOut *cut) -> int32_t {
+      Out o;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        o = std::move(pending.at(slot));
+        pending.erase(slot);
+        rows_cap = cut != nullptr ? cut->rows_cap : -1;
+        ids_cap = cap;
+        max_rows = std::max<int32_t>(max_rows, static_cast<int32_t>(o.rid.size()));
+      }
+      int64_t tokens = 0;
+      for (int32_t a : o.acc)
+        tokens += a;
+      // as the bridge does, before any write
+      server::check_ragged_rows(static_cast<int64_t>(o.rid.size()), rows_cap);
+      server::check_ragged_fits(tokens, cap);
+      int32_t at = 0;
+      for (size_t i = 0; i < o.rid.size(); ++i) {
+        rid[i] = o.rid[i];
+        tok[i] = 5;
+        fin[i] = false;
+        acc[i] = o.acc[i];
+        off[i] = at;
+        for (int32_t t = 0; t < o.acc[i]; ++t)
+          ids[at++] = 5;
+      }
+      off[o.rid.size()] = at;
+      return static_cast<int32_t>(o.rid.size());
+    };
+    return f;
+  }
+};
+
+}  // namespace
+
+TEST(ConvoyServeLoop, PadModeRanksRunAsyncSpeculation) {
+  const int32_t port = free_port();
+  ASSERT_GT(port, 0);
+  ::setenv("TND_EP_WORLD_SIZE", "2", 1);
+  const std::string port_str = std::to_string(port);
+  ::setenv("TND_EP_CONVOY_PORT", port_str.c_str(), 1);
+  ::setenv("TND_EP_CONVOY_TIMEOUT_MS", "10000", 1);
+  ::setenv("TND_EP_CONVOY_BUCKETS", "8,16,32", 1);
+  server::ServeConfig cfg;
+  cfg.num_blocks = 512;
+  cfg.max_num_seqs = 16;
+  cfg.max_num_tokens = 4096;
+  cfg.num_spec_tokens = 1;
+  cfg.async_spec = true;
+  cfg.spec_trash_block = cfg.num_blocks;
+  SpecEcho echo[2];
+  ::setenv("TND_EP_RANK", "0", 1);
+  server::ServeLoop loop0(cfg, no_sync_forward(), x_decode());
+  ::setenv("TND_EP_RANK", "1", 1);
+  server::ServeLoop loop1(cfg, no_sync_forward(), x_decode());
+  server::ServeLoop *loops[2] = {&loop0, &loop1};
+  struct Want {
+    std::shared_ptr<server::CollectingSink> sink;
+    size_t tokens;
+  };
+  std::vector<Want> want;
+  auto submit = [&](int r, std::vector<int32_t> prompt, int32_t max_new) {
+    auto s = std::make_shared<server::CollectingSink>();
+    server::ServerSamplingParams sp;
+    sp.max_new_tokens = max_new;
+    sp.temperature = 0.0f;  // greedy: the request drafts
+    EXPECT_TRUE(loops[r]->submit(prompt, sp, s).accepted);
+    want.push_back({s, static_cast<size_t>(max_new)});
+  };
+  for (int r = 0; r < 2; ++r) {
+    loops[r]->set_pad_decode_rows(true);
+    loops[r]->open_for_test();
+    ASSERT_TRUE(loops[r]->set_async_forward(echo[r].fns()))
+        << "spec_async_refusal must admit async speculation under the convoy";
+    ASSERT_TRUE(loops[r]->async_active());
+  }
+  for (int i = 0; i < 3; ++i)
+    submit(0, {1, 2, 3, 4}, 30);
+  submit(1, {7, 8, 9}, 3);
+  std::thread t0([&] { loop0.run_until_drained_for_test(/*max_steps=*/4000); });
+  std::thread t1([&] { loop1.run_until_drained_for_test(/*max_steps=*/4000); });
+  // Once rank 1 has gone idle (an all-pad step after its request ended): a fresh
+  // 20-token prompt and a one-token admission on rank 1.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  auto rank1_idle = [&] {
+    std::lock_guard<std::mutex> lk(echo[1].mu);
+    return echo[1].launches.size() > 4 && echo[1].launches.back().real_rows == 0;
+  };
+  while (!rank1_idle() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+  submit(1, std::vector<int32_t>(20, 9), 6);
+  submit(1, {5}, 6);
+  t0.join();
+  t1.join();
+  for (const char *v : {"TND_EP_WORLD_SIZE", "TND_EP_RANK", "TND_EP_CONVOY_PORT",
+                        "TND_EP_CONVOY_TIMEOUT_MS", "TND_EP_CONVOY_BUCKETS"})
+    ::unsetenv(v);
+
+  for (size_t i = 0; i < want.size(); ++i) {
+    EXPECT_TRUE(want[i].sink->done) << "request " << i;
+    EXPECT_EQ(want[i].sink->deltas.size(), want[i].tokens)
+        << "request " << i << ": exactly its own tokens, the accepted drafts included";
+  }
+  // A request that finishes with its next row in flight drains that frame
+  // (FINISHING, counted as stale). Under async K = 1 a request has at most one
+  // row in flight, so at most one such frame per request: 3 requests on each
+  // rank (rank 0: three; rank 1: one, then two). Whether a request's last row
+  // was already scheduled when it finished depends on which step its length
+  // cut lands in (an accepted draft can end it a step early), so the bound is
+  // the count of requests, not an exact number (5 of 5 runs gave 3 and 3).
+  for (int r = 0; r < 2; ++r)
+    EXPECT_LE(loops[r]->stale_frames_dropped_for_test(), 3) << "rank " << r;
+  ASSERT_EQ(echo[0].launches.size(), echo[1].launches.size()) << "lockstep broken";
+  int idle1 = 0, prompt1 = 0, verify0 = 0, flagged = 0;
+  for (size_t i = 0; i < echo[0].launches.size(); ++i) {
+    const SpecLaunch &a = echo[0].launches[i];
+    const SpecLaunch &b = echo[1].launches[i];
+    EXPECT_EQ(a.ep_tokens, b.ep_tokens) << "step " << i;
+    EXPECT_EQ(a.num_tokens, a.ep_tokens) << "step " << i;
+    EXPECT_EQ(b.num_tokens, b.ep_tokens) << "step " << i;
+    idle1 += (b.real_rows == 0) ? 1 : 0;
+    prompt1 += b.prompt_rows > 0 ? 1 : 0;
+    verify0 += a.verify_rows;
+    flagged += a.flagged + b.flagged;
+  }
+  EXPECT_GT(idle1, 0) << "rank 1 never ran an idle (all-pad) step";
+  EXPECT_GT(prompt1, 0) << "rank 1 never held a prompt row";
+  EXPECT_GT(verify0, 0) << "rank 0 never ran a verify row";
+  EXPECT_GT(flagged, 0) << "no row was built behind an unsettled verify frame";
+  // Accepted drafts folded: rank 0's 3 requests of 30 tokens took fewer decode steps
+  // than tokens (each 2-token accept saves one).
+  EXPECT_GT(echo[0].accepted_two + echo[1].accepted_two, 0);
+  EXPECT_LT(echo[0].launches.size(), 30u + 4u);
+  // The ragged buffers hold a whole convoy batch: batch_rows_, not max_num_seqs.
+  for (int r = 0; r < 2; ++r) {
+    EXPECT_EQ(echo[r].rows_cap, loops[r]->batch_rows()) << "rank " << r;
+    EXPECT_GT(loops[r]->batch_rows(), cfg.max_num_seqs) << "rank " << r;
+    EXPECT_LE(echo[r].max_rows, echo[r].rows_cap) << "rank " << r;
+    EXPECT_EQ(echo[r].ids_cap, loops[r]->batch_rows() * (cfg.num_spec_tokens + 1))
+        << "rank " << r;
+  }
+}
+
+// E3b (§2.4 row 43): a convoy assemble that throws after a rendezvous that
+// succeeded. The peer is then launching the step, and its exchanges wait for
+// the failing rank. Two cases, both loops:
+//
+//   * the pad-mode width check (the assembler's tripwire for a report that
+//     left the dead positions out), reached through the test-only pad target:
+//     the failing rank runs the step as an idle rank (one all-pad batch at the
+//     agreed T_group), so a real peer could finish the step's exchanges; then
+//     it fails the convoy;
+//   * T_group past the failing rank's max_num_tokens (ranks with unequal
+//     max_num_tokens): the idle batch cannot be assembled either, so the
+//     failing rank launches nothing and a real peer would wait in the step's
+//     exchanges until its transport gives up.
+//
+// The stub forwards make NO exchange. So what this test proves for the peer is
+// the rendezvous link only: once the failing rank's loop is gone, the peer's
+// next rendezvous fails at once, on the closed link (its log line), well under
+// the convoy's start-up budget of 3 s, and the peer stops through its own
+// fail_convoy. Every accepted request on both ranks gets its terminal. Before
+// E3b the failing rank died in std::terminate.
+namespace {
+struct ThrowRun {
+  bool fatal0 = false, fatal1 = false, done0 = false, done1 = false;
+  double release_ms = -1;
+  size_t launches0 = 0, launches1 = 0, pad_only1 = 0;
+  // Rank 1's all-pad (idle) launch: its shape, and on the async loop whether
+  // it was collected (waited for) and nothing of it is still pending.
+  int32_t idle_tokens = -1, idle_group_tokens = -1, idle_decodes = -1, idle_prefills = -1;
+  int32_t idle_reqs = -1, peer_group_tokens = -1;
+  int collects1 = 0;
+  bool pending1_empty = false;
+  std::string err;
+};
+
+ThrowRun run_assemble_throw(bool async, bool width_check) {
+  ThrowRun out;
+  const int32_t port = free_port();
+  EXPECT_GT(port, 0);
+  ::setenv("TND_EP_WORLD_SIZE", "2", 1);
+  const std::string port_str = std::to_string(port);
+  ::setenv("TND_EP_CONVOY_PORT", port_str.c_str(), 1);
+  ::setenv("TND_EP_CONVOY_TIMEOUT_MS", "3000", 1);
+  server::ServeConfig cfg;
+  cfg.num_blocks = 512;
+  cfg.max_num_seqs = 8;
+  cfg.max_num_tokens = 4096;
+  server::ServeConfig cfg1 = cfg;
+  if (!width_check)
+    cfg1.max_num_tokens = 16;
+  struct Count {
+    std::mutex mu;
+    size_t launches = 0, pad_only = 0;
+  } count[2];
+  // Rank 1's idle launch, by either loop. A marker line goes to stderr at the
+  // launch, so the test can order it against the FATAL line.
+  auto note_idle = [&out](const tnd::BatchAssembler::AssembledBatch &b) {
+    std::fprintf(stderr, "[TEST-IDLE-LAUNCH] rank 1\n");
+    std::fflush(stderr);
+    out.idle_tokens = b.num_tokens;
+    out.idle_group_tokens = b.ep_group_tokens;
+    out.idle_decodes = b.num_decodes;
+    out.idle_prefills = b.num_prefills;
+    out.idle_reqs = b.num_reqs;
+  };
+  auto sync_fn = [&count, &note_idle, &out](int r) {
+    return server::ForwardSampleFn(
+        [r, &count, &note_idle, &out](const tnd::BatchAssembler::AssembledBatch &b,
+                    const server::ServerSamplingParams &, const std::vector<std::vector<int32_t>> *,
+                    const tnd::server::RowSampling *, uint64_t *rid, int32_t *tok, bool *fin,
+                    int32_t *, int32_t *, int32_t *) -> int32_t {
+          int32_t real = 0;
+          for (int32_t i = 0; i < b.num_reqs; ++i) {
+            real += tnd::BatchAssembler::is_pad_req_id(b.req_ids[i], 1 << 16) ? 0 : 1;
+            rid[i] = b.req_ids[i];
+            tok[i] = 5;
+            fin[i] = false;
+          }
+          if (r == 1 && real == 0)
+            note_idle(b);
+          if (r == 0 && out.peer_group_tokens < 0)
+            out.peer_group_tokens = b.ep_group_tokens;
+          std::lock_guard<std::mutex> lk(count[r].mu);
+          ++count[r].launches;
+          count[r].pad_only += real == 0 ? 1 : 0;
+          return b.num_reqs;
+        });
+  };
+  AsyncEcho echo0(8), echo1(8);
+  ::setenv("TND_EP_RANK", "0", 1);
+  auto loop0 = std::make_unique<server::ServeLoop>(cfg, sync_fn(0), x_decode());
+  ::setenv("TND_EP_RANK", "1", 1);
+  auto loop1 = std::make_unique<server::ServeLoop>(cfg1, sync_fn(1), x_decode());
+  if (width_check) {
+    loop0->set_pad_decode_rows(true);
+    loop1->set_pad_decode_rows(true);
+    loop1->force_next_convoy_pad_target_for_test(1);  // below rank 1's 3 real tokens
+  }
+  loop0->open_for_test();
+  loop1->open_for_test();
+  if (async) {
+    server::AsyncForwardFns f0 = echo0.fns();
+    const auto launch0 = f0.launch;
+    f0.launch = [launch0, &out](const tnd::BatchAssembler::AssembledBatch &b,
+                                const server::ServerSamplingParams &sp,
+                                const tnd::server::RowSampling *rs, int32_t slot) {
+      if (out.peer_group_tokens < 0)
+        out.peer_group_tokens = b.ep_group_tokens;
+      launch0(b, sp, rs, slot);
+    };
+    EXPECT_TRUE(loop0->set_async_forward(std::move(f0)));
+    server::AsyncForwardFns f1 = echo1.fns();
+    const auto launch1 = f1.launch;
+    const auto collect1 = f1.collect;
+    f1.launch = [launch1, &note_idle](const tnd::BatchAssembler::AssembledBatch &b,
+                                      const server::ServerSamplingParams &sp,
+                                      const tnd::server::RowSampling *rs, int32_t slot) {
+      int32_t real = 0;
+      for (int32_t i = 0; i < b.num_reqs; ++i)
+        real += tnd::BatchAssembler::is_pad_req_id(b.req_ids[i], 1 << 16) ? 0 : 1;
+      if (real == 0)
+        note_idle(b);
+      launch1(b, sp, rs, slot);
+    };
+    f1.collect = [collect1, &out](int32_t slot, uint64_t *rid, int32_t *tok,
+                                  bool *fin) -> int32_t {
+      ++out.collects1;
+      return collect1(slot, rid, tok, fin);
+    };
+    EXPECT_TRUE(loop1->set_async_forward(std::move(f1)));
+  }
+  auto sink0 = std::make_shared<server::CollectingSink>();
+  auto sink1 = std::make_shared<server::CollectingSink>();
+  server::ServerSamplingParams sp;
+  sp.max_new_tokens = 4;
+  sp.temperature = 0.0f;
+  EXPECT_TRUE(loop0->submit(std::vector<int32_t>(40, 9), sp, sink0).accepted);
+  EXPECT_TRUE(loop1->submit({1, 2, 3}, sp, sink1).accepted);
+
+  ::testing::internal::CaptureStderr();
+  std::thread t0([&] {
+    for (int i = 0; i < 2000 && !loop0->fatal(); ++i)
+      loop0->run_iteration_for_test();
+  });
+  std::thread t1([&] {
+    for (int i = 0; i < 200 && !loop1->fatal(); ++i)
+      loop1->run_iteration_for_test();
+  });
+  t1.join();
+  out.fatal1 = loop1->fatal();
+  // Rank 1's process would stop here; its convoy link closes with the loop.
+  const auto t_gone = std::chrono::steady_clock::now();
+  loop1.reset();
+  out.done1 = sink1->done;
+  t0.join();
+  out.release_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_gone)
+          .count();
+  out.fatal0 = loop0->fatal();
+  loop0.reset();
+  out.done0 = sink0->done;
+  out.err = ::testing::internal::GetCapturedStderr();
+  for (const char *v : {"TND_EP_WORLD_SIZE", "TND_EP_RANK", "TND_EP_CONVOY_PORT",
+                        "TND_EP_CONVOY_TIMEOUT_MS"})
+    ::unsetenv(v);
+  if (async) {
+    out.launches0 = echo0.launches.size();
+    out.launches1 = echo1.launches.size();
+    for (const Launch &l : echo1.launches)
+      out.pad_only1 += l.real_rows == 0 ? 1 : 0;
+    out.pending1_empty = echo1.pending.empty();
+  } else {
+    out.launches0 = count[0].launches;
+    out.launches1 = count[1].launches;
+    out.pad_only1 = count[1].pad_only;
+  }
+  return out;
+}
+}  // namespace
+
+TEST(ConvoyServeLoop, AConvoyAssembleThatThrowsFailsTheConvoy) {
+  for (const bool async : {false, true}) {
+    for (const bool width_check : {true, false}) {
+      SCOPED_TRACE(std::string(async ? "async" : "sync") +
+                   (width_check ? ", pad-mode width check" : ", T_group past max_num_tokens"));
+      const ThrowRun r = run_assemble_throw(async, width_check);
+      EXPECT_TRUE(r.fatal1) << "the rank whose assemble threw did not stop through fail_convoy";
+      EXPECT_NE(r.err.find("FATAL: the EP convoy step failed after its rendezvous: the convoy "
+                           "assemble threw"),
+                std::string::npos)
+          << r.err;
+      EXPECT_TRUE(r.done1) << "the failing rank's request got no terminal";
+      // The assembler's error is out before the idle step runs (the sync idle
+      // forward blocks while a peer cannot exchange).
+      const size_t announced = r.err.find("FATAL: the convoy assemble threw after its rendezvous");
+      EXPECT_NE(announced, std::string::npos) << r.err;
+      if (width_check) {
+        const size_t idle_at = r.err.find("[TEST-IDLE-LAUNCH] rank 1");
+        ASSERT_NE(idle_at, std::string::npos) << "the idle step was never launched";
+        EXPECT_LT(announced, idle_at) << "the failure was announced only after the idle step";
+        EXPECT_LT(idle_at, r.err.find("FATAL: the EP convoy step failed after its rendezvous"))
+            << "fail_convoy ran before the idle step";
+        // The idle batch: the agreed width, prompt-shaped (the round prefills),
+        // pads only.
+        EXPECT_EQ(r.idle_group_tokens, r.peer_group_tokens) << "the idle step's T_group";
+        EXPECT_EQ(r.idle_tokens, r.peer_group_tokens) << "the idle batch is T_group tokens wide";
+        EXPECT_GE(r.idle_tokens, 40);
+        EXPECT_EQ(r.idle_decodes, 0) << "the idle batch is prompt-shaped";
+        EXPECT_EQ(r.idle_prefills, r.idle_reqs);
+        if (async) {
+          EXPECT_EQ(r.collects1, 1) << "the idle launch was not waited for (collected)";
+          EXPECT_TRUE(r.pending1_empty) << "a launch of the failing rank was left uncollected";
+        }
+        EXPECT_NE(r.err.find("past the pad target 1"), std::string::npos)
+            << "the assembler's own message is kept";
+        EXPECT_NE(r.err.find("ran the step as an idle rank"), std::string::npos);
+        EXPECT_EQ(r.launches1, 1u) << "the failing rank runs exactly the failed step, all pads";
+        EXPECT_EQ(r.pad_only1, 1u);
+        EXPECT_EQ(r.launches0, 1u) << "the peer ran the same one step";
+      } else {
+        EXPECT_NE(r.err.find("exceed max_num_tokens 16"), std::string::npos)
+            << "the assembler's own message is kept";
+        EXPECT_NE(r.err.find("could not run the step"), std::string::npos);
+        EXPECT_EQ(r.launches1, 0u) << "the failing rank launched something";
+        if (async)
+          EXPECT_EQ(r.collects1, 0) << "nothing was launched, so nothing is collected";
+      }
+      EXPECT_TRUE(r.fatal0) << "the peer was not released by its next rendezvous";
+      EXPECT_NE(r.err.find("rank 1 closed its heartbeat link"), std::string::npos)
+          << "the peer's round did not fail on the closed link";
+      EXPECT_LT(r.release_ms, 2000.0) << "the peer waited toward the convoy's 3 s budget";
+      EXPECT_TRUE(r.done0) << "the peer's request got no terminal";
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

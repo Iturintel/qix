@@ -133,6 +133,10 @@ def with_pads(batch: dict, pad_lens: Sequence[int], max_tokens_per_pad: int) -> 
                                      np.asarray(rid, dtype=np.uint64)])
     out["req_indices"] = np.concatenate([np.asarray(batch["req_indices"], dtype=np.int32),
                                          np.asarray(ridx, dtype=np.int32)])
+    if "spec_k" in batch:
+        # MTP pairs (`memory_probe._row_batch(pairs=True)`): a pad row has no draft
+        out["spec_k"] = np.concatenate([np.asarray(batch["spec_k"], dtype=np.int32),
+                                        np.zeros(len(lens), dtype=np.int32)])
     n_dec = sum(1 for n in lens if n == 1)
     out["num_reqs"] = n0 + len(lens)
     out["num_tokens"] = int(qsl[-1])
@@ -160,9 +164,14 @@ def stamp(batch: dict, *, peer_multi: int = 0, peer_single: bool = False,
                                    merge_context)
     n_real_prefill = int(batch.get("num_prefills", 0)) - sum(
         1 for i in range(n) if ridx[i] == -1 and lens[i] > 1)
+    # Under MTP pad mode a pair (a row with a draft, ``spec_k`` > 0) is prefill-class, as
+    # the C++ report counts it (`csrc/server/ep_row_shape.h`, `counts_as_prefill`); a
+    # batch without ``spec_k`` (MTP off) has none.
+    spec_k = batch.get("spec_k")
+    n_pairs = (sum(1 for i in real if int(spec_k[i]) > 0) if spec_k is not None else 0)
     plan = (int(batch["num_tokens"]), max(multi, int(peer_multi)),
             int(single or peer_single),
-            int(n_real_prefill > 0 or peer_prefill or any(
+            int(n_real_prefill > 0 or n_pairs > 0 or peer_prefill or any(
                 ridx[i] == -1 and lens[i] > 1 for i in range(n))),
             int(route), ctx)
     out = dict(batch)
@@ -180,18 +189,31 @@ def two_routes(plan: EpLockstepPlan) -> bool:
 def ep_warm_steps(rows: int, decodes: int, block_size: int, max_blocks_per_seq: int,
                   vocab_size: int, max_tokens: int, blocks: int, depth: int = 0, *,
                   routes: Sequence[int] = (LOCKSTEP_ROUTE_NONE,),
-                  merge_context: bool = False) -> list:
+                  merge_context: bool = False, pairs: bool = False) -> list:
     """``[(label, step_class, batch)]``: the warm steps, in the order they must run, each
     stamped with its lockstep agreement. Every argument must be the same on every rank
     (agree them first). The block layout is `tnd.memory_probe.serve_steps`': decode row
     ``j`` owns blocks ``j*k .. j*k+k-1`` (``k`` blocks hold 3 tokens), the fresh prompt the
     blocks after them, the deep sequence the blocks after the prompt. Every row reads only
-    positions an earlier step wrote."""
+    positions an earlier step wrote.
+
+    ``pairs`` (DeepSeek-V4 MTP with pad mode, `GenerationModelRunner._serves_pairs`, E3b
+    of): every decode row is an MTP pair, built by the row
+    builder the memory probe uses (`memory_probe._row_batch(pairs=True)`): two positions,
+    ``spec_k`` 1, prefill-class in the agreement as the C++ report counts it. So every
+    step with a real row is a prompt-class round and runs the MTP convoy step
+    (`V4ForCausalLM._lockstep_mtp_step`) with its one MTP exchange. Row ``j`` owns blocks
+    for 4 tokens (a pair at position 2 writes positions 2 and 3), and a pair counts 2
+    tokens against ``max_tokens``. The decode-shaped round (``peer_decode_pads``: a peer's
+    1-token decode rows, this rank idle) does not exist under pad mode: the same class is
+    then a peer's pairs, this rank idle, a prompt-class round of prompt-shaped pad rows.
+    ``pairs`` False: the steps are exactly those of MTP off."""
     from tnd.memory_probe import _deep_steps, _row_batch
     bs = int(block_size)
     rows = int(rows)
     mbps = int(max_blocks_per_seq)
-    k = -(-3 // bs)
+    w = 2 if pairs else 1                        # tokens of one decode row
+    k = -(-(2 + w) // bs)
     kp = -(-rows // bs)
     if rows <= 0 or kp > blocks:
         raise ValueError(f"a {rows}-token prompt needs {kp} blocks, the pool maps {blocks}")
@@ -204,7 +226,7 @@ def ep_warm_steps(rows: int, decodes: int, block_size: int, max_blocks_per_seq: 
     routes = tuple(routes) or (LOCKSTEP_ROUTE_NONE,)
 
     def batch_of(rs, dec):
-        return _row_batch(rs, dec, bs, mbps, vocab_size)
+        return _row_batch(rs, dec, bs, mbps, vocab_size, pairs=pairs and dec > 0)
 
     steps: list = []
 
@@ -220,16 +242,17 @@ def ep_warm_steps(rows: int, decodes: int, block_size: int, max_blocks_per_seq: 
 
     add(f"prompt of {rows} tokens", "own_prompt_first_chunk",
         batch_of([(0, rows, prompt_blocks)], 0))
-    deep = _deep_steps(rows, depth, bs, mbps, vocab_size, spare, deep0)
+    deep = _deep_steps(rows, depth, bs, mbps, vocab_size, spare, deep0, pairs=pairs)
     for i, (label, b) in enumerate(deep):
         cls = ("decode_at_depth" if i == len(deep) - 1
                else "own_prompt_first_chunk" if i == 0 else "own_prompt_chunk_at_depth")
         add(label, cls, b)
+    kind = " (MTP pairs)" if pairs else ""
     if d >= 1:
         add(f"{d} one-token prompts", "one_token_prompts",
             batch_of([(0, 1, b) for b in own], 0))
-        add(f"decode at {d} rows", "decode_rows", batch_of([(1, 1, b) for b in own], d))
-        dm = min(d - 1, int(max_tokens) - rows)
+        add(f"decode at {d} rows{kind}", "decode_rows", batch_of([(1, 1, b) for b in own], d))
+        dm = min(d - 1, (int(max_tokens) - rows) // w)
         if dm >= 1:
             add(f"{dm} decode rows beside a prompt of {rows} tokens", "decode_beside_prompt",
                 batch_of([(2, 1, b) for b in own[:dm]] + [(0, rows, prompt_blocks)], dm))
@@ -244,9 +267,9 @@ def ep_warm_steps(rows: int, decodes: int, block_size: int, max_blocks_per_seq: 
         # A peer's prompt takes no row of this rank: a full rank serves all `d` decode rows
         # and its pad rows go past them (`BatchAssembler::max_rows`,
         # the convoy's pad-row capacity). Its own prompt above takes one of the d.
-        dp = min(d, int(max_tokens) - rows)
+        dp = min(d, (int(max_tokens) - rows) // w)
         if dp >= 1:
-            add(f"{dp} decode rows padded for a peer's prompt of {rows} tokens",
+            add(f"{dp} decode rows{kind} padded for a peer's prompt of {rows} tokens",
                 "peer_prompt_pads_beside_decode",
                 with_pads(batch_of([(2, 1, b) for b in own[:dp]], dp), [rows], pad_max),
                 peer_multi=1, peer_prefill=True)
@@ -254,6 +277,14 @@ def ep_warm_steps(rows: int, decodes: int, block_size: int, max_blocks_per_seq: 
         with_pads(_empty(mbps, vocab_size), [rows], pad_max),
         peer_multi=1, peer_prefill=True)
     p = max(1, d)
+    if pairs:
+        # Pad mode: a peer's p pairs are p prefill-class rows of 2 tokens, so this idle
+        # rank's pads are prompt-shaped, 2p tokens, and it runs the MTP convoy step's
+        # dummy (every main layer, then the MTP FFN). No decode-shaped round exists.
+        add(f"a peer's decode of {p} MTP pairs, this rank idle", "peer_decode_pads",
+            with_pads(_empty(mbps, vocab_size), [2 * p], pad_max),
+            peer_multi=p, peer_prefill=True)
+        return steps
     add(f"a peer's decode of {p} rows, this rank idle", "peer_decode_pads",
         with_pads(_empty(mbps, vocab_size), [1] * p, pad_max), peer_single=True)
     return steps
@@ -284,13 +315,27 @@ def clear_pad_planes(batch: dict) -> dict:
     return batch
 
 
-def exchange_signature(batch: dict, merge_context: bool = False) -> tuple:
+def exchange_signature(batch: dict, merge_context: bool = False,
+                       mtp_bound: Optional[int] = None) -> tuple:
     """What one warm step makes this rank exchange: the agreement and the per-kind route's
     forwards (`tnd._ep_runner.schedule`, which raises when the batch and the agreement
-    disagree). Equal on every rank means the same exchanges in the same order."""
+    disagree). Equal on every rank means the same exchanges in the same order.
+
+    ``mtp_bound`` (MTP with pad mode under EP: the model's request-slot bound, the one
+    `V4ForCausalLM._decode_pad` reads, the group's smallest by `_agree_ep_start`): the
+    step is the MTP convoy step instead, ONE forward whose exchanges are every main layer
+    at T_group and then the MTP FFN (`_ep_mtp_moe`) at ``W_mtp = min(T_group,
+    mtp_bound)``, the units and pads of `V4ForCausalLM.ep_exchange_plan`. Such a step must
+    be prompt-class (``has_prefill``); a decode-shaped one raises, as the model does."""
     plan = plan_from_batch(batch)
     if plan is None:
         raise ValueError("a warm step without an ep_lockstep agreement")
+    if mtp_bound is not None:
+        if not plan.has_prefill:
+            raise ValueError("an MTP convoy step where no rank prefills: under pad mode "
+                             "every round with a real row is prompt-class")
+        return (plan.tokens, plan.has_prefill, "one forward", "main", plan.tokens,
+                "mtp", min(int(plan.tokens), int(mtp_bound)))
     n = int(batch["num_reqs"])
     qsl = np.asarray(batch["query_start_loc"], dtype=np.int64)[:n + 1]
     lens = [int(x) for x in np.diff(qsl)]

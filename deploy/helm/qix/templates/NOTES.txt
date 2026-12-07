@@ -1,0 +1,24 @@
+qix is starting: {{ .Values.model }} on {{ .Values.gpus }} GPU(s).
+
+The first start downloads the model and builds its kernels; it can take many minutes. Watch it:
+
+  kubectl --namespace {{ .Release.Namespace }} logs -f deployment/{{ include "qix.fullname" . }}
+  kubectl --namespace {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }} -w
+
+The pod turns Ready when GET /health answers 200. Then reach it from your machine:
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ include "qix.fullname" . }} 8000:{{ .Values.service.port }}
+
+  curl http://127.0.0.1:8000/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model": "{{ .Values.model }}", "messages": [{"role": "user", "content": "Hello"}]}'
+
+WARNING: the server has no authentication and no TLS. Anyone who can reach the Service
+({{ include "qix.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}, type {{ .Values.service.type }}) can use the model.
+{{- if ne .Values.service.type "ClusterIP" }}
+service.type is {{ .Values.service.type }}: the server may be reachable from outside the cluster. Restrict it
+(loadBalancerSourceRanges, a NetworkPolicy, or an authenticating proxy in front) before you send real traffic.
+{{- else }}
+Keep it ClusterIP, add a NetworkPolicy to limit which pods reach it, and put an authenticating proxy in front
+before you expose it outside the cluster.
+{{- end }}

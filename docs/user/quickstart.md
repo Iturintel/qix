@@ -7,8 +7,10 @@ and shows how to read the lines the launcher prints at start.
 
 There are two ways. Both give you the `qix-serve` command this page uses.
 
-**Install the wheel** with `uv` (recommended) or `pip`. No C++ compiler is needed, but the serving
-machine must have a CUDA toolkit with `nvcc`: FlashInfer may compile an attention kernel at warm-up:
+**Install the wheel** with `uv` (recommended) or `pip`. The serving machine needs a C compiler and
+the Python headers (Triton builds a small launcher with them), and a CUDA toolkit with `nvcc`, or
+FlashInfer's prebuilt kernels (see [installation.md](installation.md#serving-with-the-driver-only)). Without either, FlashInfer cannot compile its attention kernels
+and a model that uses FlashInfer refuses to start:
 
 ```bash
 uv venv --python 3.12 && source .venv/bin/activate
@@ -18,7 +20,24 @@ uv pip install iturai-qix --find-links ./wheels/
 `./wheels/` is a folder that holds the qix wheel files; the installer picks the one for your
 Python, so you type no version. The wheel is not on PyPI yet: once it is, the line is
 `uv pip install iturai-qix` alone. [installation.md](installation.md#install-the-wheel) lists what
-the machine needs and how to fill that folder.
+the machine needs and how to fill that folder. Any Python from 3.10 to 3.13 works.
+
+Once the wheel is on PyPI, one line installs and starts the server, with no environment to manage
+([installation.md](installation.md#one-line-with-uvx)):
+
+```bash
+uvx --python 3.12 --from iturai-qix qix-serve --model Qwen/Qwen2.5-7B-Instruct
+```
+
+On a machine with only the NVIDIA driver, add the prebuilt kernels before the first start
+([installation.md](installation.md#serving-with-the-driver-only) explains each line;
+`python -m tnd.flashinfer_toolchain prebuilt` prints them for your machine):
+
+```bash
+uv pip install "flashinfer-python==0.6.13" "flashinfer-cubin==0.6.13"
+uv pip install "flashinfer-jit-cache==0.6.13" --no-index \
+    --find-links https://flashinfer.ai/whl/cu128/flashinfer-jit-cache/
+```
 
 **Or build from source**, for development: [build-from-source.md](build-from-source.md). A build
 does not put `qix-serve` on your `PATH`. Either install it (`cmake --install build`), or run it

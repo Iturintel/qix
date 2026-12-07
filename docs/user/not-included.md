@@ -38,3 +38,5 @@ The open edition does ship Linux packages and a system service. The `qix` `.deb`
 install with apt and dnf, and the `qix` package adds the `qix` systemd service. They are built from
 `deploy/packages/` and attached to each release ([linux-packages.md](linux-packages.md)). They are
 not the licensed package in the list above, and no file they install is a file the licensed package installs.
+The one-command installer's optional `qix.service` ([install-script.md](install-script.md)) is also a
+different, smaller unit and is open.

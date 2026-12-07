@@ -45,14 +45,16 @@ int32_t free_port() {
 
 // The bucket list convoy_config_from_env builds for a rank of an EP4 group,
 // with the given TND_EP_CONVOY_BUCKETS (nullptr: unset).
-std::vector<int32_t> env_buckets(int32_t max_num_seqs, const char *list) {
+std::vector<int32_t> env_buckets(int32_t max_num_seqs, const char *list,
+                                 int32_t max_num_tokens = 0, int32_t num_spec_tokens = 0) {
   ::setenv("TND_EP_WORLD_SIZE", "4", 1);
   ::setenv("TND_EP_RANK", "0", 1);
   if (list == nullptr)
     ::unsetenv("TND_EP_CONVOY_BUCKETS");
   else
     ::setenv("TND_EP_CONVOY_BUCKETS", list, 1);
-  const std::vector<int32_t> b = tnd::convoy_config_from_env(max_num_seqs).graph_buckets;
+  const std::vector<int32_t> b =
+      tnd::convoy_config_from_env(max_num_seqs, max_num_tokens, num_spec_tokens).graph_buckets;
   ::unsetenv("TND_EP_CONVOY_BUCKETS");
   ::unsetenv("TND_EP_WORLD_SIZE");
   ::unsetenv("TND_EP_RANK");
@@ -127,4 +129,33 @@ TEST(ConvoyBuckets, ExportedListWins) {
   const std::vector<int32_t> pow2 = env_buckets(128, "1,2,4,8,16,32,64,128");
   EXPECT_EQ(pow2, (std::vector<int32_t>{1, 2, 4, 8, 16, 32, 64, 128}));
   EXPECT_EQ(decode_round(pow2, {32, 33, 32, 31}), (std::vector<int32_t>{64, 64, 64, 64}));
+}
+
+// E4 of under DeepSeek-V4 MTP (K = 1) every decode
+// row is a pair of two tokens, so a rank of 128 pairs reports T_r = 256, and
+// tnd-serve exports the verify graphs' token widths 2 x Bb. The cap is
+// min(2 x max_num_seqs, max_num_tokens), never below max_num_seqs, and
+// max_num_seqs stays in the list. Without speculation nothing changes.
+TEST(ConvoyBuckets, UnderMtpTheCapIsTwiceMaxNumSeqsWithinTheTokenBudget) {
+  EXPECT_EQ(tnd::convoy_bucket_cap(128, 8192, 0), 128);
+  EXPECT_EQ(tnd::convoy_bucket_cap(128, 8192, 1), 256);
+  EXPECT_EQ(tnd::convoy_bucket_cap(128, 200, 1), 200);   // the token budget binds
+  EXPECT_EQ(tnd::convoy_bucket_cap(128, 64, 1), 128);     // never below max_num_seqs
+  EXPECT_EQ(tnd::convoy_bucket_cap(128, 0, 1), 256);      // no budget given
+  const char *pairs = "2,4,8,16,24,32,48,64,96,128,160,192,256";
+  // no speculation: the exported widths past max_num_seqs are dropped, as before
+  EXPECT_EQ(env_buckets(128, pairs, 8192, 0),
+            (std::vector<int32_t>{2, 4, 8, 16, 24, 32, 48, 64, 96, 128}));
+  // K = 1: every width up to 2 x 128 stays
+  const std::vector<int32_t> mtp = env_buckets(128, pairs, 8192, 1);
+  EXPECT_EQ(mtp, (std::vector<int32_t>{2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 256}));
+  // K = 1 with a 200-token budget: 256 dropped, 128 (max_num_seqs) kept
+  EXPECT_EQ(env_buckets(128, pairs, 200, 1).back(), 192);
+  // max_num_seqs 100 under MTP: widths up to 200 kept, 100 appended
+  const std::vector<int32_t> b100 = env_buckets(100, pairs, 8192, 1);
+  EXPECT_EQ(b100.back(), 192);
+  EXPECT_TRUE(std::find(b100.begin(), b100.end(), 100) != b100.end());
+  // a full rank of 128 pairs beside smaller ranks: every rank rounds to 256
+  EXPECT_EQ(decode_round(mtp, {256, 6, 0, 130}), (std::vector<int32_t>{256, 256, 256, 256}));
+  EXPECT_EQ(decode_round(mtp, {50, 6, 0, 2}), (std::vector<int32_t>{64, 64, 64, 64}));
 }

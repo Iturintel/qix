@@ -111,8 +111,8 @@ class AliasingTest(unittest.TestCase):
 class MixedStepSlotTest(unittest.TestCase):
     """A spec step that carries a prompt row seeds that row's draft BY SLOT.
 
-    `_forward_spec` runs the step's non-verify rows through `_forward_paged`
-    first, then the verify rows. Until 2026-11-10 the first call dropped
+    `_forward_paged` runs the step's non-verify rows first, then the verify rows
+    (`_pairs_into`). Until 2026-11-10 the first call dropped
     `spec_slots`, so a prompt row's seed fell back to its first block id -- an
     index into the slot-sized `_spec_draft`. Here prompt B's first block is 3
     and verifying request A owns slot 3: B's seed overwrote A's draft, and A

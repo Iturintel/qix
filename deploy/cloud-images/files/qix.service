@@ -1,0 +1,33 @@
+# Runs the qix container. Docker restarts it (--restart unless-stopped); systemd starts and stops it.
+# The host port is QIX_HOST:QIX_PORT (default 127.0.0.1:8000). Inside the container qix always listens on 0.0.0.0:8000
+# and keeps its caches under /cache, which is /var/lib/qix on the host (owned by uid 1000, the container's user).
+# The settings come from /run/qix/qix.env: qix-firstboot configure writes it, in plain KEY=value lines, from
+# /etc/qix/qix.env or the user-data. docker --env-file reads every line literally, so it never reads /etc/qix/qix.env.
+# QIX_SKIP_DOCTOR=1: qix-firstboot doctor already ran qix-doctor and only reports. Without it the image's entrypoint
+# runs qix-doctor again and a FAIL there stops the server, so the doctor would block the start after all.
+# Installed by deploy/cloud-images/files/install.sh.
+[Unit]
+Description=qix inference server (container)
+Requires=docker.service qix-firstboot.service
+After=docker.service qix-firstboot.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=QIX_HOST=127.0.0.1
+Environment=QIX_PORT=8000
+Environment=QIX_IMAGE=ghcr.io/iturintel/qix:latest
+EnvironmentFile=/etc/qix/image.env
+EnvironmentFile=/run/qix/qix.env
+ExecStartPre=-/usr/bin/docker rm -f qix
+ExecStart=/usr/bin/docker run -d --name qix --gpus all --ipc=host --restart unless-stopped \
+    --env-file /run/qix/qix.env \
+    -e QIX_HOST=0.0.0.0 -e QIX_PORT=8000 -e QIX_CACHE_DIR=/cache/qix -e HF_HOME=/cache/huggingface \
+    -e QIX_SKIP_DOCTOR=1 \
+    -p ${QIX_HOST}:${QIX_PORT}:8000 -v /var/lib/qix:/cache ${QIX_IMAGE}
+ExecStop=/usr/bin/docker stop -t 60 qix
+TimeoutStartSec=30min
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

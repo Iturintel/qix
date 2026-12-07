@@ -1,0 +1,3 @@
+# Put a wheel here to build the image from it instead of PyPI (see the Dockerfile). Wheels are never committed.
+*
+!.gitignore

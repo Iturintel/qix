@@ -2,6 +2,7 @@
 #include "csrc/core/batch_assembler.h"
 #include "csrc/sampling/grammar_state.h"
 #include <xgrammar/xgrammar.h>
+#include <algorithm>
 
 namespace tnd {
 namespace {
@@ -873,6 +874,126 @@ TEST_F(BatchAssemblerTest, DecodeRegionHoldsVerifyRows) {
                                              b.positions[first] % block_size_)
             << "row " << r;
     }
+}
+
+// Pad mode (set_pad_decode_rows, DeepSeek-V4 MTP): request 2 (K = 0) has no
+// draft, so its 1-token decode row gets a dead second position (token 0, slot
+// -1, position 0) and samples its first; request 1 verifies; request 3 is a
+// prompt. seq_len and max_seq_len stay; the fold advances request 2 by one
+// token. With one budget token left the row waits. A convoy batch
+// (pad_to_tokens > 0) is padded the same way, and the convoy's own pad rows
+// (prompt-shaped, never pairs) come after every real row. Pad mode off
+// assembles today's layout, on a convoy batch too.
+TEST_F(BatchAssemblerTest, PadModeGivesEveryDecodeRowTwoPositions) {
+    scheduler_->set_pad_decode_rows(true);
+    assembler_->set_pad_decode_rows(true);
+    for (uint64_t id = 1; id <= 2; ++id) {
+        std::vector<int32_t> p(16, static_cast<int32_t>(100 * id));
+        scheduler_->add_request(id, p.data(), 16, 32, TaskType::GENERATE, nullptr,
+                                /*num_spec_tokens=*/id == 1 ? 1 : 0);
+    }
+    fold_emitting_rows(*scheduler_, scheduler_->schedule());
+    std::vector<int32_t> p3(10, 300);
+    scheduler_->add_request(3, p3.data(), 10, 32);
+    const ScheduleResult s = scheduler_->schedule();
+    ASSERT_EQ(s.num_scheduled, 3);
+    auto b = assembler_->assemble(s, *block_mgr_, *scheduler_);
+    EXPECT_EQ(std::vector<uint64_t>(b.req_ids, b.req_ids + 3), (std::vector<uint64_t>{2, 1, 3}));
+    expect_counts(b, {3, 14, 2, 1, 4, 2});
+    EXPECT_EQ(b.max_seq_len, 18);
+    expect_values(b.spec_k, {0, 1, 0}, "spec_k");
+    expect_values(b.query_start_loc, {0, 2, 4, 14}, "query_start_loc");
+    expect_values(b.seq_lens, {17, 18, 10}, "seq_lens");
+    expect_values(b.sample_indices, {0, 3, 13}, "sample_indices");
+    expect_values(b.positions, {16, 0, 16, 17, 0}, "positions");
+    expect_values(b.token_ids, {7, 0, 7, 0, 300}, "token_ids");
+    const int32_t slot0 = b.slot_mapping[0];
+    EXPECT_GE(slot0, 0);
+    EXPECT_EQ(b.slot_mapping[1], -1);
+    const int32_t idx2 = b.req_indices[0];
+    // A convoy batch: 13 scheduled tokens + 1 dead position = 14 real tokens
+    // (T_r), padded to the group's 17 by one prompt-shaped pad row of 3.
+    auto c = assembler_->assemble(s, *block_mgr_, *scheduler_, /*pad_to_tokens=*/17,
+                                  /*pad_as_prefill=*/true);
+    expect_counts(c, {4, 17, 2, 2, 4, 2});
+    EXPECT_EQ(std::vector<uint64_t>(c.req_ids, c.req_ids + 3), (std::vector<uint64_t>{2, 1, 3}));
+    EXPECT_TRUE(BatchAssembler::is_pad_req_id(c.req_ids[3], assembler_->max_rows()));
+    expect_values(c.spec_k, {0, 1, 0, 0}, "convoy spec_k");
+    expect_values(c.query_start_loc, {0, 2, 4, 14, 17}, "convoy query_start_loc");
+    expect_values(c.sample_indices, {0, 3, 13, 16}, "convoy sample_indices");
+    expect_values(c.positions, {16, 0, 16, 17, 0}, "convoy positions");
+    expect_values(c.token_ids, {7, 0, 7, 0, 300}, "convoy token_ids");
+    EXPECT_EQ(c.slot_mapping[0], slot0);
+    EXPECT_EQ(c.slot_mapping[1], -1) << "the dead position writes no KV";
+    for (int32_t t = 14; t < 17; ++t) {
+        EXPECT_EQ(c.slot_mapping[t], -1) << "convoy pad token " << t;
+        EXPECT_EQ(c.positions[t], t - 14) << "a convoy pad row is prompt-shaped, not a pair";
+    }
+    // A width that leaves the dead position out is refused loudly.
+    EXPECT_THROW(assembler_->assemble(s, *block_mgr_, *scheduler_, /*pad_to_tokens=*/13,
+                                      /*pad_as_prefill=*/true),
+                 std::runtime_error);
+    // Pad mode off: the layout a fresh assembler writes, on a convoy batch too.
+    // c_off checks the six counts only: the depth of the assertion this
+    // replaced (2026-12-03), not a byte-for-byte check of the convoy layout.
+    assembler_->set_pad_decode_rows(false);
+    auto c_off = assembler_->assemble(s, *block_mgr_, *scheduler_, /*pad_to_tokens=*/13,
+                                      /*pad_as_prefill=*/true);
+    expect_counts(c_off, {3, 13, 2, 1, 3, 1});
+    auto off = assembler_->assemble(s, *block_mgr_, *scheduler_);
+    BatchAssembler fresh(max_seqs_, max_blocks_per_seq_, max_tokens_, block_size_, vocab_size_);
+    auto ref = fresh.assemble(s, *block_mgr_, *scheduler_);
+    expect_counts(off, {3, 13, 2, 1, 3, 1});
+    EXPECT_TRUE(std::equal(off.positions, off.positions + 13, ref.positions));
+    EXPECT_TRUE(std::equal(off.slot_mapping, off.slot_mapping + 13, ref.slot_mapping));
+    EXPECT_TRUE(std::equal(off.token_ids, off.token_ids + 13, ref.token_ids));
+    EXPECT_TRUE(std::equal(off.query_start_loc, off.query_start_loc + 4, ref.query_start_loc));
+    EXPECT_TRUE(std::equal(off.sample_indices, off.sample_indices + 3, ref.sample_indices));
+    // The fold advances request 2 by its one real token.
+    fold_emitting_rows(*scheduler_, s);
+    EXPECT_EQ(scheduler_->get_request_by_index(idx2).num_computed_tokens, 17);
+    EXPECT_EQ(scheduler_->get_request_by_index(idx2).token_ids.size(), 18u);
+    EXPECT_EQ(slot0 % block_size_, 16 % block_size_);
+
+    // One budget token left after a verify row: the 1-token row waits.
+    BlockManager bm(num_blocks_, block_size_, 256, false);
+    SchedulerCore tight(bm, /*max_tokens=*/3, max_seqs_, block_size_, false);
+    tight.set_pad_decode_rows(true);
+    for (uint64_t id = 1; id <= 2; ++id) {
+        const int32_t t = static_cast<int32_t>(id);
+        tight.add_request(id, &t, 1, 8, TaskType::GENERATE, nullptr, id == 1 ? 1 : 0);
+    }
+    fold_emitting_rows(tight, tight.schedule());
+    const auto& w = tight.schedule();
+    ASSERT_EQ(w.num_scheduled, 1);
+    EXPECT_EQ(w.req_ids[0], 1u);
+    EXPECT_EQ(w.num_scheduled_tokens[0], 2);
+    // A one-token budget could never run a padded row: refused.
+    SchedulerCore one(bm, /*max_tokens=*/1, max_seqs_, block_size_, false);
+    EXPECT_THROW(one.set_pad_decode_rows(true), std::invalid_argument);
+}
+
+// Decode-shaped convoy pads (pad_as_prefill false) beside a pair: under pad
+// mode a padded row is prefill-class in the report, so a round that holds one
+// never asks for decode pads. If it does, the assembler stops loudly. With pad
+// mode off the same call pads the 1-token row's round with 1-token rows.
+TEST_F(BatchAssemblerTest, PadModeRefusesDecodePadsBesideAPair) {
+    scheduler_->set_pad_decode_rows(true);
+    assembler_->set_pad_decode_rows(true);
+    std::vector<int32_t> p(16, 200);
+    scheduler_->add_request(2, p.data(), 16, 32, TaskType::GENERATE, nullptr,
+                            /*num_spec_tokens=*/0);
+    fold_emitting_rows(*scheduler_, scheduler_->schedule());
+    const ScheduleResult s = scheduler_->schedule();
+    ASSERT_EQ(s.num_scheduled, 1);
+    ASSERT_EQ(s.num_scheduled_tokens[0], 1);
+    EXPECT_THROW(assembler_->assemble(s, *block_mgr_, *scheduler_, /*pad_to_tokens=*/4,
+                                      /*pad_as_prefill=*/false),
+                 std::runtime_error);
+    assembler_->set_pad_decode_rows(false);
+    auto off = assembler_->assemble(s, *block_mgr_, *scheduler_, /*pad_to_tokens=*/4,
+                                    /*pad_as_prefill=*/false);
+    expect_counts(off, {4, 4, 4, 0, 4, 0});
 }
 
 // A 1-token row whose token is in flight (nothing left to copy) keeps

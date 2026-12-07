@@ -496,6 +496,9 @@ public:
     loop_->set_graph_planner(p);
   }
 
+  // DeepSeek-V4 MTP, before serve(): see ServeLoop::set_pad_decode_rows.
+  void set_pad_decode_rows(bool on) { loop_->set_pad_decode_rows(on); }
+
   // Convoy wire v7: see ServeLoop::set_lockstep_route.
   bool set_lockstep_route(int32_t static_max_tokens) {
     return loop_->set_lockstep_route(static_max_tokens);
@@ -713,6 +716,10 @@ PYBIND11_MODULE(_tnd_server, m) {
            py::arg("handle"),
            "Attach the model runner's CUDA-graph planner before serve(): every "
            "batch then carries its plan (batch['graph_plan'], batch['row_plans']).")
+      .def("set_pad_decode_rows", &tnd::server::Server::set_pad_decode_rows,
+           py::arg("on"),
+           "DeepSeek-V4 MTP, before serve(): every decode row gets two positions; "
+           "a 1-token row is padded with a dead one (slot -1, position 0).")
       .def("set_lockstep_route", &tnd::server::Server::set_lockstep_route,
            py::arg("static_max_tokens"),
            "EP convoy, before serve(): rank 0 prices each step's DeepSeek-V4 "

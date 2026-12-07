@@ -98,7 +98,7 @@ GAIN_MAX = 64.0                     # the bisection's upper end
 # window is not full). 1,920 positions put the fitted rate within about 1 point.
 FIT_TOKENS, FIT_SKIP, BLOCK = 2048, 128, 128
 # One request per forward: the ragged (many-request) roads off, as the dummy's tests run.
-STEP_ENV = {"TND_V4_MTP_RAGGED": "0", "TND_V4_RAGGED": "0"}
+STEP_ENV = {"TND_V4_RAGGED": "0"}
 
 
 def follows(vals: dict, damp: float = 0.1) -> None:

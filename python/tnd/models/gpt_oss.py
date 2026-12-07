@@ -1314,6 +1314,8 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
                 f"gpt-oss on CUDA needs FlashInfer's sink wrapper for head_dim {self.head_dim} and "
                 f"page size {page} (supported: {sorted(FLASHINFER_SUPPORTED)}); there is no other "
                 f"sink attention on CUDA")
+        from tnd import flashinfer_toolchain
+        flashinfer_toolchain.require_kernels()  # a no-op once the decode attach ran it
         workspace = getattr(getattr(kv_cache, "_flashinfer_runner", None), "_workspace", None)
         if workspace is None:
             eager = getattr(kv_cache, "_gpt_oss_sink_runners", None)

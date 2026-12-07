@@ -1,10 +1,11 @@
 """DeepSeek-V4's MTP verify step under the graph planner (the C++ graph
 planner), CPU-only.
 
-`V4ForCausalLM._verify_paged` replays the recording the step's plan names, timed,
-and keeps its old rule (the smallest bucket that holds the rows) when the plan
-names none of its verify recordings for these rows. `_VerifyGraphs.register`
-declares one planner family per lane width with no eager price. The tests hand the
+`V4ForCausalLM._decode_pairs` (the verify rows of `_decode_rows`) replays the
+recording the step's plan names, timed, and keeps its old rule (the smallest
+bucket that holds the rows) when the plan names none of its verify recordings
+for these rows. `_VerifyGraphs.register` declares one planner family per lane
+width with no eager price. The tests hand the
 model explicit `tnd.graph_family.StepPlan` bytes and a stub graph bank: no planner,
 no GPU.
 """
@@ -52,7 +53,7 @@ class _Planner:
 
 
 class _Bank:
-    """What `_verify_paged` reads of `_VerifyGraphs`: the gate, the buckets, run."""
+    """What `_decode_pairs` reads of `_VerifyGraphs`: the gate, the buckets, run."""
 
     def __init__(self, buckets=(1, 2, 4, 8)):
         self.buckets = list(buckets)
@@ -107,7 +108,7 @@ def _step(m, B=3):
     pos = torch.arange(2 * B) + 100
     sl = torch.arange(2 * B) + 1000
     bt = torch.ones(B, 4, dtype=torch.int32)
-    return m._verify_paged(ids, pos, sl, bt, 102)
+    return m._decode_step(ids, pos, sl, bt, 102, groups=2)
 
 
 def test_the_plan_s_recording_replays_timed():

@@ -28,8 +28,8 @@ What is pinned, on the CPU:
    each block boundary that holds a plane, then adds 1, 127 or 300 tokens of its
    own. Flag ``needed`` against ``all``: B's draft, its draft logits and the MTP
    entries B's kept row reads are equal.
-4. `MergedStepTest`: the same comparison for a later chunk inside the merged MTP
-   step (``TND_V4_MTP_RAGGED=1``), beside a verify row.
+4. `MergedStepTest`: the same comparison for a later chunk inside the ragged MTP
+   step (``TND_V4_RAGGED=1``), beside a verify row.
 5. `GateTest`: planes off, the flag at ``all``, a block size other than the MTP
    window, or a needed set as large as the chunk: `decode_rows` gets every row
    and ``chunk_start``, as before. A bad flag value raises, and building a model
@@ -322,8 +322,8 @@ CFG = {**WP.CFG, "num_nextn_predict_layers": 1}
 PLANES, STAGES = 96, 8
 MAX_REQS = 4
 WIDTH = 10                              # block-table columns
-SPLIT = {"TND_V4_MTP_RAGGED": "0", "TND_V4_RAGGED": "0"}
-MERGED = {"TND_V4_MTP_RAGGED": "1", "TND_V4_RAGGED": "1"}
+SPLIT = {"TND_V4_RAGGED": "0"}
+MERGED = {"TND_V4_RAGGED": "1"}
 
 
 class _Cache:
@@ -597,12 +597,13 @@ class CacheHitTest(unittest.TestCase):
         self.assertEqual([], self.differences(ref, got))
 
 
-# ---- 4. the merged MTP step --------------------------------------------------
+# ---- 4. the ragged MTP step --------------------------------------------------
 
 class MergedStepTest(unittest.TestCase):
-    """A later chunk inside the merged MTP step (``TND_V4_MTP_RAGGED=1``,
-    `_forward_merged_spec` -> `_segment_draft` -> `_mtp_chunk`), beside a verify
-    row: flag ``needed`` against ``all``, bit for bit under `_row_linear`."""
+    """A later chunk inside the ragged MTP step (``TND_V4_RAGGED=1``,
+    `_ragged_spec_rows` -> `_seed_segments` -> `_mtp_one_pass`), beside a verify
+    row: flag ``needed`` against ``all``, bit for bit under `_row_linear`. The step
+    makes ONE MTP call, the verify row's two rows first, then the chunk's rows."""
 
     A = req(0, [3, 5, 8, 2])
     X = req(1, [20, 21])
@@ -614,8 +615,8 @@ class MergedStepTest(unittest.TestCase):
             run.step(self.X, other, 0)
             run.step(self.A, prompt[:100], 0)
             tok = int(run.m._spec_draft[self.X.slot])
-            merged = mock.patch.object(R.V4ForCausalLM, "_forward_merged_spec", autospec=True,
-                                       side_effect=R.V4ForCausalLM._forward_merged_spec)
+            merged = mock.patch.object(R.V4ForCausalLM, "_ragged_spec_rows", autospec=True,
+                                       side_effect=R.V4ForCausalLM._ragged_spec_rows)
             with merged as fm, _Spy(len(run.m.stack.blocks)) as spy:
                 run.forward([(self.X, [tok, 0], 20), (self.A, prompt[100:400], 100)],
                             verify=(self.X.slot,))
@@ -625,8 +626,9 @@ class MergedStepTest(unittest.TestCase):
 
     def test_a_later_chunk_in_a_merged_step(self):
         (s_all, d_all, e_all), (s_need, d_need, e_need) = self._run("all"), self._run("needed")
-        self.assertIn((300, 100), s_all.calls, "flag all: the chunk's every row")
-        self.assertIn((28 + 144, None), s_need.calls, "flag needed: the chunk's needed rows")
+        self.assertEqual([(2 + 300, None)], s_all.calls, "flag all: the chunk's every row")
+        self.assertEqual([(2 + 28 + 144, None)], s_need.calls,
+                         "flag needed: the chunk's needed rows")
         self.assertEqual(len(s_all.logits), len(s_need.logits))
         for k, (a, b) in enumerate(zip(s_all.logits, s_need.logits)):
             same(self, (a, b), True, f"decode_rows call {k}: the draft logits")
