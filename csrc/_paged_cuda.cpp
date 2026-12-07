@@ -97,10 +97,11 @@ template <typename T>
 void launch_fused_sample_T(const T *, const uint32_t *, const float *,
                            const int32_t *, const float *, const float *,
                            const uint64_t *, const uint64_t *, const int32_t *,
-                           int32_t *, int32_t *, int, int, int, cudaStream_t);
+                           int32_t *, int32_t *, int, int, int, cudaStream_t,
+                           int);
 template <typename T>
 void launch_fused_greedy_sample_T(const T *, const uint32_t *, const int32_t *,
-                                  int *, int *, int, int, int, cudaStream_t);
+                                  int *, int *, int, int, int, cudaStream_t, int);
 void launch_fused_penalties(float *, const int *, const int *, const float *,
                             const float *, const float *, int, int, int,
                             cudaStream_t);
@@ -108,7 +109,7 @@ void launch_batched_sampling(const float *, int *, const uint64_t *,
                              const uint64_t *, int, int, cudaStream_t);
 template <typename T>
 void launch_apply_grammar_penalty_T(T *, const uint32_t *, int, int,
-                                    cudaStream_t);
+                                    cudaStream_t, int);
 } // namespace tnd
 
 // ---- helpers ----------------------------------------------------------------
@@ -577,13 +578,14 @@ void fused_sample(py::capsule logits, py::capsule bitmasks,
        fi = VW(finished);
   cudaSetDevice(lg.device_id);
   int bs = lg.size(0), vocab = lg.size(1), neos = eo.size(0);
+  int bmw = bm.ndim == 2 ? static_cast<int>(bm.size(1)) : 0; // mask row width
   cudaStream_t st = as_stream(stream);
 #define FS(T)                                                                  \
   tnd::launch_fused_sample_T<T>(                                               \
       lg.ptr<T>(), bm.ptr<uint32_t>(), tp.ptr<float>(), tk.ptr<int32_t>(),     \
       pp.ptr<float>(), mp.ptr<float>(), sd.ptr<uint64_t>(),                    \
       of.ptr<uint64_t>(), eo.ptr<int32_t>(), nt.ptr<int32_t>(),                \
-      fi.ptr<int32_t>(), bs, vocab, neos, st)
+      fi.ptr<int32_t>(), bs, vocab, neos, st, bmw)
   switch (dtype_of(lg)) {
   case DT::F32:
     FS(float);
@@ -606,11 +608,12 @@ void fused_greedy_sample(py::capsule logits, py::capsule bitmasks,
        nt = VW(next_tokens), fi = VW(finished);
   cudaSetDevice(lg.device_id);
   int bs = lg.size(0), vocab = lg.size(1), neos = eo.size(0);
+  int bmw = bm.ndim == 2 ? static_cast<int>(bm.size(1)) : 0; // mask row width
   cudaStream_t st = as_stream(stream);
 #define FG(T)                                                                  \
   tnd::launch_fused_greedy_sample_T<T>(lg.ptr<T>(), bm.ptr<uint32_t>(),        \
                                        eo.ptr<int32_t>(), nt.ptr<int>(),       \
-                                       fi.ptr<int>(), bs, vocab, neos, st)
+                                       fi.ptr<int>(), bs, vocab, neos, st, bmw)
   switch (dtype_of(lg)) {
   case DT::F32:
     FG(float);
@@ -655,10 +658,11 @@ void apply_grammar_penalty(py::capsule logits, py::capsule bitmasks,
   auto lg = VW(logits), bm = VW(bitmasks);
   cudaSetDevice(lg.device_id);
   int bs = lg.size(0), vocab = lg.size(1);
+  int bmw = bm.ndim == 2 ? static_cast<int>(bm.size(1)) : 0; // mask row width
   cudaStream_t st = as_stream(stream);
 #define AGP(T)                                                                 \
   tnd::launch_apply_grammar_penalty_T<T>(lg.ptr<T>(), bm.ptr<uint32_t>(), bs,  \
-                                         vocab, st)
+                                         vocab, st, bmw)
   switch (dtype_of(lg)) {
   case DT::F32:
     AGP(float);

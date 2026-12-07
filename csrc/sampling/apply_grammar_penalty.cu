@@ -91,8 +91,10 @@ __global__ void apply_grammar_penalty_kernel(
     int bit_idx = tid % 32;
     int word_idx = tid / 32;
 
-    uint32_t mask_word = bitmasks[batch_idx * bitmask_size + word_idx];
-    bool allowed = (mask_word >> bit_idx) & 1;
+    // A token past the mask's width (the LM head's padding past the tokenizer's vocab) is
+    // not a token: disallowed, and its word is never read.
+    bool allowed = word_idx < bitmask_size &&
+        ((bitmasks[static_cast<size_t>(batch_idx) * bitmask_size + word_idx] >> bit_idx) & 1);
 
     if (!allowed) {
         logits[batch_idx * vocab_size + tid] = mask_sentinel<T>();
@@ -127,13 +129,13 @@ __global__ void fused_greedy_sample_kernel(
     int local_max_idx = 0;
 
     const T* row_logits = logits + batch_idx * vocab_size;
-    const uint32_t* row_mask = bitmasks + batch_idx * bitmask_size;
+    const uint32_t* row_mask = bitmasks + static_cast<size_t>(batch_idx) * bitmask_size;
 
     for (int i = tid; i < vocab_size; i += blockDim.x) {
         int bit_idx = i % 32;
         int word_idx = i / 32;
-        uint32_t mask_word = row_mask[word_idx];
-        bool allowed = (mask_word >> bit_idx) & 1;
+        // past the mask's width: LM-head padding, not a token
+        bool allowed = word_idx < bitmask_size && ((row_mask[word_idx] >> bit_idx) & 1);
         float val = allowed ? to_float<T>(row_logits[i]) : -1e38f;
         if (val > local_max_val) {
             local_max_val = val;
@@ -183,10 +185,14 @@ void launch_fused_greedy_sample_T(
     int batch_size,
     int vocab_size,
     int num_eos,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int bitmask_words) {
 
     if (batch_size <= 0 || vocab_size <= 0) return;
-    int bitmask_size = (vocab_size + 31) / 32;
+    // The mask's own row width, from its shape: the graph buffers size it from the
+    // tokenizer's vocab, narrower than the LM head's logits; deriving it from the logits read
+    // every row after the first at the wrong offset. <= 0: the old width, for callers without one.
+    int bitmask_size = bitmask_words > 0 ? bitmask_words : (vocab_size + 31) / 32;
     int threads = 1024; // Use max threads for max throughput on wide vocabs
     int shared_mem = (threads / 32) * (sizeof(float) + sizeof(int));
     fused_greedy_sample_kernel<T><<<batch_size, threads, shared_mem, stream>>>(
@@ -201,10 +207,11 @@ void launch_apply_grammar_penalty_T(
     const uint32_t* bitmasks,
     int batch_size,
     int vocab_size,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int bitmask_words) {
 
     if (batch_size <= 0 || vocab_size <= 0) return;
-    int bitmask_size = (vocab_size + 31) / 32;
+    int bitmask_size = bitmask_words > 0 ? bitmask_words : (vocab_size + 31) / 32;
     dim3 block(256);
     dim3 grid((vocab_size + block.x - 1) / block.x, batch_size);
     apply_grammar_penalty_kernel<T><<<grid, block, 0, stream>>>(
@@ -215,7 +222,7 @@ void launch_apply_grammar_penalty_T(
 void launch_apply_grammar_penalty(
     float* logits, const uint32_t* bitmasks,
     int batch_size, int vocab_size, cudaStream_t stream) {
-    launch_apply_grammar_penalty_T<float>(logits, bitmasks, batch_size, vocab_size, stream);
+    launch_apply_grammar_penalty_T<float>(logits, bitmasks, batch_size, vocab_size, stream, 0);
 }
 
 void launch_fused_greedy_sample(
@@ -223,19 +230,19 @@ void launch_fused_greedy_sample(
     const int32_t* eos_ids, int* next_tokens, int* finished,
     int batch_size, int vocab_size, int num_eos, cudaStream_t stream) {
     launch_fused_greedy_sample_T<float>(logits, bitmasks, eos_ids, next_tokens,
-                                        finished, batch_size, vocab_size, num_eos, stream);
+                                        finished, batch_size, vocab_size, num_eos, stream, 0);
 }
 
 // Explicit instantiations for the typed launchers used by the dispatched
 // torch binding (csrc/torch_bindings.cpp). Keeping these out-of-line means
 // host code can declare the templates as `extern` and link against the .cu
 // without needing the kernel definitions in a header.
-template void launch_apply_grammar_penalty_T<float>(float*, const uint32_t*, int, int, cudaStream_t);
-template void launch_apply_grammar_penalty_T<__half>(__half*, const uint32_t*, int, int, cudaStream_t);
-template void launch_apply_grammar_penalty_T<__nv_bfloat16>(__nv_bfloat16*, const uint32_t*, int, int, cudaStream_t);
+template void launch_apply_grammar_penalty_T<float>(float*, const uint32_t*, int, int, cudaStream_t, int);
+template void launch_apply_grammar_penalty_T<__half>(__half*, const uint32_t*, int, int, cudaStream_t, int);
+template void launch_apply_grammar_penalty_T<__nv_bfloat16>(__nv_bfloat16*, const uint32_t*, int, int, cudaStream_t, int);
 
-template void launch_fused_greedy_sample_T<float>(const float*, const uint32_t*, const int32_t*, int*, int*, int, int, int, cudaStream_t);
-template void launch_fused_greedy_sample_T<__half>(const __half*, const uint32_t*, const int32_t*, int*, int*, int, int, int, cudaStream_t);
-template void launch_fused_greedy_sample_T<__nv_bfloat16>(const __nv_bfloat16*, const uint32_t*, const int32_t*, int*, int*, int, int, int, cudaStream_t);
+template void launch_fused_greedy_sample_T<float>(const float*, const uint32_t*, const int32_t*, int*, int*, int, int, int, cudaStream_t, int);
+template void launch_fused_greedy_sample_T<__half>(const __half*, const uint32_t*, const int32_t*, int*, int*, int, int, int, cudaStream_t, int);
+template void launch_fused_greedy_sample_T<__nv_bfloat16>(const __nv_bfloat16*, const uint32_t*, const int32_t*, int*, int*, int, int, int, cudaStream_t, int);
 
 } // namespace tnd

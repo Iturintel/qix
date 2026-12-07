@@ -2,7 +2,8 @@
 
 `apply` runs in `tnd.serve.main` before torch loads. It logs one line of
 package versions, one line with the NVIDIA driver version, and decides
-``FLASHINFER_DISABLE_VERSION_CHECK`` itself.
+``FLASHINFER_DISABLE_VERSION_CHECK`` itself, and ``FLASHINFER_CUDA_ARCH_LIST`` for an SM 12.x
+GPU under a torch CUDA older than 12.9 (`flashinfer_arch_list`).
 
 Why the engine decides that variable: FlashInfer's import-time check compares
 flashinfer-python with flashinfer-cubin and flashinfer-jit-cache. On CUDA 13,
@@ -215,10 +216,68 @@ def describe_versions(versions: Mapping, torch_cuda: Optional[str]) -> str:
             f"verdict reads them")
 
 
+ARCH_LIST_ENV = "FLASHINFER_CUDA_ARCH_LIST"
+
+
+def _cuda_at_least(cuda: Optional[str], major: int, minor: int) -> bool:
+    parts = (cuda or "").split(".")
+    try:
+        return (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0) >= (major, minor)
+    except ValueError:
+        return False
+
+
+def parse_compute_caps(text: Optional[str]) -> list:
+    """``[(12, 0), ...]`` from ``nvidia-smi --query-gpu=compute_cap --format=csv,noheader``."""
+    caps = []
+    for line in (text or "").splitlines():
+        major, _, minor = line.strip().partition(".")
+        if major.isdigit() and minor.isdigit():
+            caps.append((int(major), int(minor)))
+    return caps
+
+
+def nvidia_smi_caps() -> list:
+    """The visible GPUs' compute capabilities from ``nvidia-smi`` (part of the driver); []
+    when it is absent or fails. Same query as `tnd.flashinfer_toolchain.gpu_caps`, kept
+    here because this module imports nothing from tnd."""
+    import subprocess  # noqa: PLC0415
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=20, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse_compute_caps(out)
+
+
+def flashinfer_arch_list(caps, torch_cuda: Optional[str], env: Mapping[str, str]) -> tuple:
+    """Decide ``FLASHINFER_CUDA_ARCH_LIST``. Pure. Returns (value or None, log line or None).
+
+    FlashInfer 0.6.x names an SM 12.x GPU's target ``12.0f`` only under CUDA >= 12.9; under
+    an older torch CUDA (the engine's torch 2.8.0+cu128) its `_normalize_cuda_arch` raises,
+    `CompilationContext` catches it and keeps NO target, and the first prefill plan dies with
+    the wrong message "FlashInfer requires GPUs with sm75 or higher" (1x RTX PRO
+    6000, 2026-12-07). The cu128 flashinfer-jit-cache holds sm_120a kernels, and nvcc 12.8
+    builds compute_120a, so naming the GPU ``12.0a`` serves (measured, same node). Set only
+    when a 12.x GPU is visible and torch's CUDA is older than 12.9; the list then names every
+    visible GPU the way FlashInfer would. An inherited value is never changed."""
+    if ARCH_LIST_ENV in env:
+        return None, None
+    caps = sorted(set(caps or ()))
+    if not any(m == 12 for m, _ in caps) or _cuda_at_least(torch_cuda, 12, 9) or not torch_cuda:
+        return None, None
+    names = [f"{m}.{n}a" if m >= 9 else f"{m}.{n}" for m, n in caps]
+    value = " ".join(names)
+    return value, (f"auto-config: {ARCH_LIST_ENV} = {value} (an SM 12.x GPU under torch CUDA "
+                   f"{torch_cuda}: FlashInfer names SM 12.x only under CUDA >= 12.9 and would "
+                   f"otherwise keep no target arch)")
+
+
 def apply(env: Optional[MutableMapping[str, str]] = None, log: logging.Logger = logger, *,
           md: Callable[[str], str] = importlib.metadata.version,
           find_spec: Callable = importlib.util.find_spec,
-          driver_file: str = DRIVER_FILE) -> dict:
+          driver_file: str = DRIVER_FILE,
+          caps: Optional[Callable[[], list]] = None) -> dict:
     """Read the facts, log them, and write the FlashInfer verdict into ``env``.
     Never raises: a failed probe is logged and the rest still runs. Returns what
     it wrote."""
@@ -238,6 +297,14 @@ def apply(env: Optional[MutableMapping[str, str]] = None, log: logging.Logger = 
     except Exception as e:  # noqa: BLE001
         log.warning("auto-config: driver = unknown -- reading %s failed: %s", driver_file, e)
     written: dict = {}
+    try:
+        value, line = flashinfer_arch_list((caps or nvidia_smi_caps)(), cuda, env)
+        if value:
+            env[ARCH_LIST_ENV] = value
+            written[ARCH_LIST_ENV] = value
+            log.info("%s", line)
+    except Exception as e:  # noqa: BLE001
+        log.warning("auto-config: %s skipped -- %s", ARCH_LIST_ENV, e)
     if not versions:
         log.warning("auto-config: flashinfer verdict skipped -- no package versions were read")
         return written

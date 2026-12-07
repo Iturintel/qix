@@ -198,6 +198,20 @@ def test_the_hint_keeps_the_wheels_flashinfer_inside_its_pin():
     assert "/whl/cu129/" in cmds[1] and '"flashinfer-jit-cache==0.6.17"' in cmds[1]
 
 
+def test_the_hint_pairs_a_cubin_only_when_flashinfer_will_import_it():
+    # no flashinfer-cubin 0.6.17 exists, and 0.6.17 with cubin 0.6.13 is not a
+    # pairing the server unlocks, so `import flashinfer` refused it without the user's own
+    # export. The hint leaves the cubin (and the export) out.
+    cmds = ft.prebuilt_commands("python3", "0.6.17", 128, [(9, 0)])
+    assert "flashinfer-cubin" not in " ".join(cmds)
+    assert not any("FLASHINFER_DISABLE_VERSION_CHECK" in c for c in cmds)
+    assert len(cmds) == 2
+    # A matching release keeps its cubin; 0.6.18 with 0.6.13 is the known pairing.
+    assert '"flashinfer-cubin==0.6.13"' in ft.prebuilt_commands("python3", "0.6.13", 128, [(9, 0)])[0]
+    cmds = ft.prebuilt_commands("python3", "0.6.18", 128, [(10, 3)])
+    assert '"flashinfer-cubin==0.6.13"' in cmds[0] and cmds[-1] == "export FLASHINFER_DISABLE_VERSION_CHECK=1"
+
+
 class _Refused(Exception):
     pass
 
@@ -233,3 +247,19 @@ def test_the_fp8_probe_runs_the_check_only_for_a_flashinfer_pair(monkeypatch):
     monkeypatch.setattr(fa, "FLASHINFER_SUPPORTED", {(128, 16)})
     with pytest.raises(_Refused):
         _fp8_paged_prefill_verdict(hf, args)
+
+
+def test_torch_from_pypi_has_no_local_tag_and_still_names_its_cuda(monkeypatch):
+    # `pip install` takes torch from PyPI, whose version is "2.8.0" (no "+cu128").
+    # The variant was None, so the driver-only refusal printed no install command.
+    from tnd import lib_facts
+    text = {"v": "__version__ = '2.8.0'\ncuda: Optional[str] = '12.8'\n"}
+    monkeypatch.setattr(lib_facts, "torch_version_py_text", lambda *a, **k: text["v"])
+    monkeypatch.setattr(ft, "_dist_version", lambda d: "2.8.0" if d == "torch" else None)
+    assert ft.torch_cuda_variant() == 128
+    text["v"] = "__version__ = '2.8.0'\ncuda: Optional[str] = None\n"
+    assert ft.torch_cuda_variant() is None
+    monkeypatch.setattr(ft, "_dist_version", lambda d: "2.8.0+cpu" if d == "torch" else None)
+    assert ft.torch_cuda_variant() is None
+    monkeypatch.setattr(ft, "_dist_version", lambda d: "2.8.0+cu129" if d == "torch" else None)
+    assert ft.torch_cuda_variant() == 129

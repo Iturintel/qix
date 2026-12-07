@@ -63,6 +63,15 @@ _DEFAULT_BUCKETS: tuple[int, ...] = (128, 256, 512, 1024, 2048)
 _FI_PREFILL_WORKSPACE_MB = 512  # ample for in=2048 single-row prefill
 
 
+def _sticky_fault(e: BaseException) -> str:
+    """The CUDA device fault named in ``e`` (illegal access, launch failure, ...), or "" for an
+    error that leaves the context usable. Out of memory is not one here: a bucket that does not
+    fit falls back to eager prefill, as before."""
+    from tnd.flashinfer_toolchain import device_fault
+    fault = device_fault(str(e))
+    return "" if fault in ("", "out of memory") else fault
+
+
 class PrefillCUDAGraphRunner:
     """Per-bucket prefill CUDA-graph runner for L1-C dual-stream operation.
 
@@ -404,6 +413,15 @@ class PrefillCUDAGraphRunner:
             except Exception as e:  # noqa: BLE001
                 import traceback
                 traceback.print_exc()
+                fault = _sticky_fault(e)
+                if fault:
+                    # An illegal access or a launch failure leaves the CUDA context unusable:
+                    # every later launch fails with it. Falling back to eager here moved the
+                    # failure to an unrelated step (`price_mixed_routes`).
+                    raise RuntimeError(
+                        f"PrefillCUDAGraphRunner: capture of seq_len={bucket} hit a CUDA "
+                        f"device fault ({fault}); the CUDA context is unusable, so the start "
+                        f"stops here: {e}") from e
                 logger.warning(
                     "Prefill graph capture failed for seq_len=%d (%s); "
                     "this bucket will fall back to eager prefill on the "
@@ -416,6 +434,23 @@ class PrefillCUDAGraphRunner:
                 "PrefillCUDAGraphRunner: all bucket captures failed; "
                 "no prefill graphs available."
             )
+
+    def footprint(self) -> tuple[int, int]:
+        """(reserved, allocated) bytes this runner holds on the GPU: its private graph pool's
+        segments and its shared FlashInfer workspace. The C++ graph buffers are not in the
+        caching allocator and are not counted (tens of MiB). `GenerationModelRunner.
+        _measure_memory` keeps the probe's runner alive past the probe and counts
+        this back into what the probe measured."""
+        pool = tuple(self._pool) if isinstance(self._pool, (tuple, list)) else self._pool
+        reserved = allocated = 0
+        for seg in torch.cuda.memory_snapshot():
+            sid = seg.get("segment_pool_id")
+            if (tuple(sid) if isinstance(sid, (tuple, list)) else sid) != pool:
+                continue
+            reserved += int(seg.get("total_size", 0))
+            allocated += int(seg.get("allocated_size", 0))
+        ws = int(self._fi_shared_workspace.numel() * self._fi_shared_workspace.element_size())
+        return reserved + ws, allocated + ws
 
     def _pick_bucket(self, seq_len: int) -> int | None:
         """Smallest captured bucket >= seq_len. None if seq_len exceeds max."""

@@ -108,3 +108,42 @@ def test_parse_driver_and_torch_cuda():
     assert lf.torch_cuda("__version__ = '2.9.0+cu130'\ncuda = '13.0'\nhip = None\n") == "13.0"
     assert lf.torch_cuda("from typing import Optional\n"
                          "cuda: Optional[str] = '12.8'\n") == "12.8"
+
+
+def test_an_sm120_gpu_under_torch_cu128_gets_a_flashinfer_target():
+    #, 1x RTX PRO 6000 (12.0), torch 2.8.0+cu128: FlashInfer kept no target arch and the
+    # first prefill plan died "FlashInfer requires GPUs with sm75 or higher". 12.0a served.
+    assert lf.parse_compute_caps("12.0\n12.0\n") == [(12, 0), (12, 0)]
+    assert lf.flashinfer_arch_list([(12, 0)], "12.8", {})[0] == "12.0a"
+    assert lf.flashinfer_arch_list([(12, 0), (9, 0), (8, 9)], "12.8", {})[0] == "8.9 9.0a 12.0a"
+    # Nothing to do: CUDA >= 12.9 (FlashInfer names it itself), no 12.x GPU, unknown CUDA,
+    # or an operator's value.
+    assert lf.flashinfer_arch_list([(12, 0)], "12.9", {}) == (None, None)
+    assert lf.flashinfer_arch_list([(12, 0)], "13.0", {}) == (None, None)
+    assert lf.flashinfer_arch_list([(10, 0), (9, 0)], "12.8", {}) == (None, None)
+    assert lf.flashinfer_arch_list([(12, 0)], None, {}) == (None, None)
+    assert lf.flashinfer_arch_list([(12, 0)], "12.8", {"FLASHINFER_CUDA_ARCH_LIST": "12.0f"}) == (None, None)
+
+
+def test_apply_writes_the_arch_list_only_when_unset():
+    def fake_md(name):
+        return {"torch": "2.8.0", "flashinfer-python": "0.6.17"}.get(name) or (_ for _ in ()).throw(LookupError)
+
+    class Spec:
+        submodule_search_locations = []
+
+    env = {}
+    out = lf.apply(env, md=fake_md, find_spec=lambda n: None, driver_file="/nonexistent",
+                   caps=lambda: [(12, 0)])
+    assert "FLASHINFER_CUDA_ARCH_LIST" not in out  # torch CUDA unknown: no guess
+    import tempfile
+    d = tempfile.mkdtemp()
+    open(os.path.join(d, "version.py"), "w").write("cuda: Optional[str] = '12.8'\n")
+    Spec.submodule_search_locations = [d]
+    out = lf.apply(env, md=fake_md, find_spec=lambda n: Spec() if n == "torch" else None,
+                   driver_file="/nonexistent", caps=lambda: [(12, 0)])
+    assert out.get("FLASHINFER_CUDA_ARCH_LIST") == "12.0a" and env["FLASHINFER_CUDA_ARCH_LIST"] == "12.0a"
+    env2 = {"FLASHINFER_CUDA_ARCH_LIST": "12.0f"}
+    lf.apply(env2, md=fake_md, find_spec=lambda n: Spec() if n == "torch" else None,
+             driver_file="/nonexistent", caps=lambda: [(12, 0)])
+    assert env2["FLASHINFER_CUDA_ARCH_LIST"] == "12.0f"

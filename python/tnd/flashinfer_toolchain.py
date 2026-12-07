@@ -357,6 +357,17 @@ def torch_cuda_variant() -> Optional[int]:
     _, _, local = v.partition("+")
     if local.startswith("cu") and local[2:].isdigit():
         return int(local[2:])
+    if local:
+        return None  # +cpu, +rocm6.4, ...
+    # PyPI's own torch carries no local tag: torch 2.8.0 from PyPI is "2.8.0" and is a
+    # CUDA 12.8 build. Its torch/version.py still says so (`cuda = '12.8'`). Without this
+    # a plain `pip install` of the wheel printed no install command.
+    from tnd import lib_facts  # noqa: PLC0415 -- imports neither torch nor tnd
+    cuda = lib_facts.torch_cuda(lib_facts.torch_version_py_text())
+    if cuda:
+        major, _, minor = cuda.partition(".")
+        if major.isdigit() and minor.split(".")[0].isdigit():
+            return int(major) * 10 + int(minor.split(".")[0])
     return None
 
 
@@ -455,14 +466,25 @@ def prebuilt_commands(python: str, installed: Optional[str], cu: Optional[int],
     if variant is None or variant not in _PUBLISHED[_published_key(want)]:
         return []
     cubin = cubin_for(want)
+    # flashinfer-cubin has no release newer than 0.6.13, and FlashInfer's import refuses
+    # a mismatched cubin unless FLASHINFER_DISABLE_VERSION_CHECK=1 (jit/env.py
+    # `_get_cubin_dir`). The server sets that variable itself only for a pairing in
+    # `lib_facts._KNOWN_PAIRINGS`; for any other (0.6.17 with 0.6.13, the wheel's default,
+    #) a fix that relied on the user's `export` failed at import in every shell
+    # unit or container without it. Then leave the cubin out: FlashInfer fetches the
+    # trtllm-gen cubins at first use (network, no compiler); the jit-cache alone serves a
+    # Hopper and compiles nothing (1x H100, 2026-12-07).
+    from tnd import lib_facts  # noqa: PLC0415 -- imports neither torch nor tnd
+    paired = cubin == want or any(want == p[0] and cubin == p[1] and cu // 10 >= p[2]
+                                  for p in lib_facts._KNOWN_PAIRINGS)
     first, pip = installer if installer is not None else pip_install(python)
     lines = list(first) + [
-             f'{pip} "flashinfer-python=={want}" "flashinfer-cubin=={cubin}"',
+             f'{pip} "flashinfer-python=={want}"' + (f' "flashinfer-cubin=={cubin}"' if paired else ""),
              f'{pip} "flashinfer-jit-cache=={want}" --no-index '
              f'--find-links {JIT_CACHE_LINKS.format(variant=variant)}']
-    if cubin != want:
-        # flashinfer-cubin has no release newer than 0.6.13; FlashInfer refuses
-        # a version mismatch unless told not to check (jit/env.py `_get_cubin_dir`).
+    if paired and cubin != want:
+        # A known pairing: the server sets the variable itself; the export is for
+        # `import flashinfer` outside it (qix-doctor, a user's own script).
         lines.append("export FLASHINFER_DISABLE_VERSION_CHECK=1")
     return lines
 
