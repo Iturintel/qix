@@ -57,13 +57,27 @@ More runs, and the two scripts to measure your own server: [benchmarks/](https:/
 You need:
 - Linux on x86_64;
 - an NVIDIA GPU and its driver;
-- a CUDA toolkit with `nvcc`, because FlashInfer compiles some attention kernels at first start;
-- Python 3.10 or 3.12.
+- a C compiler and the Python headers (`apt-get install gcc python3-dev` on Debian and Ubuntu), because Triton
+  builds a small launcher with them at first use;
+- a CUDA toolkit with `nvcc`, or FlashInfer's prebuilt kernels (see installation.md). Without one of them a model that
+  uses FlashInfer refuses to start, because FlashInfer would have to compile its attention kernels. With only the driver, install the prebuilt
+  kernels: [docs/user/installation.md](docs/user/installation.md#serving-with-the-driver-only);
+- Python 3.10, 3.11, 3.12 or 3.13.
 
 ```bash
 uv venv --python 3.12 && source .venv/bin/activate
 uv pip install iturai-qix          # or: pip install iturai-qix
 ```
+
+Or start the server with one line and no environment to manage. [uv](https://docs.astral.sh/uv/) fetches Python 3.12,
+the wheel and its dependencies into a cached environment, then runs the server:
+
+```bash
+uvx --python 3.12 --from iturai-qix qix-serve --model Qwen/Qwen2.5-7B-Instruct
+```
+
+That line works once the wheel is on PyPI; until then use `--find-links` as in
+[docs/user/installation.md](docs/user/installation.md#install-the-wheel). Any of 3.10 to 3.13 works after `--python`.
 
 The wheel installs `qix-serve` and pulls the exact `torch` release it was built against. To build from source
 instead, see [docs/user/build-from-source.md](https://github.com/Iturintel/qix/blob/main/docs/user/build-from-source.md). The full install guide, with a
@@ -129,6 +143,7 @@ flowchart LR
 | :--- | :--- |
 | [installation](https://github.com/Iturintel/qix/blob/main/docs/user/installation.md) · [build-from-source](https://github.com/Iturintel/qix/blob/main/docs/user/build-from-source.md) | What a machine needs; the CMake build |
 | [quickstart](https://github.com/Iturintel/qix/blob/main/docs/user/quickstart.md) | One GPU, one request, the start-up log |
+| [cloud-recipes](https://github.com/Iturintel/qix/blob/main/docs/user/cloud-recipes.md) | qix on SkyPilot, RunPod, Vast.ai, Modal or Hugging Face Inference Endpoints |
 | [openai-server](https://github.com/Iturintel/qix/blob/main/docs/user/openai-server.md) | Routes, request fields, streaming |
 | [configuration](https://github.com/Iturintel/qix/blob/main/docs/user/configuration.md) · [supported-models](https://github.com/Iturintel/qix/blob/main/docs/user/supported-models.md) | Derived values and flags; architectures and GPUs |
 | [operations](https://github.com/Iturintel/qix/blob/main/docs/user/operations.md) · [metrics](https://github.com/Iturintel/qix/blob/main/docs/user/metrics.md) · [trusted-network](https://github.com/Iturintel/qix/blob/main/docs/user/trusted-network.md) | Readiness, shutdown, `/metrics`, what qix listens on |
