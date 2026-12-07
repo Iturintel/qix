@@ -40,15 +40,16 @@ HTTP API.
 
 ## Benchmarks
 
-DeepSeek-V4-Flash on 4x B300, 120 concurrent coding-agent sessions (growing multi-turn contexts, prefix cache on). qix,
-vLLM 0.30.0 and SGLang 0.5.23 ran on the same node, with the same prompts, in one run (20261127082418).
+DeepSeek-V4-Flash on 4x B300, 120 concurrent coding-agent sessions (growing multi-turn contexts, prefix cache on, each
+session pinned to one GPU rank). qix, vLLM 0.30.0 and SGLang 0.5.23 ran on the same node, with the same prompts, in one
+run (20261207000616).
 
-<table>
-  <tr>
-    <td width="50%"><img alt="Throughput per GPU at 120 concurrent requests: qix 225,921 tok/s/GPU, vLLM 156,642, SGLang 152,137" src="https://raw.githubusercontent.com/Iturintel/qix/main/docs/assets/benchmarks/v4-flash-4xb300-c120-throughput.png"></td>
-    <td width="50%"><img alt="TPM per GPU, TTFT and ITL at 120 concurrent requests: qix 13.6M, vLLM 9.4M, SGLang 9.1M tokens/min/GPU" src="https://raw.githubusercontent.com/Iturintel/qix/main/docs/assets/benchmarks/v4-flash-4xb300-c120-latency.png"></td>
-  </tr>
-</table>
+<img alt="120 concurrent sessions, per GPU: qix 207,710 tok/s, SGLang 133,759, vLLM 131,901. Requests per second per node: qix 4.07, SGLang 2.60, vLLM 2.57. TTFT p50/p99: qix 1.2/5.8 s, SGLang 1.7/8.6 s, vLLM 2.5/7.1 s. ITL p50/p99: qix 11/427 ms, SGLang 0.09/919 ms, vLLM 21/608 ms per streamed chunk." src="https://raw.githubusercontent.com/Iturintel/qix/main/docs/assets/benchmarks/v4-flash-4xb300-c120.svg" width="100%">
+
+All three engines hit the prefix cache on 96.3-96.6 % of prompt tokens, so the lead holds on fresh work too: qix
+serves 57 % more requests and 56 % more generated tokens per second than SGLang. SGLang streams tokens in bursts,
+so its median gap between tokens is 0.09 ms. vLLM's ITL is measured between streamed chunks of 1.12 tokens on
+average.
 
 More runs, and the two scripts to measure your own server: [benchmarks/](https://github.com/Iturintel/qix/blob/main/benchmarks/README.md).
 
