@@ -1769,6 +1769,21 @@ class GenerationModelRunner(BaseModelRunner):
                     "eager prefill on the side stream", e,
                 )
                 self._prefill_graph_runner = None
+                if "device fault" in str(e):
+                    raise
+        if not probe:
+            self._drop_probe_prefill_hold()
+
+    def _drop_probe_prefill_hold(self) -> None:
+        """Free the probe's prefill graph runner that `_measure_memory` kept alive
+        once the served pool's graphs are captured and before the KV pool settles, so the
+        settle sees its memory free."""
+        if getattr(self, "_probe_prefill_hold", None) is None:
+            return
+        self._probe_prefill_hold = None
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
 
     def _measure_memory(self) -> None:
         """Size the KV pool from what this server needs besides its blocks,
@@ -1912,9 +1927,18 @@ class GenerationModelRunner(BaseModelRunner):
             self._setup_graphs(probe=True)
             u1 = used()
             probe_bytes = self._kv_pool_bytes(self.num_gpu_blocks)
+            # the probe's prefill graph runner stays alive until the served pool's
+            # prefill graphs are captured (`_drop_probe_prefill_hold`). Freed here, the served
+            # 128 bucket's warm-up faulted in FlashInfer paged prefill on every cold start
+            # with overlap on (1x B200, 2026-12-07; kept alive: 2 of 2 served). What it holds
+            # is counted back into `setup` (what a start without the hold measured) and kept
+            # out of `held_at_pool`, so cached entries mean what they meant before.
+            hold = self._prefill_graph_runner
+            hold_res, hold_alloc = hold.footprint() if hold is not None else (0, 0)
             self._release_kv()
+            self._probe_prefill_hold = hold
             u2 = used()
-            setup = max(0, u1 - u2 - probe_bytes)
+            setup = max(0, u1 - u2 - probe_bytes + hold_res)
             # 3. context. The pool can never hold more than the memory free now beyond the
             # captures and the prompt-only reserve: the decode rows' shared-out context
             # (`memory_probe.mixed_step_shape`).
@@ -1936,7 +1960,7 @@ class GenerationModelRunner(BaseModelRunner):
             cached = {"fit": fit, "other": other, "walk": walk, "growth": growth, "setup": setup,
                       "live": live, "prefill": prefill, "footprint": max(foot, default=0),
                       "mixed": [list(m) for m in mixed], "allowance": allowance,
-                      "held_at_pool": torch.cuda.memory_allocated(dev) - held0}
+                      "held_at_pool": torch.cuda.memory_allocated(dev) - held0 - hold_alloc}
             if cache_key is not None:
                 from tnd import startup_cache as sc
                 sc.store("memory_probe", cache_key, cache_path, cached,

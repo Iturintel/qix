@@ -101,6 +101,20 @@ def test_b300_follows_the_install_time_arch_rule():
     assert c.status == doctor.FAIL and "10.3" in c.fix and "CUDA 12.9" in c.fix
 
 
+def test_an_rtx_50_series_card_passes_on_a_build_with_120_and_fails_with_a_rebuild_fix_without():
+    """12.0 is a supported capability. A build carrying 120 passes; a build without it fails with
+    the rebuild line naming 12.0, not "qix has no kernels for it"."""
+    f = healthy(gpus=[doctor.Gpu("NVIDIA RTX PRO 6000 Blackwell Server Edition", (12, 0), 96 * GIB)])
+    f.abi["cuda_archs"] = "80;89;90;100;103;120"
+    assert by_name(doctor.run_checks(f))["GPUs"].status == doctor.PASS
+    f.abi["cuda_archs"] = "80;89;90;100;103"
+    c = by_name(doctor.run_checks(f))["GPUs"]
+    assert c.status == doctor.FAIL and "no kernels" not in c.detail and "CUDAARCHS including 12.0" in c.fix
+    f.gpus = [doctor.Gpu("NVIDIA GB10", (12, 1), 120 * GIB)]          # a plain sm_120 image is exact on 12.1
+    f.abi["cuda_archs"] = "80;89;90;100;103;120"
+    assert by_name(doctor.run_checks(f))["GPUs"].status == doctor.FAIL
+
+
 def test_an_uncovered_gpu_names_its_own_capability_in_the_fix():
     f = healthy(gpus=[doctor.Gpu("NVIDIA L40S", (8, 9), 45 * GIB)])
     f.abi["cuda_archs"] = "90a;100a"

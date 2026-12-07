@@ -53,10 +53,13 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 GIB = 1 << 30
 
-# Compute capabilities the engine has kernels for: A100, L40S, H100/H200, B200, B300
-# (docs/user/installation.md, "GPUs it has code for").
-SUPPORTED_CAPS: Tuple[Tuple[int, int], ...] = ((8, 0), (8, 9), (9, 0), (10, 0), (10, 3))
-SUPPORTED_NAMES = "A100, L40S, H100, H200, B200 or B300 (compute capability 8.0, 8.9, 9.0, 10.0 or 10.3)"
+# Compute capabilities the engine has kernels for: A100, L40S, H100/H200, B200, B300, and since
+# the RTX 50-series / RTX PRO 6000 Blackwell (12.0). This says which GPUs qix can have code
+# for; whether THIS build has it is `build_covers` on abi.json's cuda_archs, so a build without 120
+# still fails a 12.0 card, with a rebuild fix rather than "qix has no kernels for it".
+SUPPORTED_CAPS: Tuple[Tuple[int, int], ...] = ((8, 0), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0))
+SUPPORTED_NAMES = ("A100, L40S, H100, H200, B200, B300 or an RTX 50-series / RTX PRO 6000 Blackwell "
+                   "(compute capability 8.0, 8.9, 9.0, 10.0, 10.3 or 12.0)")
 # Well-known GPUs below the supported set, named in the refusal so the reader recognises theirs.
 OLD_GPU_HINTS = {(7, 0): "V100", (7, 5): "T4 or RTX 20xx", (8, 6): "A10, A40 or RTX 30xx", (6, 0): "P100"}
 

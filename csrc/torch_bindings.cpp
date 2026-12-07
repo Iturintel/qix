@@ -157,13 +157,14 @@ void launch_fused_greedy_sample(const float *logits, const uint32_t *bitmasks,
 template <typename T>
 void launch_apply_grammar_penalty_T(T *logits, const uint32_t *bitmasks,
                                     int batch_size, int vocab_size,
-                                    cudaStream_t stream);
+                                    cudaStream_t stream, int bitmask_words);
 
 template <typename T>
 void launch_fused_greedy_sample_T(const T *logits, const uint32_t *bitmasks,
                                   const int32_t *eos_ids, int *next_tokens,
                                   int *finished, int batch_size, int vocab_size,
-                                  int num_eos, cudaStream_t stream);
+                                  int num_eos, cudaStream_t stream,
+                                  int bitmask_words);
 
 template <typename T>
 void launch_fused_sample_T(const T *logits, const uint32_t *bitmasks,
@@ -172,7 +173,7 @@ void launch_fused_sample_T(const T *logits, const uint32_t *bitmasks,
                            const uint64_t *seeds, const uint64_t *offsets,
                            const int32_t *eos_ids, int32_t *next_tokens,
                            int32_t *finished, int batch_size, int vocab_size,
-                           int num_eos, cudaStream_t stream);
+                           int num_eos, cudaStream_t stream, int bitmask_words);
 
 // Paged attention V1 launcher (from csrc/attention/paged_attention_v1.cu)
 template <typename scalar_t, typename cache_t, int HEAD_SIZE, int BLOCK_SIZE,
@@ -325,22 +326,24 @@ void apply_grammar_penalty_torch(torch::Tensor logits, torch::Tensor bitmasks) {
   int batch_size = logits.size(0);
   int vocab_size = logits.size(1);
   auto stream = at::cuda::getCurrentCUDAStream();
+  // the mask's own row width, not the logits'
+  int bmw = bitmasks.dim() == 2 ? static_cast<int>(bitmasks.size(1)) : 0;
   const uint32_t *mask_ptr =
       reinterpret_cast<const uint32_t *>(bitmasks.data_ptr());
   switch (logits.scalar_type()) {
   case at::kFloat:
     launch_apply_grammar_penalty_T<float>(logits.data_ptr<float>(), mask_ptr,
-                                          batch_size, vocab_size, stream);
+                                          batch_size, vocab_size, stream, bmw);
     break;
   case at::kHalf:
     launch_apply_grammar_penalty_T<__half>(
         reinterpret_cast<__half *>(logits.data_ptr<at::Half>()), mask_ptr,
-        batch_size, vocab_size, stream);
+        batch_size, vocab_size, stream, bmw);
     break;
   case at::kBFloat16:
     launch_apply_grammar_penalty_T<__nv_bfloat16>(
         reinterpret_cast<__nv_bfloat16 *>(logits.data_ptr<at::BFloat16>()),
-        mask_ptr, batch_size, vocab_size, stream);
+        mask_ptr, batch_size, vocab_size, stream, bmw);
     break;
   default:
     TORCH_CHECK(false, "apply_grammar_penalty: unsupported logits dtype ",
@@ -357,6 +360,8 @@ void fused_greedy_sample_torch(torch::Tensor logits, torch::Tensor bitmasks,
   int vocab_size = logits.size(1);
   int num_eos = eos_ids.size(0);
   auto stream = at::cuda::getCurrentCUDAStream();
+  // the mask's own row width, not the logits'
+  int bmw = bitmasks.dim() == 2 ? static_cast<int>(bitmasks.size(1)) : 0;
   const uint32_t *mask_ptr =
       reinterpret_cast<const uint32_t *>(bitmasks.data_ptr());
 
@@ -365,20 +370,20 @@ void fused_greedy_sample_torch(torch::Tensor logits, torch::Tensor bitmasks,
     launch_fused_greedy_sample_T<float>(
         logits.data_ptr<float>(), mask_ptr, eos_ids.data_ptr<int32_t>(),
         next_tokens.data_ptr<int>(), finished.data_ptr<int>(), batch_size,
-        vocab_size, num_eos, stream);
+        vocab_size, num_eos, stream, bmw);
     break;
   case at::kHalf:
     launch_fused_greedy_sample_T<__half>(
         reinterpret_cast<const __half *>(logits.data_ptr<at::Half>()), mask_ptr,
         eos_ids.data_ptr<int32_t>(), next_tokens.data_ptr<int>(),
-        finished.data_ptr<int>(), batch_size, vocab_size, num_eos, stream);
+        finished.data_ptr<int>(), batch_size, vocab_size, num_eos, stream, bmw);
     break;
   case at::kBFloat16:
     launch_fused_greedy_sample_T<__nv_bfloat16>(
         reinterpret_cast<const __nv_bfloat16 *>(
             logits.data_ptr<at::BFloat16>()),
         mask_ptr, eos_ids.data_ptr<int32_t>(), next_tokens.data_ptr<int>(),
-        finished.data_ptr<int>(), batch_size, vocab_size, num_eos, stream);
+        finished.data_ptr<int>(), batch_size, vocab_size, num_eos, stream, bmw);
     break;
   default:
     TORCH_CHECK(false, "fused_greedy_sample: unsupported logits dtype ",
@@ -404,6 +409,8 @@ void fused_sample_torch(torch::Tensor logits, torch::Tensor bitmasks,
   int vocab_size = logits.size(1);
   int num_eos = eos_ids.size(0);
   auto stream = at::cuda::getCurrentCUDAStream();
+  // the mask's own row width, not the logits'
+  int bmw = bitmasks.dim() == 2 ? static_cast<int>(bitmasks.size(1)) : 0;
   const uint32_t *mask_ptr =
       reinterpret_cast<const uint32_t *>(bitmasks.data_ptr());
   const float *temp_ptr = temperatures.data_ptr<float>();
@@ -423,20 +430,20 @@ void fused_sample_torch(torch::Tensor logits, torch::Tensor bitmasks,
     launch_fused_sample_T<float>(logits.data_ptr<float>(), mask_ptr, temp_ptr,
                                  topk_ptr, topp_ptr, minp_ptr, seed_ptr,
                                  off_ptr, eos_ptr, next_ptr, fin_ptr,
-                                 batch_size, vocab_size, num_eos, stream);
+                                 batch_size, vocab_size, num_eos, stream, bmw);
     break;
   case at::kHalf:
     launch_fused_sample_T<__half>(
         reinterpret_cast<const __half *>(logits.data_ptr<at::Half>()), mask_ptr,
         temp_ptr, topk_ptr, topp_ptr, minp_ptr, seed_ptr, off_ptr, eos_ptr,
-        next_ptr, fin_ptr, batch_size, vocab_size, num_eos, stream);
+        next_ptr, fin_ptr, batch_size, vocab_size, num_eos, stream, bmw);
     break;
   case at::kBFloat16:
     launch_fused_sample_T<__nv_bfloat16>(
         reinterpret_cast<const __nv_bfloat16 *>(
             logits.data_ptr<at::BFloat16>()),
         mask_ptr, temp_ptr, topk_ptr, topp_ptr, minp_ptr, seed_ptr, off_ptr,
-        eos_ptr, next_ptr, fin_ptr, batch_size, vocab_size, num_eos, stream);
+        eos_ptr, next_ptr, fin_ptr, batch_size, vocab_size, num_eos, stream, bmw);
     break;
   default:
     TORCH_CHECK(false, "fused_sample: unsupported logits dtype ",

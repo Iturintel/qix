@@ -103,7 +103,7 @@ __global__ void fused_sample_kernel(
   // --- Phase 1: row max of grammar-masked, temperature-scaled logits. ---
   float lmax = NEG_SENTINEL;
   for (int i = t; i < V; i += nt) {
-    const bool ok = (rmask[i >> 5] >> (i & 31)) & 1u;
+    const bool ok = (i >> 5) < bm && ((rmask[i >> 5] >> (i & 31)) & 1u);
     const float x = ok ? (to_float<T>(rl[i]) / temp) : NEG_SENTINEL;
     lmax = fmaxf(lmax, x);
   }
@@ -112,7 +112,7 @@ __global__ void fused_sample_kernel(
   // --- Phase 2: Z = sum_i e_i, e_i = exp(x_i - lmax) over allowed tokens. ---
   float zpart = 0.0f;
   for (int i = t; i < V; i += nt) {
-    const bool ok = (rmask[i >> 5] >> (i & 31)) & 1u;
+    const bool ok = (i >> 5) < bm && ((rmask[i >> 5] >> (i & 31)) & 1u);
     if (ok) zpart += __expf(to_float<T>(rl[i]) / temp - lmax);
   }
   const float Z = block_reduce(zpart, smem, false);
@@ -127,7 +127,7 @@ __global__ void fused_sample_kernel(
       const float mid = 0.5f * (lo + hi);
       float cnt = 0.0f;
       for (int i = t; i < V; i += nt) {
-        const bool ok = (rmask[i >> 5] >> (i & 31)) & 1u;
+        const bool ok = (i >> 5) < bm && ((rmask[i >> 5] >> (i & 31)) & 1u);
         if (ok && __expf(to_float<T>(rl[i]) / temp - lmax) >= mid) cnt += 1.0f;
       }
       const float total = block_reduce(cnt, smem, false);
@@ -146,7 +146,7 @@ __global__ void fused_sample_kernel(
       const float mid = 0.5f * (lo + hi);
       float mpart = 0.0f;
       for (int i = t; i < V; i += nt) {
-        const bool ok = (rmask[i >> 5] >> (i & 31)) & 1u;
+        const bool ok = (i >> 5) < bm && ((rmask[i >> 5] >> (i & 31)) & 1u);
         if (ok) {
           const float e = __expf(to_float<T>(rl[i]) / temp - lmax);
           if (e >= mid) mpart += e;
@@ -166,7 +166,7 @@ __global__ void fused_sample_kernel(
   // --- Phase 6: kept mass M (unnormalized exp-space). ---
   float mpart = 0.0f;
   for (int i = t; i < V; i += nt) {
-    const bool ok = (rmask[i >> 5] >> (i & 31)) & 1u;
+    const bool ok = (i >> 5) < bm && ((rmask[i >> 5] >> (i & 31)) & 1u);
     if (ok) {
       const float e = __expf(to_float<T>(rl[i]) / temp - lmax);
       if (e >= te) mpart += e;
@@ -191,7 +191,7 @@ __global__ void fused_sample_kernel(
   // CDF, so the draw is order-consistent with torch.multinomial semantics.
   float local = 0.0f;
   for (int i = t; i < V; i += nt) {
-    const bool ok = (rmask[i >> 5] >> (i & 31)) & 1u;
+    const bool ok = (i >> 5) < bm && ((rmask[i >> 5] >> (i & 31)) & 1u);
     if (ok) {
       const float e = __expf(to_float<T>(rl[i]) / temp - lmax);
       if (e >= te) local += e;
@@ -214,7 +214,7 @@ __global__ void fused_sample_kernel(
   if (target >= excl && target < incl) {
     float c = excl;
     for (int i = t; i < V; i += nt) {
-      const bool ok = (rmask[i >> 5] >> (i & 31)) & 1u;
+      const bool ok = (i >> 5) < bm && ((rmask[i >> 5] >> (i & 31)) & 1u);
       if (ok) {
         const float e = __expf(to_float<T>(rl[i]) / temp - lmax);
         if (e >= te) {
@@ -237,7 +237,7 @@ __global__ void fused_sample_kernel(
       float best = NEG_SENTINEL;
       int bi = 0;
       for (int i = 0; i < V; ++i) {
-        const bool ok = (rmask[i >> 5] >> (i & 31)) & 1u;
+        const bool ok = (i >> 5) < bm && ((rmask[i >> 5] >> (i & 31)) & 1u);
         if (ok) {
           const float x = to_float<T>(rl[i]);
           if (x > best) { best = x; bi = i; }
@@ -262,10 +262,12 @@ void launch_fused_sample_T(
     const int32_t* top_ks, const float* top_ps, const float* min_ps,
     const uint64_t* seeds, const uint64_t* offsets, const int32_t* eos_ids,
     int32_t* next_tokens, int32_t* finished,
-    int batch_size, int vocab_size, int num_eos, cudaStream_t stream) {
+    int batch_size, int vocab_size, int num_eos, cudaStream_t stream,
+    int bitmask_words = 0) {
   if (batch_size <= 0 || vocab_size <= 0) return;
   const int threads = 1024;  // power of two: required by the tree reduce + scan
-  const int bm = (vocab_size + 31) / 32;
+  // the mask's own row width; a token past it is LM-head padding: disallowed
+  const int bm = bitmask_words > 0 ? bitmask_words : (vocab_size + 31) / 32;
   const size_t shmem = static_cast<size_t>(threads) * sizeof(float);
   fused_sample_kernel<T><<<batch_size, threads, shmem, stream>>>(
       logits, bitmasks, temperatures, top_ks, top_ps, min_ps, seeds, offsets,
@@ -275,14 +277,14 @@ void launch_fused_sample_T(
 template void launch_fused_sample_T<float>(
     const float*, const uint32_t*, const float*, const int32_t*, const float*,
     const float*, const uint64_t*, const uint64_t*, const int32_t*, int32_t*,
-    int32_t*, int, int, int, cudaStream_t);
+    int32_t*, int, int, int, cudaStream_t, int);
 template void launch_fused_sample_T<__half>(
     const __half*, const uint32_t*, const float*, const int32_t*, const float*,
     const float*, const uint64_t*, const uint64_t*, const int32_t*, int32_t*,
-    int32_t*, int, int, int, cudaStream_t);
+    int32_t*, int, int, int, cudaStream_t, int);
 template void launch_fused_sample_T<__nv_bfloat16>(
     const __nv_bfloat16*, const uint32_t*, const float*, const int32_t*,
     const float*, const float*, const uint64_t*, const uint64_t*,
-    const int32_t*, int32_t*, int32_t*, int, int, int, cudaStream_t);
+    const int32_t*, int32_t*, int32_t*, int, int, int, cudaStream_t, int);
 
 }  // namespace tnd
