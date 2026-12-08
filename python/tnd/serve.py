@@ -1317,7 +1317,7 @@ def async_spec_choice(env, *, model, spec_k: int, ep_convoy: bool,
     - K = 1 (``spec_k``);
     - no EP convoy (``ep_convoy``: ``TND_EP_WORLD_SIZE`` set), or one under which the
       model runs the MTP convoy step with pad mode (`_runs_mtp_convoy_step`; since the
-      last E3b piece of; run on 2x B300 and exact on golem-v4
+      last E3b piece of; run on 2x B300 and exact on a 16-expert test model
       on 2x RTX PRO 6000, 2026-12-04);
     - the model's trash block id is known (``trash_block``).
 

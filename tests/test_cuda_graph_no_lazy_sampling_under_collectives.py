@@ -6,7 +6,7 @@ expert parallelism every forward enters the EP dispatch, which all ranks must
 enter together. The other ranks are running their own steps, so the capturing
 rank blocks in the collective and never returns.
 
-DeepSeek-V4-Flash EP8 on Nebius, 2026-09-24 (benchiturak 1790294944, deb
+DeepSeek-V4-Flash EP8 on Nebius, 2026-09-24 (benchmark harness run 1790294944, deb
 4.8.1.run1016.73b7f6b): rank 5 logged "Capturing sampling CUDA graph for
 bucket=16 T=1.0" at 00:27:59, and the convoy aborted all 8 ranks with "rank 5
 did not report within 30000ms".

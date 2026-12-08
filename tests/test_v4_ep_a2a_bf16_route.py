@@ -5,7 +5,7 @@ row to `V4StackedExperts.forward_fi_local`, which reads only the two weight layo
 sm_100 family's FlashInfer kernels. On an sm_120 GPU (RTX PRO 6000) the stacks keep the
 checkpoint's "halves" layout for the tile and the pair-GEMV, so the first EP forward raised
 "the all-to-all expert call needs the interleave64 or the trtllm w13 layout" on both ranks
-(2x RTX PRO 6000, golem-v4, engine 4a99d7eba, 2026-12-04).
+(2x RTX PRO 6000, a 16-expert test model, engine 4a99d7eba, 2026-12-04).
 
 `_forward_a2a` now asks `_deepep_fi_local`, as DeepEP's exchange does. Where it is False, BF16
 travels and the stacked experts' own forward runs on LOCAL ids (`_forward_a2a_bf16`). An
