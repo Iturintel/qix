@@ -2968,3 +2968,89 @@ TEST_F(HttpMetricsTest, SleepRoutesAnswerLoopbackOnlyUnlessRemoteIsAllowed) {
   ASSERT_TRUE(unavailable != nullptr);
   EXPECT_EQ(unavailable->status, 501) << unavailable->body;  // no memory hooks: past the peer rule
 }
+
+// A finished stream leaves its connection open for the next request.
+//
+// The stream providers end with data_sink.done(). If a provider then returns
+// false, cpp-httplib takes the response as failed and closes the socket, without
+// a "Connection: close" header. The client got a whole response and keeps the
+// connection for its next request, which then fails. On 1x H100 with
+// `vllm bench serve` (aiohttp keep-alive), 23 of 2,560 requests failed with
+// ServerDisconnectedError this way, and 0 of 2,560 with force_close.
+//
+// The test sends a streaming request on one socket, reads the response to its
+// last chunk, then sends a second request on the same socket and expects an
+// answer.
+namespace {
+int connect_loopback(int port) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+  if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+bool send_all(int fd, const std::string &s) {
+  size_t sent = 0;
+  while (sent < s.size()) {
+    const ssize_t n = ::send(fd, s.data() + sent, s.size() - sent, 0);
+    if (n <= 0) return false;
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+// Reads into `buf` until it holds `marker` or the peer closes or 10 s pass.
+bool read_until(int fd, std::string &buf, const std::string &marker) {
+  const auto t0 = std::chrono::steady_clock::now();
+  while (buf.find(marker) == std::string::npos) {
+    const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0).count();
+    if (spent >= 10000) return false;
+    pollfd p{fd, POLLIN, 0};
+    if (::poll(&p, 1, static_cast<int>(10000 - spent)) <= 0) return false;
+    char tmp[4096];
+    const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+    if (n <= 0) return false;  // the server closed the connection
+    buf.append(tmp, static_cast<size_t>(n));
+  }
+  return true;
+}
+
+std::string post(const char *path, const std::string &body) {
+  return std::string("POST ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+         "Content-Type: application/json\r\nContent-Length: " +
+         std::to_string(body.size()) + "\r\n\r\n" + body;
+}
+}  // namespace
+
+TEST_F(HttpMetricsTest, AFinishedStreamKeepsTheConnectionOpen) {
+  start_server();
+  const std::pair<const char *, std::string> streams[] = {
+      {"/v1/chat/completions", chat_body(true)},
+      {"/v1/completions", completion_body(true)},
+  };
+  for (const auto &s : streams) {
+    const int fd = connect_loopback(port_);
+    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(send_all(fd, post(s.first, s.second)));
+    std::string first;
+    ASSERT_TRUE(read_until(fd, first, "data: [DONE]\n\n\r\n0\r\n\r\n"))
+        << s.first << ": the stream did not end\n" << first;
+    EXPECT_EQ(first.find("Connection: close"), std::string::npos) << s.first;
+
+    // The client may reuse the connection: a second request gets an answer.
+    ASSERT_TRUE(send_all(fd, post("/v1/completions", completion_body(false))));
+    std::string second;
+    EXPECT_TRUE(read_until(fd, second, "\r\n\r\n"))
+        << s.first << ": the server closed the connection after a finished stream";
+    EXPECT_EQ(second.rfind("HTTP/1.1 200", 0), 0u) << s.first << "\n" << second;
+    ::close(fd);
+  }
+}

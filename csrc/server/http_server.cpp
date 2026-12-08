@@ -1549,8 +1549,12 @@ int HttpServer::prepare_and_bind() {
                 }
                 const char kDone[] = "data: [DONE]\n\n";
                 data_sink.write(kDone, sizeof(kDone) - 1);
+                // The stream is complete. Return true: false tells
+                // cpp-httplib the response failed, and it then closes the
+                // connection without "Connection: close". A keep-alive client
+                // reuses that connection and its next request fails.
                 data_sink.done();
-                return false;
+                return true;
               } catch (const ClientGone &) {
                 // The client left while the request waited for its next token.
                 if (id_release) id_release->client_gone.store(true);
@@ -1877,8 +1881,12 @@ int HttpServer::prepare_and_bind() {
                 }
                 const char kDone[] = "data: [DONE]\n\n";
                 data_sink.write(kDone, sizeof(kDone) - 1);
+                // The stream is complete. Return true: false tells
+                // cpp-httplib the response failed, and it then closes the
+                // connection without "Connection: close". A keep-alive client
+                // reuses that connection and its next request fails.
                 data_sink.done();
-                return false;
+                return true;
               } catch (const ClientGone &) {
                 if (id_release) id_release->client_gone.store(true);
                 loop->request_abort(rid);
