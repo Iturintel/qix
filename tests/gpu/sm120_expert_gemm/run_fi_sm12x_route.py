@@ -6,7 +6,7 @@ FlashInfer >= 0.7.6 (``cute_dsl_sm12x_moe_gemm_mxfp8_mxfp4``); random weights, n
 1. ``correct``: `v4_moe_fi_sm12x.grouped_gemm` against the torch transcription of DeepSeek's
    expert arithmetic (``act_quant`` ue8m0 per 128 + MXFP4 weights, fp32 matmul per expert,
    TF32 off) at V4-Flash widths (E 256, top-6, w1|w3 N 4096 K 4096, w2 N 4096 K 2048) and
-   golem-v4's (E 16). w2 takes the engine's real input: one distinct row per pair
+   a 16-expert test model's (E 16). w2 takes the engine's real input: one distinct row per pair
    (``h_flat [T*S, inter]``, `deepseek_v4_stacked_experts.py` `forward`). Activations get a
    wide scale range (each 128-block times 2^randint(-12, 12), some blocks all zero), dropped
    pairs (ids -1 and E) including one at batch 1, and experts with no pairs. Pass rule per
@@ -41,12 +41,12 @@ import torch.nn.functional as F
 
 ROT = 8
 FLASH = dict(E=256, dim=4096, inter=2048, topk=6, limit=10.0)
-GOLEM = dict(E=16, dim=4096, inter=2048, topk=6, limit=10.0)
-# golem-v4's narrow build (hidden 512, expert width 640, 8 experts) and a 256-wide variant: K / 128 is
+E16 = dict(E=16, dim=4096, inter=2048, topk=6, limit=10.0)
+# the 16-expert test model's narrow build (hidden 512, expert width 640, 8 experts) and a 256-wide variant: K / 128 is
 # not a multiple of 4 there, so the activation scales end in padding (`act_scale_buffer`)
 NARROW640 = dict(E=8, dim=512, inter=640, topk=6, limit=10.0)
 NARROW256 = dict(E=8, dim=512, inter=256, topk=6, limit=10.0)
-CONFIGS = {"v4flash": FLASH, "golem": GOLEM, "narrow640": NARROW640, "narrow256": NARROW256}
+CONFIGS = {"v4flash": FLASH, "e16": E16, "narrow640": NARROW640, "narrow256": NARROW256}
 
 
 def log(*a):
@@ -197,7 +197,7 @@ class kernel_env:
 
 # ---- stages -----------------------------------------------------------------------------
 
-def stage_correct(dev, gen, rec, configs=("v4flash", "golem")):
+def stage_correct(dev, gen, rec, configs=("v4flash", "e16")):
     from tnd.kernels import v4_moe_fi_sm12x as k
     torch.backends.cuda.matmul.allow_tf32 = False
     out = rec["correct"] = []
@@ -253,7 +253,7 @@ def stage_layer(dev, gen, rec, lo, hi):
     scales 118-130 do (w1|w3 outputs of 8,000-16,000 in ``correct``)."""
     torch.backends.cuda.matmul.allow_tf32 = False
     out = rec["layer"] = []
-    for cname, cfg in (("v4flash", FLASH), ("golem", GOLEM)):
+    for cname, cfg in (("v4flash", FLASH), ("e16", E16)):
         se_t = make_layer(cfg, gen, dev)
         for name in ("w13_scale", "w2_scale"):
             b = getattr(se_t, name)
@@ -285,7 +285,7 @@ def stage_layer(dev, gen, rec, lo, hi):
 
 def stage_capture(dev, gen, rec):
     out = rec["capture"] = []
-    for cname, cfg in (("v4flash", FLASH), ("golem", GOLEM)):
+    for cname, cfg in (("v4flash", FLASH), ("e16", E16)):
         se_f = make_layer(cfg, gen, dev)
         for T in (1, 64):
             x = (torch.randn(T, cfg["dim"], generator=gen, device=dev) * 0.5).to(torch.bfloat16)
@@ -347,9 +347,9 @@ def time_graph(fns, reps, iters):
     return statistics.median(per), min(per), max(per)
 
 
-def stage_time(dev, gen, rec, tokens_flash, tokens_golem, reps):
+def stage_time(dev, gen, rec, tokens_flash, tokens_e16, reps):
     out = rec["time"] = []
-    for cname, cfg, tokens in (("v4flash", FLASH, tokens_flash), ("golem", GOLEM, tokens_golem)):
+    for cname, cfg, tokens in (("v4flash", FLASH, tokens_flash), ("e16", E16, tokens_e16)):
         se_t = make_layer(cfg, gen, dev)
         se_f = clone_layer(se_t, cfg, dev)
         with kernel_env("fi-sm12x"):                  # build the fi layout outside any capture
@@ -422,10 +422,10 @@ def main():
     ap.add_argument("--out", default="fi_sm12x_route.json")
     ap.add_argument("--stage", default="correct,capture,time,eager")
     ap.add_argument("--tokens-flash", default="1,2,3,4,5,6,8,12,16,24,32,48,64,128,512,2048")
-    ap.add_argument("--tokens-golem", default="1,2,4,8,16,32,64,128")
+    ap.add_argument("--tokens-e16", default="1,2,4,8,16,32,64,128")
     ap.add_argument("--tokens-eager", default="128,512,2048,8192")
     ap.add_argument("--reps", type=int, default=15)
-    ap.add_argument("--configs", default="v4flash,golem", help="widths of the `correct` stage")
+    ap.add_argument("--configs", default="v4flash,e16", help="widths of the `correct` stage")
     ap.add_argument("--layer-scales", default="115,120",
                     help="weight scale bytes [lo, hi) of the `layer` stage")
     a = ap.parse_args()
@@ -453,7 +453,7 @@ def main():
         stage_capture(dev, gen, rec); save()
     if "time" in stages:
         stage_time(dev, gen, rec, [int(t) for t in a.tokens_flash.split(",")],
-                   [int(t) for t in a.tokens_golem.split(",")], a.reps); save()
+                   [int(t) for t in a.tokens_e16.split(",")], a.reps); save()
     if "eager" in stages:
         stage_eager(dev, gen, rec, [int(t) for t in a.tokens_eager.split(",")], 10); save()
     rec["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

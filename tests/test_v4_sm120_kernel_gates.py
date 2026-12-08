@@ -394,7 +394,7 @@ class Sm12xOperandLayoutTest(unittest.TestCase):
             start += counts[e]
 
     def test_scale_rows_when_k_is_not_a_multiple_of_512(self):
-        """K / 128 not a multiple of 4 (golem's narrow inter 640, and 256): the buffer has
+        """K / 128 not a multiple of 4 (the 16-expert test model's narrow inter 640, and 256): the buffer has
         cdiv(K/128, 4) word rows, the padding bytes past the row are 127, and the Triton glue's
         store addresses (`_quant_block`: byte (b // 4) * 4 m_pad + col * 4 + b % 4 into
         `act_scale_buffer`) give the torch twin's bytes exactly."""

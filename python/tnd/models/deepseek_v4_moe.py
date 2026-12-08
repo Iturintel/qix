@@ -809,7 +809,7 @@ class V4MoE(nn.Module):
             out = out.view(world, slab, dim)
             # One call per source rank's slab of ``rows`` rows: the shape a one-GPU forward of
             # ``rows`` tokens has. One call over all world x rows rows held world times the
-            # forward's fp32 intermediates at once: on 2x RTX PRO 6000 (golem-v4, 2026-12-04)
+            # forward's fp32 intermediates at once: on 2x RTX PRO 6000 (a 16-expert test model, 2026-12-04)
             # the EP prefill graphs took 51.09 GiB and the KV pool kept 1 block; per slab the
             # same capture took 25.85 GiB and the pool 259,328 blocks.
             for s in range(world):

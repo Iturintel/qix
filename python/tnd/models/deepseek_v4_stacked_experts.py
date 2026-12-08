@@ -63,7 +63,7 @@ _NO_FI_KERNEL: str | None = None
 # it failed. Turning it on later is this one line, once a served-correctness gate passes.
 FI_SM12X_DEFAULT = False
 FI_SM12X_DEFAULT_REASON = (
-    "UNMEASURED: served correctness on the real model. The only served test, golem-v4 on one RTX PRO "
+    "UNMEASURED: served correctness on the real model. The only served test, a 16-expert test model on one RTX PRO "
     "6000 (results/vast_rtxpro6000x2_2026-12-04_sm120_flashinfer_route/node_results/results/R1, "
     "2026-12-04), failed: 0 of 4 replies equal to the reference at c1, wrong from token 0")
 
@@ -375,7 +375,7 @@ SM120_TILED_MIN_PAIRS_RUN = (
     "RTX PRO 6000 Blackwell, 2026-12-04, tests/gpu/sm120_expert_gemm/run_fi_sm12x_route.py "
     "stage time (results k2_time.json): one layer per call, tile vs pair-GEMV, us: V4-Flash "
     "widths E=256 at 6 pairs 130.9 vs 185.5, 24 pairs 321.1 vs 658.0, 384 pairs 2555.0 vs "
-    "6696.4; golem E=16 at 6 pairs 114.3 vs 182.0, 384 pairs 303.4 vs 6051.5")
+    "6696.4; the 16-expert test model (E=16) at 6 pairs 114.3 vs 182.0, 384 pairs 303.4 vs 6051.5")
 
 
 _SM120_GPU: bool | None = None

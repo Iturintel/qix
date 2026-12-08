@@ -7,7 +7,7 @@ same step plans the MLA prefill wrapper exactly when such a row exists, and the
 DeepSeek layer then takes its paged arm, which reads the latent cache. The guard
 did not look at that plan, so GLM-5.2-FP8 with chunked prefill raised
 "chunked/context prefill rows require the FlashInfer paged-prefill backend"
-(benchiturak 1790216208, 2026-09-24) although its attention was correct.
+(benchmark harness run 1790216208, 2026-09-24) although its attention was correct.
 """
 import ast
 import pathlib

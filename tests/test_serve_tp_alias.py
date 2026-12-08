@@ -1,7 +1,7 @@
 """``--tp`` alias contract for ``tnd.serve.build_arg_parser``.
 
 REGRESSION CONTEXT (2026-09-13)
-The benchiturak native bake-off emits ``tnd-serve`` argv carrying ``--tp N``.
+The benchmark harness's native bake-off emits ``tnd-serve`` argv carrying ``--tp N``.
 That spelling is a *prefix* of three sibling options registered on the same
 parser -- ``--tp-rank``, ``--tp-master-addr``, ``--tp-master-port`` -- and
 argparse's default abbreviation matching rejects it as ambiguous::
