@@ -1,14 +1,19 @@
 # Container: build the qix image from deploy/docker/ and push it to ghcr.io.
 #
 # When it runs:
-# - after the `release` workflow succeeds on a final tag (`v0.1.1`). The release has just published that version to
-#   PyPI, so the image installs `iturai-qix==<version>` from PyPI (QIX_VERSION), the same files users get from
-#   `pip install`. It first waits until PyPI's simple index serves the cp312 wheel of that version. It pushes
-#   ghcr.io/<owner>/qix:<version>-cu12 and `latest`. Each pushed image gets a build provenance attestation, stored
-#   in the registry beside it.
-# - by hand (workflow_dispatch). It builds the image and pushes nothing. It installs `version` from PyPI (empty: the
-#   newest release), or, for a CI or development check, the wheel from a `release` run's `dist` artifact
-#   (`release_run`), which deploy/docker/wheels/ takes in place of PyPI.
+# - as the `container` job of the `release` workflow (workflow_call), in the same run as the release, after its
+#   `publish` job has put a final version (`v0.1.3`) on PyPI. The image installs `iturai-qix==<version>` from PyPI
+#   (QIX_VERSION), the same files users get from `pip install`, so it first waits until PyPI's simple index serves
+#   the cp312 wheel of that version. It pushes ghcr.io/<owner>/qix:<version>-cu12 and `latest`. Each pushed image
+#   gets a build provenance attestation, stored in the registry beside it, and BuildKit's provenance and SBOM.
+# - by hand (workflow_dispatch), to re-run a past release or to check the build. It installs `version` from PyPI
+#   (empty: the newest release), or, for a CI or development check, the wheel from a `release` run's `dist` artifact
+#   (`release_run`), which deploy/docker/wheels/ takes in place of PyPI. It pushes nothing unless `push` is set, and
+#   `push` is refused unless `version` is a final version (0.1.3) and `release_run` is empty: it then checks out
+#   the tag v<version> and pushes <version>-cu12 only, never `latest`.
+#
+# Why the release calls this file instead of a `workflow_run` trigger: `workflow_run` never started it (0 runs
+# after the v0.1.0 and v0.1.2 release runs succeeded). A called workflow is a job of the release run itself.
 #
 # The image is linux/amd64 only: the wheels are manylinux x86_64.
 #
@@ -16,9 +21,20 @@
 name: container
 
 on:
-  workflow_run:
-    workflows: [release]
-    types: [completed]
+  workflow_call:
+    inputs:
+      version:
+        description: "Final version the release just published to PyPI, for example 0.1.3"
+        type: string
+        required: true
+      push:
+        description: "Push the image to ghcr.io"
+        type: boolean
+        default: false
+      latest:
+        description: "Also tag the pushed image `latest` (the release only)"
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       release_run:
@@ -29,10 +45,11 @@ on:
         description: "iturai-qix version to install from PyPI when release_run is empty (empty: the newest)"
         required: false
         default: ""
-
-concurrency:
-  group: container-${{ github.event.workflow_run.head_branch || github.ref }}
-  cancel-in-progress: false
+      push:
+        description: "Push <version>-cu12 to ghcr.io (final versions only, never with release_run; never `latest`)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -40,17 +57,14 @@ permissions:
 jobs:
   image:
     name: Image (linux/amd64, CUDA 12.9)
-    # On workflow_run: only a successful release run that a v* tag push started.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    concurrency:
+      group: container-${{ inputs.version || github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: read
-      actions: read          # download the release run's artifact
+      actions: read          # download another release run's artifact (manual release_run only)
       packages: write        # push to ghcr.io
       id-token: write        # sign the attestation
       attestations: write
@@ -58,30 +72,30 @@ jobs:
       - name: Decide what to build
         id: plan
         env:
-          EVENT: ${{ github.event_name }}
-          TAG: ${{ github.event.workflow_run.head_branch }}
           IN_RUN: ${{ inputs.release_run }}
           IN_VERSION: ${{ inputs.version }}
+          IN_PUSH: ${{ inputs.push }}
+          IN_LATEST: ${{ inputs.latest }}
           OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
           image="ghcr.io/${OWNER,,}/qix"
-          if [ "$EVENT" = workflow_run ]; then
-            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a final release tag: $TAG"; exit 1; }
-            version="${TAG#v}"
-            run_id=""            # build from PyPI, the version the release just published
+          version="$IN_VERSION"
+          run_id="$IN_RUN"
+          push=false
+          ref="$GITHUB_SHA"
+          if [ "$IN_PUSH" = true ]; then
+            # Only a final release is pushed, built from the tag and from PyPI: the same rule as the release.
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+              || { echo "::error::push needs a final version such as 0.1.3, not '$version'"; exit 1; }
+            [ -z "$run_id" ] || { echo "::error::push installs from PyPI; leave release_run empty"; exit 1; }
             push=true
-            ref="$TAG"
-          else
-            version="$IN_VERSION"
-            run_id="$IN_RUN"
-            push=false
-            ref="$GITHUB_SHA"
+            ref="v$version"
           fi
           tags=""
           if [ -n "$version" ]; then
             tags="$image:${version}-cu12"
-            if [ "$EVENT" = workflow_run ]; then tags="$tags,$image:latest"; fi
+            if [ "$push" = true ] && [ "$IN_LATEST" = true ]; then tags="$tags,$image:latest"; fi
           else
             tags="$image:dev-cu12"
           fi
@@ -93,6 +107,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ steps.plan.outputs.ref }}
+
+      - name: Commit of the build
+        id: src
+        run: echo "sha=$(git rev-parse HEAD)" | tee -a "$GITHUB_OUTPUT"
 
       - name: Wait until PyPI serves the release
         # The release's publish job has finished, but PyPI's index can lag behind the upload by a few minutes.
@@ -159,7 +177,7 @@ jobs:
           tags: ${{ steps.plan.outputs.tags }}
           build-args: |
             QIX_VERSION=${{ steps.plan.outputs.version }}
-            VCS_REF=${{ github.event.workflow_run.head_sha || github.sha }}
+            VCS_REF=${{ steps.src.outputs.sha }}
             BUILD_DATE=${{ steps.plan.outputs.date }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}

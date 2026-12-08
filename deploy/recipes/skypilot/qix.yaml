@@ -1,5 +1,7 @@
 # qix on any cloud SkyPilot reaches: one GPU, the OpenAI API on port 8000.
 #
+# The image ghcr.io/iturintel/qix is not published yet, so this task fails at its pull until a release publishes it.
+#
 #   sky launch -c qix deploy/recipes/skypilot/qix.yaml --env QIX_MODEL=Qwen/Qwen2.5-7B-Instruct
 #   sky serve up -n qix deploy/recipes/skypilot/qix.yaml          # managed endpoint; uses `service:` below
 #

@@ -374,6 +374,42 @@ def _cuda_graph_buffers_available() -> bool:
     return _cops.graph_buffers_available()
 
 
+def _v1_bank_unfit_reason(runner) -> str | None:
+    """Why the built-in (v1) decode-graph bank cannot capture on this GPU, or None.
+
+    The v1 kernel's dynamic shared memory grows with the decode graph's block-table width
+    (``runner.max_blocks_per_seq``), which is the same for every bucket. When it is over the
+    device's opt-in cap, every v1 capture fails with the same TORCH_CHECK (sm_120
+    131,584 B needed, 101,376 B allowed). `capture_all` / `capture_bucket` read this once and
+    skip the bank instead of failing and logging each bucket. None when the bank does not run
+    `paged_attention_v1` (the model plans its own attention; a head/block size v1 does not
+    serve) or the cap is unknown -- the capture then runs as before.
+    """
+    if getattr(runner, "_own_attention", False):
+        return None
+    kv = getattr(runner, "kv_cache", None)
+    hs = getattr(kv, "head_dim", None)
+    bs = getattr(kv, "block_size", None)
+    nb = getattr(runner, "max_blocks_per_seq", None)
+    if not all(isinstance(x, int) and not isinstance(x, bool) for x in (hs, bs, nb)):
+        return None
+    if hs not in (64, 128, 256) or bs not in (8, 16, 32):
+        return None  # decode_attention_cuda takes the torch fallback, not v1
+    from tnd.attention import (device_smem_optin_bytes, paged_attention_v1_fits,
+                               paged_attention_v1_smem_bytes)
+    try:
+        idx = torch.device(getattr(runner, "device", "cuda")).index
+        if idx is None:
+            idx = torch.cuda.current_device()
+    except Exception:
+        idx = 0
+    if paged_attention_v1_fits(hs, bs, nb, idx):
+        return None
+    return (f"paged_attention_v1 needs {paged_attention_v1_smem_bytes(hs, bs, nb)} B of shared "
+            f"memory per block at max_blocks_per_seq={nb} (block_size={bs}, head_size={hs}); "
+            f"this GPU allows {device_smem_optin_bytes(idx)} B")
+
+
 def _logits_dtype(model: nn.Module) -> torch.dtype:
     """Infer logits dtype from model parameters."""
     for p in model.parameters():
@@ -1637,7 +1673,18 @@ class CUDAGraphRunner:
         # (corrupts in-flight KV) and which segfaulted under Python 3.12.
         # Isolating each family's failures lets FlashInfer/MLA warm up
         # normally regardless of whether the v1 family can warm up at all.
-        if self._mla_template is None:
+        # The v1 bank's smem need is the same for every bucket: decide it once
+        # log one line, and skip the bank rather than fail and warn per bucket.
+        v1_unfit = (_v1_bank_unfit_reason(self) if self._mla_template is None else None)
+        if v1_unfit is not None and not getattr(self, "_v1_unfit_logged", False):
+            self._v1_unfit_logged = True
+            logger.warning(
+                "Skipping the v1 CUDA-graph bank (%d buckets): %s. %s", len(self.buckets),
+                v1_unfit,
+                "Decode graphs come from the FlashInfer bank; a step outside it runs eager."
+                if self._fi_template is not None else
+                "No decode graph is captured (no FlashInfer bank).")
+        if self._mla_template is None and v1_unfit is None:
             for bucket in reversed(self.buckets):
                 if self._capture_poisoned:
                     break
@@ -2302,7 +2349,15 @@ class CUDAGraphRunner:
         if self._capture_poisoned:
             raise RuntimeError(f"{self._POOL_STILL_RECORDING} (an earlier capture): "
                                f"{self._capture_root_error}")
-        if not mla and bucket not in self._graphs:
+        v1_unfit = None if mla else _v1_bank_unfit_reason(self)
+        if v1_unfit is not None:
+            if not fi:
+                raise RuntimeError(f"v1 CUDA graph cannot capture bucket={bucket}: {v1_unfit}")
+            if not getattr(self, "_v1_unfit_logged", False):
+                self._v1_unfit_logged = True
+                logger.warning("Skipping the v1 CUDA-graph bank: %s; the FlashInfer bank "
+                               "still captures", v1_unfit)
+        if not mla and v1_unfit is None and bucket not in self._graphs:
             try:
                 self._capture(bucket)
             except Exception as e:

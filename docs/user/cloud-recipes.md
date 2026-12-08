@@ -12,6 +12,10 @@ Every recipe runs the same container image, `ghcr.io/iturintel/qix`, and reads t
 | Modal | [`modal/qix_modal.py`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/modal/qix_modal.py) | `modal deploy deploy/recipes/modal/qix_modal.py` |
 | Hugging Face Inference Endpoints | [`hf-endpoints/README.md`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/hf-endpoints/README.md) | the endpoint form, custom container |
 
+**The container image is not published yet.** Every recipe pulls `ghcr.io/iturintel/qix:latest`, which does not
+exist today, so each recipe fails at its first pull until a release publishes the image. To run qix on a rented GPU
+today, install it from PyPI or with the install script on the machine ([installation.md](installation.md)).
+
 None of these recipes has been run on a GPU yet. Each was checked only for syntax and against the provider's
 documented format.
 

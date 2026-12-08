@@ -1,6 +1,16 @@
-# Release: a final version tag (`v0.1.1`: `v`, then three dot-separated numbers) builds the CUDA wheels and the
-# sdist, attests them, publishes them to PyPI and attaches them to a GitHub release. A manual run builds and
-# uploads the artifacts but publishes nothing.
+# Release: a final version tag (`v0.1.3`: `v`, then three dot-separated numbers) publishes every channel in this one
+# run. A manual run builds and uploads the artifacts but publishes nothing.
+#
+#   wheels ──> publish ──┬──> packages   (packages.yml, called)
+#                        └──> container  (container.yml, called)
+#
+# - wheels: refuses a tag whose Helm chart or Kubernetes manifest names another version, then builds the CUDA wheels
+#   and the sdist and uploads them as this run's `dist` artifact.
+# - publish (environment `pypi`): attests the files, publishes them to PyPI and attaches them to a GitHub release.
+# - packages: the .deb and .rpm packages, from the cp312 wheel of this run's `dist` artifact, attached to the release.
+# - container: ghcr.io/<owner>/qix:<version>-cu12 and `latest`, installed from PyPI, with a provenance attestation.
+# packages.yml and container.yml also have a manual entry point, to re-run a past tag by hand. They used to start on
+# this workflow's completion (`workflow_run`), which never fired; each is now a job of this run.
 #
 # This repository publishes final releases only. Release candidates are tested before the tag, in the repository
 # this one is made from: its export builds the wheel, and a clean GPU node installs that wheel file. A tag such as
@@ -34,8 +44,10 @@ permissions:
 env:
   WHEEL_TORCH: "2.8.0"
   WHEEL_TORCH_INDEX: "https://download.pytorch.org/whl/cu128"
-  # The GPU families the release supports: Ampere (80), Ada (89), Hopper (90), Blackwell (100, 103).
-  WHEEL_CUDA_ARCHS: "80;89;90;100;103"
+  # The GPU families the release supports: Ampere (80), Ada (89), Hopper (90), Blackwell (100, 103) and
+  # Blackwell RTX (120: RTX 50-series, RTX PRO 6000). The library ships SASS only, so a card whose
+  # arch is not listed cannot launch its kernels. 12.1 (DGX Spark) is not covered.
+  WHEEL_CUDA_ARCHS: "80;89;90;100;103;120"
   # Extra CMake flags; setup.py appends CMAKE_ARGS to its configure. TND_ENABLE_FP8_GEMM is OFF by default,
   # and without it no FP8 TMA kernel is compiled: not the Hopper FP8 GEMM, not the Blackwell one, and not the
   # gpt-oss expert GEMM (moe_grouped_gemm_w4a16_sm90), so 0.1.0 could not serve gpt-oss on an H100 or H200.
@@ -52,6 +64,8 @@ jobs:
     name: CUDA wheels (manylinux_2_28, cp310 to cp313)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
+    outputs:
+      version: ${{ steps.pins.outputs.version }}   # 0.1.3 for v0.1.3; empty on a manual run from a branch
     steps:
       - name: Refuse a pre-release tag
         if: startsWith(github.ref, 'refs/tags/')
@@ -62,6 +76,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0   # setup.py derives the version from the nearest v0.* tag
+
+      - name: Refuse a tag the Helm chart and the Kubernetes manifest do not name
+        # The container job pushes ghcr.io/<owner>/qix:<version>-cu12. The chart's image tag defaults to
+        # "<appVersion>-cu12" and deploy/k8s/qix.yaml names its tag outright, so both must name this version, or
+        # the release would ship a chart and a manifest that point at an image it never pushed.
+        id: pins
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          chart="$(sed -nE 's/^appVersion:[[:space:]]*"?([^"[:space:]]+)"?[[:space:]]*$/\1/p' deploy/helm/qix/Chart.yaml)"
+          manifest="$(sed -nE 's#^[[:space:]]*image:[[:space:]]*"?ghcr\.io/[^/:]+/qix:([^"[:space:]]+)"?[[:space:]]*$#\1#p' deploy/k8s/qix.yaml)"
+          bad=0
+          [ "$chart" = "$version" ] \
+            || { echo "::error file=deploy/helm/qix/Chart.yaml::appVersion is '$chart', the tag is $GITHUB_REF_NAME: set it to \"$version\""; bad=1; }
+          [ "$manifest" = "$version-cu12" ] \
+            || { echo "::error file=deploy/k8s/qix.yaml::the image tag is '$manifest', the tag is $GITHUB_REF_NAME: set it to $version-cu12"; bad=1; }
+          [ "$bad" -eq 0 ] || exit 1
+          echo "Chart appVersion $chart and manifest image tag $manifest match $GITHUB_REF_NAME"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Free disk space
         # A GitHub-hosted ubuntu-24.04 runner has about 14 GB free on /. The full CUDA 12.9 toolkit
@@ -202,3 +236,30 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
             --generate-notes
+
+  packages:
+    name: Linux packages
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write      # attach the packages to the GitHub release
+    uses: ./.github/workflows/packages.yml
+    with:
+      tag: ${{ github.ref_name }}
+      dist_artifact: dist
+
+  container:
+    name: Container image
+    needs: [wheels, publish]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      actions: read        # the called job declares it for a manual run's release_run; unused here
+      packages: write      # push to ghcr.io
+      id-token: write      # sign the attestation
+      attestations: write
+    uses: ./.github/workflows/container.yml
+    with:
+      version: ${{ needs.wheels.outputs.version }}
+      push: true
+      latest: true

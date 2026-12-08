@@ -1,5 +1,7 @@
 """qix on Modal: the OpenAI API of one model, served from the image ghcr.io/iturintel/qix on one GPU.
 
+The image is not published yet, so a deploy fails at its pull until a release publishes it.
+
     QIX_MODEL=Qwen/Qwen2.5-7B-Instruct modal deploy deploy/recipes/modal/qix_modal.py
     QIX_MODEL=Qwen/Qwen2.5-7B-Instruct modal serve deploy/recipes/modal/qix_modal.py    # dev URL, stops on Ctrl-C
 

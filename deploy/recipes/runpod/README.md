@@ -4,6 +4,9 @@ A RunPod pod runs the image `ghcr.io/iturintel/qix:latest` on one GPU and serves
 [`qix-template.json`](qix-template.json) is the pod template. It uses the image's own entry point, so the
 container start command stays empty; every setting is an environment variable.
 
+**The image is not published yet.** `ghcr.io/iturintel/qix:latest` does not exist today, so the pod fails to pull it
+until a release publishes the image.
+
 ## Settings
 
 | Setting | Value | What it does |

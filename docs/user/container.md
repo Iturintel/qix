@@ -4,6 +4,11 @@ The qix container image runs the server with one command on any Linux machine th
 the NVIDIA Container Toolkit. Nothing else is installed on the machine: the image holds Python, torch, the CUDA
 libraries and qix.
 
+**The container image is not published yet.** No `ghcr.io/iturintel/qix` image exists today, so pulling it fails.
+The commands on this page work once a release publishes it. Until then, build the image yourself from the PyPI
+release ([below](#build-the-image-yourself)), or install qix from PyPI ([installation.md](installation.md)) or with
+the install script ([install-script.md](install-script.md)).
+
 ```bash
 docker run --gpus all -p 8000:8000 -v qix:/cache ghcr.io/iturintel/qix Qwen/Qwen2.5-7B-Instruct
 ```
@@ -121,8 +126,10 @@ directory (`-v /srv/qix-cache:/cache`) must be writable by uid `1000`, or run th
 
 | Tag | What it holds |
 |---|---|
-| `ghcr.io/iturintel/qix:<version>-cu12` | one release, for example `0.1.1-cu12`, on CUDA 12.9: `iturai-qix==<version>` from PyPI |
+| `ghcr.io/iturintel/qix:<version>-cu12` | one release, for example `0.1.3-cu12`, on CUDA 12.9: `iturai-qix==<version>` from PyPI |
 | `ghcr.io/iturintel/qix:latest` | the newest release |
+
+No tag exists yet: there is no image for 0.1.0 or 0.1.2.
 
 Each image carries a signed build provenance attestation:
 `gh attestation verify oci://ghcr.io/iturintel/qix:<tag> --owner iturintel`.
@@ -133,7 +140,7 @@ The Dockerfile is `deploy/docker/Dockerfile`; the build context is `deploy/docke
 
 ```bash
 docker build -t qix deploy/docker                                  # the newest iturai-qix release on PyPI
-docker build -t qix --build-arg QIX_VERSION=0.1.1 deploy/docker    # one release from PyPI
+docker build -t qix --build-arg QIX_VERSION=0.1.2 deploy/docker    # one release from PyPI
 cp dist/iturai_qix-*-cp312-*.whl deploy/docker/wheels/ && docker build -t qix deploy/docker   # a wheel you built
 ```
 

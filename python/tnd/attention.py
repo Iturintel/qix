@@ -1,5 +1,6 @@
 """Paged attention implementations (pure PyTorch fallback + CUDA kernels via torch.ops)."""
 
+import functools
 import os
 from typing import Literal
 
@@ -208,6 +209,55 @@ _FP8_FLASHINFER_MIN_SEQ_LEN = int(
 )
 
 
+# --- Shared-memory fit of the kernels whose dynamic smem grows with the block-table width ---
+# `paged_attention_v1` and the cascade tail pass stage one fp32 logit per KV token of the
+# WHOLE block table (`max_num_blocks_per_seq * block_size`) plus the query in dynamic shared
+# memory. The width is a per-engine constant (the decode graph's block table and the C++
+# batch both use it), so on a card with a small opt-in cap every launch fails the same way:
+# sm_120 (RTX PRO 6000, RTX 50-series) allows 101,376 B per block, and a 2,048-block table
+# at block_size 16 needs 131,584 B. sm_90/sm_100 allow 232,448 B.
+# These helpers let the host decide BEFORE a launch, instead of catching the TORCH_CHECK in
+# csrc/attention/paged_attention_v1.cu or the failed cudaFuncSetAttribute in
+# csrc/attention/cascade_attention.cu.
+_DEFAULT_SMEM_CAP = 48 * 1024  # a launch at or below this needs no opt-in
+
+
+def paged_attention_v1_smem_bytes(head_size: int, block_size: int,
+                                  max_num_blocks_per_seq: int) -> int:
+    """Dynamic smem `paged_attention_v1_launcher` requests, in bytes.
+
+    Mirrors the two `smem_size` terms in csrc/attention/paged_attention_v1.cu; both equal
+    ``(head_size + block_size * max_num_blocks_per_seq) * 4``. The cascade tail pass
+    (`cascade_tail_kernel`, csrc/attention/cascade_attention.cu) requests the same amount.
+    """
+    hs, bs, nb = int(head_size), int(block_size), int(max_num_blocks_per_seq)
+    a = (hs + bs * ((nb * bs + bs - 1) // bs)) * 4
+    b = hs * 4 + bs * nb * 4
+    return max(a, b)
+
+
+@functools.lru_cache(maxsize=None)
+def device_smem_optin_bytes(device_index: int) -> int | None:
+    """`cudaDevAttrMaxSharedMemoryPerBlockOptin` of a CUDA device, or None when unknown
+    (no CUDA, or a torch without the property). None means: do not pre-judge, launch as before."""
+    try:
+        v = int(torch.cuda.get_device_properties(int(device_index)).shared_memory_per_block_optin)
+    except Exception:
+        return None
+    return v if v > 0 else None
+
+
+def paged_attention_v1_fits(head_size: int, block_size: int, max_num_blocks_per_seq: int,
+                            device_index: int = 0) -> bool:
+    """True when `paged_attention_v1` (and the cascade tail pass) can launch with this
+    block-table width on this device. Unknown opt-in max -> True (the old behaviour)."""
+    need = paged_attention_v1_smem_bytes(head_size, block_size, max_num_blocks_per_seq)
+    if need <= _DEFAULT_SMEM_CAP:
+        return True
+    cap = device_smem_optin_bytes(device_index)
+    return cap is None or need <= cap
+
+
 def _v2_available() -> bool:
     try:
         return _cops.available("paged_attention_v2")
@@ -359,7 +409,11 @@ def decode_attention_cuda(
                 and head_size in (64, 128)
                 and kv_cache.block_size == 16
                 and kv_cache.dtype is not torch.float8_e4m3fn
-                and _cops.available("paged_attention_cascade_graph")):
+                and _cops.available("paged_attention_cascade_graph")
+                # The tail pass needs the v1-sized smem; over the opt-in cap
+                # cudaFuncSetAttribute fails (an abort in the torch-free build).
+                and paged_attention_v1_fits(head_size, kv_cache.block_size,
+                                            bt_i32.shape[1], query.device.index or 0)):
             _dev_cbt = getattr(kv_cache, "_dev_common_block_table", None)
             _dev_ncb = getattr(kv_cache, "_dev_num_cascade_blocks", None)
             _max_blocks = int(getattr(kv_cache, "_cascade_graph_max_blocks", 0))
@@ -384,7 +438,9 @@ def decode_attention_cuda(
                 and head_size in (64, 128)
                 and kv_cache.block_size == 16
                 and kv_cache.dtype is not torch.float8_e4m3fn
-                and _cops.available("paged_attention_cascade")):
+                and _cops.available("paged_attention_cascade")
+                and paged_attention_v1_fits(head_size, kv_cache.block_size,
+                                            bt_i32.shape[1], query.device.index or 0)):
             cbt_i32 = _cbt if _cbt.dtype == torch.int32 else _cbt.to(torch.int32)
             _cops.paged_attention_cascade(
                 out, query,

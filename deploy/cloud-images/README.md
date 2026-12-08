@@ -3,6 +3,9 @@
 A qix cloud image is a machine image that starts qix when the machine boots. You launch a GPU machine from it, give it
 the model in the user-data, and read one `READY` line on the serial console when the server answers.
 
+**Not built yet, and waiting for the container image.** The build pulls `ghcr.io/iturintel/qix`, which is not
+published yet, so a build fails today. No image has been built from this template ([Not verified](#not-verified)).
+
 Each image starts from its cloud's GPU base image, which already holds the NVIDIA driver:
 
 | Cloud | Base image | Packer builder |
@@ -139,8 +142,10 @@ packer build -only='azure-arm.qix' \
   -var azure_subscription_id=<subscription> -var azure_resource_group=<group> deploy/cloud-images
 ```
 
-The build machine needs no GPU, so each builder defaults to a cheap machine type. Each build takes the time to boot the
-base image, install the packages and pull the container. Every variable, with its default, is in
+The build machine needs no GPU. Google Cloud and Azure default to a CPU machine type (`n1-standard-4`,
+`Standard_D4s_v5`). AWS defaults to `g4dn.xlarge`, a GPU instance, though the build uses no GPU; pass
+`-var aws_instance_type=<type>` for a cheaper one: any type the base AMI boots on works. Each build takes the time to
+boot the base image, install the packages and pull the container. Every variable, with its default, is in
 [qix.pkr.hcl](qix.pkr.hcl).
 
 ## Launch a machine

@@ -3,6 +3,9 @@
 An Inference Endpoint can run any container. With the qix image it serves the model repository you pick with
 the OpenAI API, on one GPU, behind Hugging Face's endpoint URL.
 
+**The image is not published yet.** `ghcr.io/iturintel/qix` does not exist today, so the endpoint fails to pull it
+until a release publishes the image.
+
 Hugging Face mounts the selected model repository read-only at `/repository` inside the container, so
 `QIX_MODEL=/repository` makes qix load exactly that repository.
 

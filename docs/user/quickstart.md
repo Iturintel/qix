@@ -14,15 +14,14 @@ and a model that uses FlashInfer refuses to start:
 
 ```bash
 uv venv --python 3.12 && source .venv/bin/activate
-uv pip install iturai-qix --find-links ./wheels/
+uv pip install iturai-qix
 ```
 
-`./wheels/` is a folder that holds the qix wheel files; the installer picks the one for your
-Python, so you type no version. The wheel is not on PyPI yet: once it is, the line is
-`uv pip install iturai-qix` alone. [installation.md](installation.md#install-the-wheel) lists what
-the machine needs and how to fill that folder. Any Python from 3.10 to 3.13 works.
+The installer takes the newest release from PyPI. [installation.md](installation.md#install-the-wheel) lists what
+the machine needs, and how to install a wheel you built. PyPI has wheels for Python 3.10 and 3.12; wheels for 3.11
+and 3.13 come with the next release.
 
-Once the wheel is on PyPI, one line installs and starts the server, with no environment to manage
+One line also installs and starts the server, with no environment to manage
 ([installation.md](installation.md#one-line-with-uvx)):
 
 ```bash

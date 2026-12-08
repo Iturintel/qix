@@ -9,6 +9,12 @@ Both run the same thing: one Deployment with one pod, the container image `ghcr.
 PersistentVolumeClaim for the cache and a ClusterIP Service on port 8000. The manifest is what the chart
 renders with its default values.
 
+**The container image is not published yet.** No `ghcr.io/iturintel/qix` image exists today, so the pod cannot pull
+it and stays in `ImagePullBackOff`. The default tag, `0.1.3-cu12` (from the chart's `appVersion`, and the `image:`
+line of the manifest), exists once the v0.1.3 release publishes it. For another release, set `image.tag`. To run qix
+on a GPU machine today, install it from PyPI ([installation.md](installation.md)). The chart is not published to a
+chart repository either; it is used from a copy of the repository (below).
+
 Terms used on this page:
 
 - **Rank**: one `python -m tnd.serve` process. It loads the model (or its share of the model) on its GPU(s).
@@ -29,7 +35,10 @@ Some clusters run the NVIDIA runtime through a RuntimeClass (often named `nvidia
 
 ## Start it with Helm
 
+The chart and the manifest are files in the repository, so clone it first:
+
 ```bash
+git clone https://github.com/Iturintel/qix.git && cd qix
 helm install qix deploy/helm/qix --set model=Qwen/Qwen2.5-7B-Instruct
 ```
 
@@ -55,6 +64,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 `helm test qix` sends one request to `/health` through the Service from a small `busybox` pod.
 
 ## Start it without Helm
+
+From the same clone:
 
 ```bash
 kubectl apply -f deploy/k8s/qix.yaml

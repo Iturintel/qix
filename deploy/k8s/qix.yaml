@@ -100,7 +100,7 @@ spec:
         runAsUser: 1000
       containers:
         - name: qix
-          image: "ghcr.io/iturintel/qix:0.1.0-cu12"
+          image: "ghcr.io/iturintel/qix:0.1.3-cu12"
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:
