@@ -140,6 +140,24 @@ def split(build: Path) -> Dict[str, int]:
     return moved
 
 
+def normalize_dir_modes(build: Path, packages: List[str]) -> int:
+    """Give every directory of every package tree mode 0755. Returns how many changed.
+
+    The packages share directories (/opt/qix/venv, .../site-packages). `uv venv` makes the venv's folders 0775, while
+    split() recreates them in a runtime package with mkdir's default 0755. rpm refuses to install one directory from
+    two packages when its mode differs ("file /opt/qix/venv conflicts between attempted installs"), so every .rpm
+    failed on Rocky 9 (qix 0.1.3, packages); dpkg allows it. 0755: nothing under /opt/qix is meant to
+    be group-writable."""
+    changed = 0
+    for pkg in packages:
+        top = build / pkg
+        for dirpath, _dirs, _files in os.walk(top):
+            if os.stat(dirpath).st_mode & 0o7777 != 0o755:
+                os.chmod(dirpath, 0o755)
+                changed += 1
+    return changed
+
+
 def full_version(env: Dict[str, str]) -> str:
     """The version string apt and dnf compare: 0.1.0-1, or 0.1.0~rc1-1 for a pre-release (what nfpm writes)."""
     version = env.get("QIX_VERSION", "").strip()
@@ -201,6 +219,9 @@ def main(argv: List[str]) -> int:
     version = full_version(dict(os.environ))
     sizes = split(build)
     runtime = [pkg for pkg in GROUPS if sizes.get(pkg)]
+    fixed = normalize_dir_modes(build, [BASE] + runtime)
+    if fixed:
+        print(f"split-bundle: {fixed} directories set to 0755, so the packages agree on every shared directory")
     for pkg in runtime:
         (build / f"{pkg}.nfpm.yaml").write_text(runtime_config(pkg))
         print(f"split-bundle: {pkg}: {sizes[pkg] / 1e6:.0f} MB unpacked")

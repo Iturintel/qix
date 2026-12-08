@@ -113,6 +113,8 @@ What was run, and what was not:
 
 - One B200, Ubuntu 24.04, Python 3.12, 2026-12-01: the install took 16 s with its dependencies,
   and `qix-serve --model Qwen/Qwen2.5-7B-Instruct` answered its first request 142 s after start.
+- One B300, Ubuntu 24.04, Python 3.12, release 0.1.2 from PyPI, 2026-12-07: the install took 33 s
+  with its dependencies, the server was ready 150 s after start, and it answered 64 of 64 requests.
 - The release workflow of the next release builds the 3.11 and 3.13 wheels with the same recipe as 3.10 and 3.12; no published release has them yet. For
   each of 3.10 to 3.13, the wheel's dependencies (`torch` 2.8.0, `flashinfer-python`,
   `transformers` and the rest) resolve on Linux x86_64 (`uv pip compile`, 2026-12-03). No 3.11 or
@@ -168,8 +170,12 @@ check and serves on qix's own attention kernel:
 
 Other run-time compilers on the serving path:
 
-- **Triton** compiles its kernels with its own `ptxas`, but builds a small C launcher with the host
-  C compiler and `Python.h` the first time it runs. Install `gcc` and the Python headers
+- **Triton** compiles its kernels with `ptxas`, NVIDIA's assembler. The `ptxas` inside Triton 3.4.0
+  (the one `torch` 2.8.0 installs) is from CUDA 12.8 and does not know the B300. So the wheel also
+  installs `nvidia-cuda-nvcc-cu12` 12.9, and the engine points Triton at its `ptxas`. This starts
+  with `iturai-qix` 0.1.2: on a B300, 0.1.0 stops at start-up with
+  `ptxas fatal : Value 'sm_103a' is not defined for option 'gpu-name'`. Triton also builds a small
+  C launcher with the host C compiler and `Python.h` the first time it runs. Install `gcc` and the Python headers
   (`apt-get install gcc python3-dev` on Debian and Ubuntu). The start-up check warns when no C
   compiler is found.
 - **torch** compiles a few element-wise ops with NVRTC, a library that comes with `torch` itself.
@@ -188,6 +194,7 @@ the real `flashinfer-python` 0.6.13 `JitSpec` on a CPU machine, not on a GPU.
 | CMake | 3.22.1 or newer for the CMake build; 3.24 or newer and below 4 for `pip install .` | `CMakeLists.txt:1` (`cmake_minimum_required`); `pyproject.toml:9` |
 | C++ compiler | C++17 | `CMakeLists.txt:4` (`CMAKE_CXX_STANDARD 17`) |
 | Python | 3.10 or newer | `pyproject.toml` (`requires-python = ">=3.10"`). No file in the open tree sets an upper bound. The next release builds wheels for 3.10 to 3.13 (the `classifiers` in `pyproject.toml`); the published 0.1.0 and 0.1.2 have 3.10 and 3.12 only; a source build on a newer Python needs a `torch` that supports it. |
+| Rust (`cargo`) | any recent stable toolchain | `CMakeLists.txt` builds tokenizers-cpp, which compiles its Rust code with `cargo`. Needed for a build from source only; the wheel carries the built library. |
 | pybind11 | any version CMake finds through `python -m pybind11 --cmakedir`; 2.12 or newer for `pip install .` | `CMakeLists.txt:1495-1509`; `pyproject.toml:11`. Without it the Python bindings and the HTTP server are not built. |
 | CUDA toolkit | optional; see below | `CMakeLists.txt:81-121` |
 | PyTorch | required when CUDA is on | `TND_REQUIRE_TORCH` (`CMakeLists.txt:16`) fails the configure when CUDA is enabled and torch is missing |
@@ -324,4 +331,5 @@ finds. `qix-doctor --model <id>` also says whether the checkpoint fits the GPUs.
 | `import tnd` fails with `_paged_core` not loading, and the message names an ABI mismatch | the compiled modules were built for a different Python than the one running | rebuild with the Python you run, and with the `torch` installed in it |
 | A second server on the same host stops at start on a port bind | both servers count their internal ports from the same `MASTER_PORT` ([trusted-network.md](trusted-network.md)) | give each server its own `--port` and its own `MASTER_PORT` |
 | The server stops with an out-of-memory error while it loads | the weights and the KV pool do not fit this GPU | use a GPU with more memory, or more GPUs; `qix-serve --dry-run` prints the plan first |
+| On a B300 the server stops at start-up with `ptxas fatal : Value 'sm_103a' is not defined for option 'gpu-name'` | release 0.1.0 does not install an assembler that knows the B300 | upgrade to 0.1.2 or newer (`pip install -U iturai-qix`), or add the package by hand: `pip install "nvidia-cuda-nvcc-cu12==12.9.*"` |
 | The first start takes minutes | the server loads the weights and records CUDA graphs before it listens | wait for the `TND server listening` line ([quickstart.md](quickstart.md)) |
