@@ -83,6 +83,9 @@ def test_split_gives_every_file_one_package_and_qix_exact_dependencies(tmp_path)
                    capture_output=True)
     env = dict(os.environ, QIX_VERSION="0.1.0", QIX_PRERELEASE="rc1")
     split = _load("split_bundle", "split-bundle.py")
+    for d in (build / "qix" / "venv").rglob("*"):   # `uv venv` makes these 0775; the split recreates them 0755
+        if d.is_dir():
+            d.chmod(0o775)
     old = dict(os.environ)
     os.environ.update(env)
     try:
@@ -97,6 +100,11 @@ def test_split_gives_every_file_one_package_and_qix_exact_dependencies(tmp_path)
             if not f.is_dir():
                 owners.setdefault(str(f.relative_to(top)), []).append(top.name)
     assert all(len(v) == 1 for v in owners.values()), owners
+    modes = {}                                        # rpm refuses a shared directory whose mode differs
+    for top in sorted(p for p in build.iterdir() if p.is_dir()):
+        for d in [top, *(p for p in top.rglob("*") if p.is_dir())]:
+            modes.setdefault(str(d.relative_to(top)), set()).add(d.stat().st_mode & 0o7777)
+    assert all(m == {0o755} for m in modes.values()), {k: v for k, v in modes.items() if v != {0o755}}
     assert owners[f"{site}/nvidia/__init__.py"] == ["qix-runtime-cu12-torch"]  # claimed by two, owned by one
     assert owners[f"{site}/nvidia/cudnn/lib/libcudnn.so.9"] == ["qix-runtime-cu12-dnn"]
     assert owners[f"{site}/flashinfer_jit_cache/__init__.py"] == ["qix-flashinfer-cu12"]

@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 torch = pytest.importorskip("torch")
 if not torch.cuda.is_available():
     pytest.skip("needs a CUDA GPU", allow_module_level=True)
+import tnd.sampler  # noqa: E402,F401  (loads libtnd_paged_cuda.so: registers torch.ops.tnd_paged)
 from tnd import _cuda_ops as cops  # noqa: E402
 
 V, WORDS = 128, 3          # logits: 4 words; mask: 3 words (96 tokens)
