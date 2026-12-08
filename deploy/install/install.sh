@@ -303,11 +303,11 @@ package_stop() {
     printf 'qix-install: It already provides qix; use it instead of this script:\n'
     printf 'qix-install:   run a model:   qix-serve --model <model>      (/usr/bin/qix-serve)\n'
     printf 'qix-install:   the service:   set QIX_MODEL in /etc/qix/qix.env, then: sudo systemctl enable --now qix\n'
+    # There is no apt or dnf repository: an upgrade installs the newer release's package files, as the first install did.
+    printf 'qix-install:   upgrade:       install the package files of a newer release together (there is no apt or dnf repository)\n'
     if [ "$tool" = dnf ]; then
-      printf 'qix-install:   upgrade:       sudo dnf upgrade qix\n'
       printf 'qix-install: To use this script instead, remove the package first: sudo dnf remove %s\n' "$pkgs"
     else
-      printf 'qix-install:   upgrade:       sudo apt update && sudo apt install --only-upgrade qix\n'
       printf 'qix-install: To use this script instead, remove the package first: sudo apt remove %s\n' "$pkgs"
     fi
     printf 'qix-install: Removing it keeps /etc/qix/qix.env and the models in /var/lib/qix. See %s\n' "$PACKAGES_DOCS_URL"

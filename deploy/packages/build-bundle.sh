@@ -174,7 +174,7 @@ else
         jit_cache=$alt
         fi_version=$alt
     elif ! "$vpy" -I "$pick" allowed "$fi_version"; then
-        die "the wheel installed flashinfer-python $fi_version and the index has no kernel cache below 0.7 to replace it; FlashInfer 0.7 is not supported yet. Build from a wheel that caps it (iturai-qix 0.1.1 or newer)"
+        die "the wheel installed flashinfer-python $fi_version and the index has no kernel cache below 0.7 to replace it; FlashInfer 0.7 is not supported yet. Build from a wheel that caps it (iturai-qix 0.1.2 or newer)"
     else
         echo "build-bundle:     WARNING: no flashinfer-jit-cache matches flashinfer-python $fi_version." >&2
         echo "build-bundle:     The packages will need a CUDA toolkit with nvcc on the machine that runs qix." >&2

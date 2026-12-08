@@ -1,5 +1,9 @@
 # Linux packages: install qix with apt or dnf
 
+**Not built yet.** No release has the `.deb` and `.rpm` files or `SHA256SUMS` yet, so the download commands below
+return 404 today. This page describes the packages as they will be once a release carries them. Until then, install
+from PyPI ([installation.md](installation.md)) or with the install script ([install-script.md](install-script.md)).
+
 qix ships as `.deb` files for apt (Ubuntu, Debian) and `.rpm` files for dnf (RHEL, Rocky, Alma, Fedora). Together
 they install one self-contained tree, `/opt/qix`, that holds its own Python, PyTorch, CUDA runtime libraries and
 FlashInfer's prebuilt kernels. Nothing else on the machine needs a Python or a torch. The `qix` package adds the
@@ -8,7 +12,7 @@ FlashInfer's prebuilt kernels. Nothing else on the machine needs a Python or a t
 Each release has five packages per format, because one would be too big for a release file
 ([below](#why-several-files)). Install all five together.
 
-The packages are files attached to each GitHub release. There is no apt or dnf repository yet
+The packages are files attached to a GitHub release (none has them yet, see the note above). There is no apt or dnf repository
 ([below](#a-signed-apt-and-dnf-repository)).
 
 ## What the machine needs
@@ -31,18 +35,19 @@ driver package at all. Install the driver first:
 ## Install
 
 Download the five packages for your system from the release page, then install them with the package manager in
-one command, so it can check the dependencies. Replace `0.1.0` with the release you want.
+one command, so it can check the dependencies. Replace `0.1.3` with the release you want, once a release has the
+package files.
 
 ```bash
 # Ubuntu, Debian
-v=0.1.0
+v=0.1.3
 for p in qix qix-runtime-cu12-torch qix-runtime-cu12-dnn qix-runtime-cu12-libs qix-flashinfer-cu12; do
   curl -fLO "https://github.com/Iturintel/qix/releases/download/v$v/${p}_$v-1_amd64.deb"
 done
 sudo apt install ./qix*_"$v"-1_amd64.deb
 
 # RHEL, Rocky, Alma, Fedora
-v=0.1.0
+v=0.1.3
 for p in qix qix-runtime-cu12-torch qix-runtime-cu12-dnn qix-runtime-cu12-libs qix-flashinfer-cu12; do
   curl -fLO "https://github.com/Iturintel/qix/releases/download/v$v/$p-$v-1.x86_64.rpm"
 done
@@ -53,7 +58,7 @@ sudo dnf install ./qix*-"$v"-1.x86_64.rpm
 without FlashInfer's prebuilt kernels has no `qix-flashinfer-cu12` file; skip it there (its `curl` fails).
 
 A release candidate is named with a tilde, for example `qix_0.1.0~rc1-1_amd64.deb`. apt and dnf sort it
-before `0.1.0`, so the final release upgrades it. Each release also carries `SHA256SUMS`; check a download
+before `0.1.0`, so the final release upgrades it. A release with packages also carries `SHA256SUMS`; check a download
 with `sha256sum -c SHA256SUMS --ignore-missing`.
 
 ## Run it once
@@ -148,8 +153,9 @@ None of these paths belongs to another package, so the package conflicts with no
 
 ## Build the packages yourself
 
-The release workflow (`.github/workflows/packages.yml`) runs these steps after each `v*` release. Locally
-they need [uv](https://docs.astral.sh/uv/) and [nfpm](https://nfpm.goreleaser.com/):
+The `packages` job of the release workflow (`.github/workflows/release.yml`, which calls
+`.github/workflows/packages.yml`) runs these steps for each final `v*` tag, in the same run that publishes to PyPI.
+Locally they need [uv](https://docs.astral.sh/uv/) and [nfpm](https://nfpm.goreleaser.com/):
 
 ```bash
 # 1. The bundle, built at the path the packages install to (a venv records its own path).

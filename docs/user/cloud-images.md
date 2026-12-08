@@ -7,6 +7,11 @@ launch GPU machines from it and pass the model in the user-data.
 The full guide, with the build and launch commands for each cloud, is
 [deploy/cloud-images/README.md](https://github.com/Iturintel/qix/blob/main/deploy/cloud-images/README.md).
 
+**Not verified, and waiting for the container image.** No image has been built from this template, and no machine
+has booted one. The build pulls `ghcr.io/iturintel/qix`, which is not published yet, so a build fails today. The
+template passes Packer's syntax checks only. The base image names have not been checked against a live account, and
+the NVIDIA driver version of the AWS and Azure base images has not been checked against the 575 minimum. The README's "Not verified" section has the details.
+
 ## What the image does
 
 - It starts from the cloud's GPU base image, which already holds the NVIDIA driver (575 or later: the container uses

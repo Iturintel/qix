@@ -3,6 +3,8 @@
 The files that build and run `ghcr.io/iturintel/qix`. The page for users is
 [docs/user/container.md](../../docs/user/container.md).
 
+**The image is not published yet.** No `ghcr.io/iturintel/qix` image exists today; build it yourself ([Build](#build)).
+
 | File | What it does |
 |---|---|
 | `Dockerfile` | Two stages. The first installs Python 3.12 with `uv` and `iturai-qix` from PyPI (`QIX_VERSION`; empty = the newest release) into the venv `/opt/qix`, or the wheel in `wheels/` when one is there (CI and development builds). It leaves out `nvidia-cutlass-dsl-libs-cu13`: `nvidia-cudnn-frontend` asks for the CUDA 13 CUTLASS DSL libraries, but torch here is the CUDA 12.8 build, so the image keeps only the cu12 set. The second copies `/opt` onto a clean CUDA 12.9 Ubuntu 24.04 image, adds `curl` and `tini`, and runs as user `qix` (uid 1000). |
@@ -15,7 +17,7 @@ The files that build and run `ghcr.io/iturintel/qix`. The page for users is
 
 ```bash
 docker build -t qix deploy/docker                                      # newest iturai-qix release on PyPI
-docker build -t qix --build-arg QIX_VERSION=0.1.1 deploy/docker        # one PyPI release
+docker build -t qix --build-arg QIX_VERSION=0.1.2 deploy/docker        # one PyPI release
 cp dist/iturai_qix-*-cp312-*.whl deploy/docker/wheels/ && docker build -t qix deploy/docker   # CI / development
 ```
 

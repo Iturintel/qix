@@ -74,10 +74,11 @@ python3 -m pytest -q tests/test_package_hf_local_app.py
 **The upstream pull request is not opened until the owner signs off.** Nobody forks `huggingface/huggingface.js` or
 opens a pull request there before that. Three facts must be true first:
 
-1. `iturai-qix` is on PyPI, so the `uvx` line works for anyone.
-2. `ghcr.io/iturintel/qix:latest` is public and starts a model given only `QIX_MODEL`.
-3. The `Iturintel/qix` repository is public. The documentation site (`https://iturintel.github.io/qix/`, the
-   button's `docsUrl`) has answered since 2026-12-02; the repository it documents is still private.
+1. `iturai-qix` is on PyPI, so the `uvx` line works for anyone. Done: 0.1.0 and 0.1.2 are published.
+2. `ghcr.io/iturintel/qix:latest` is public and starts a model given only `QIX_MODEL`. Not done: the image is not
+   published yet.
+3. The `Iturintel/qix` repository is public. Done: it is public since 2026-12-01, and the documentation site
+   (`https://iturintel.github.io/qix/`, the button's `docsUrl`) has answered since 2026-12-02.
 
 Then, in a fork of `huggingface/huggingface.js`:
 

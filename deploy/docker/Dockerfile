@@ -6,7 +6,7 @@
 # Build from the build context deploy/docker/:
 #
 #   docker build -t qix deploy/docker                                   # the newest iturai-qix release on PyPI
-#   docker build -t qix --build-arg QIX_VERSION=0.1.1 deploy/docker     # one PyPI release (what the release does)
+#   docker build -t qix --build-arg QIX_VERSION=0.1.2 deploy/docker     # one PyPI release (what the release does)
 #   cp dist/*.whl deploy/docker/wheels/ && docker build -t qix deploy/docker
 #                                                                       # CI and development: a wheel you built
 #                                                                       # (wheels/ wins over PyPI)
@@ -34,7 +34,7 @@ FROM ${UV_IMAGE} AS uv
 # Stage 1: install Python and the wheel into /opt/qix. Nothing from this stage but /opt reaches the final image.
 FROM ${BASE} AS build
 
-# QIX_VERSION: the iturai-qix release to install from PyPI, for example 0.1.1. Empty means the newest release.
+# QIX_VERSION: the iturai-qix release to install from PyPI, for example 0.1.2. Empty means the newest release.
 # A wheel in wheels/ (CI and development builds) is installed instead, and QIX_VERSION then only labels the image.
 ARG QIX_VERSION=""
 # The Python the venv runs. The release wheels are built for CPython 3.10 and 3.12.

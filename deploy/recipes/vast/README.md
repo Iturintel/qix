@@ -1,5 +1,8 @@
 # qix on Vast.ai
 
+**The image is not published yet.** `ghcr.io/iturintel/qix:latest` does not exist today, so the instance fails to pull
+it until a release publishes the image.
+
 A Vast.ai instance runs the image `ghcr.io/iturintel/qix:latest` on one GPU and serves the OpenAI API on port
 8000. Vast starts a container in one of two launch modes, and each needs a different setup:
 

@@ -5,9 +5,8 @@ compiler on the machine first: it brings its own `uv` and its own Python 3.12. I
 prebuilt kernels, so the NVIDIA driver is enough. Without them, qix needs a CUDA toolkit with `nvcc`, or
 FlashInfer's prebuilt kernels (see [installation.md](installation.md)).
 
-**Not yet published.** With no `--version` and no `--wheel`, the script installs `iturai-qix` from PyPI, and no
-release is there yet, so that default install fails until the first release is published. Until then, install a
-wheel you have with `--wheel PATH`, or a test release with `--version V --index-url URL`.
+With no `--version` and no `--wheel`, the script installs the newest `iturai-qix` release from PyPI (0.1.0 and
+0.1.2 are published). The script itself is served from the repository's `main` branch at the address below.
 
 ```bash
 # For your user only: ~/.local/share/qix, commands in ~/.local/bin
@@ -79,11 +78,14 @@ qix-install: error: the qix system package is installed (apt: qix qix-runtime-cu
 qix-install: It already provides qix; use it instead of this script:
 qix-install:   run a model:   qix-serve --model <model>      (/usr/bin/qix-serve)
 qix-install:   the service:   set QIX_MODEL in /etc/qix/qix.env, then: sudo systemctl enable --now qix
-qix-install:   upgrade:       sudo apt update && sudo apt install --only-upgrade qix
+qix-install:   upgrade:       install the package files of a newer release together (there is no apt or dnf repository)
 qix-install: To use this script instead, remove the package first: sudo apt remove qix qix-runtime-cu12-torch ...
 ```
 
-On a dnf system the commands are `sudo dnf upgrade qix` and `sudo dnf remove ...`. A package removed with its
+There is no apt or dnf repository, so `apt upgrade` and `dnf upgrade` find no new qix release: an upgrade
+installs the newer release's files the same way as the first install ([linux-packages.md](linux-packages.md#upgrade-and-remove)).
+On a dnf system the remove command is `sudo dnf remove ...`. To switch to this script instead, remove the package,
+then run the script; a later run of the script with `--version V` moves to release `V`. A package removed with its
 settings kept (`apt remove` leaves `/etc/qix/qix.env`; dpkg reports `deinstall ok config-files`) does not count
 as installed, so after `apt remove` the script runs.
 
@@ -114,7 +116,7 @@ add.
 | `--purge` | with `--uninstall`: also remove caches, `/etc/qix` and the `qix` user |
 
 Options go after `sh -s --` when the script comes through a pipe:
-`curl -fsSL <url> | sh -s -- --version 0.1.0`.
+`curl -fsSL <url> | sh -s -- --version 0.1.2`.
 
 ## The systemd service (`--service`)
 
@@ -170,6 +172,10 @@ authenticating reverse proxy in front. [trusted-network.md](trusted-network.md) 
 Running the script again is safe. It reuses the environment and the `uv` it installed, installs the package again
 (the newest release, the `--version` given, or the `--wheel` given), replaces the commands, the service program and
 the unit file, and keeps `/etc/qix/qix.env`.
+
+To upgrade, run the same command again: with no `--version` it installs the newest release on PyPI, and
+`--version V` installs release `V` (`curl -fsSL <url> | sh -s -- --version 0.1.2`). Pass the options of the first install again,
+`--service` among them.
 
 ```bash
 sh install.sh --uninstall            # removes the environment, the commands and the unit

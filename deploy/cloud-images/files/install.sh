@@ -2,7 +2,7 @@
 # Build-time provisioner for a qix cloud image. Packer (deploy/cloud-images/qix.pkr.hcl) copies this folder to
 # /tmp/qix-image and runs this script as root. It needs no GPU: the base image already holds the NVIDIA driver.
 #
-#   QIX_IMAGE  container image to pre-pull, e.g. ghcr.io/iturintel/qix:0.1.0-cu12 (required)
+#   QIX_IMAGE  container image to pre-pull, e.g. ghcr.io/iturintel/qix:0.1.3-cu12 (required)
 #   QIX_CLOUD  aws | google | azure: which metadata service qix-firstboot asks at boot (required)
 set -eu
 
