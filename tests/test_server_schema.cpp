@@ -23,6 +23,11 @@ TEST(Schema, ChatRequestParsesAndMapsSamplingParams) {
     ASSERT_EQ(req.stop.size(), 2u);   // stop STRINGS retained for the detokenizer
     EXPECT_EQ(req.stop[0], "</s>");
     EXPECT_EQ(req.stop[1], "\n\n");
+    // The output limit maps only when it is at least 1 (OutputLimitBelowOneIsRefused has every case).
+    EXPECT_THROW(ChatCompletionRequest::from_json(R"({"model":"m","messages":[],"max_tokens":-5})"), std::exception);
+    EXPECT_THROW(ChatCompletionRequest::from_json(R"({"model":"m","messages":[],"max_completion_tokens":0})"), std::exception);
+    EXPECT_THROW(CompletionRequest::from_json(R"({"prompt":"x","max_tokens":2.5})"), std::exception);
+    EXPECT_EQ(CompletionRequest::from_json(R"({"prompt":"x","max_tokens":16.0})").sampling.max_new_tokens, 16);
 }
 
 TEST(Schema, ChatRequestDefaultsWhenFieldsOmitted) {
@@ -430,6 +435,32 @@ TEST(Schema, RequestPriorityParsesOrRefuses) {
                  std::exception);
     EXPECT_THROW(CompletionRequest::from_json(R"({"prompt":"x","priority":-1.5})"),
                  std::exception);
+}
+
+// The output limit is a whole number of at least 1 on both endpoints. 0 or less
+// meant "no limit of the request's own" downstream, so `"max_tokens": -5` was
+// served (2026-12-09). The handler answers 400 for a throw here.
+TEST(Schema, OutputLimitBelowOneIsRefused) {
+    const std::string chat = R"("model":"m","messages":[{"role":"user","content":"hi"}])";
+    for (const char* k : {"max_tokens", "max_completion_tokens"}) {
+        const std::string key = std::string(",\"") + k + "\":";
+        for (const char* bad : {"-5", "0", "-0.5", "2.5", "-2147483649"}) {
+            EXPECT_THROW(ChatCompletionRequest::from_json("{" + chat + key + bad + "}"),
+                         std::exception) << k << "=" << bad;
+            EXPECT_THROW(CompletionRequest::from_json("{\"prompt\":\"x\"" + key + bad + "}"),
+                         std::exception) << k << "=" << bad;
+        }
+        EXPECT_EQ(ChatCompletionRequest::from_json("{" + chat + key + "1}").sampling.max_new_tokens, 1);
+        EXPECT_EQ(ChatCompletionRequest::from_json("{" + chat + key + "16.0}").sampling.max_new_tokens, 16);
+        EXPECT_EQ(CompletionRequest::from_json("{\"prompt\":\"x\"" + key + "4294967296}").sampling.max_new_tokens,
+                  2147483647);
+        // null stays "absent": the default applies.
+        EXPECT_EQ(ChatCompletionRequest::from_json("{" + chat + key + "null}").sampling.max_new_tokens,
+                  ChatCompletionRequest::from_json("{" + chat + "}").sampling.max_new_tokens);
+    }
+    // max_completion_tokens wins, so a max_tokens it hides is not read.
+    EXPECT_EQ(ChatCompletionRequest::from_json("{" + chat + R"(,"max_tokens":-5,"max_completion_tokens":7})")
+                  .sampling.max_new_tokens, 7);
 }
 
 // --- Nesting bounds on client JSON (review of PR #1052, 2026-11-28) ----------

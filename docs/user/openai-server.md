@@ -52,8 +52,8 @@ A body that is not valid JSON gets `400`.
 | `stream` | bool | `true` streams server-sent events. Default `false`. |
 | `stream_options.include_usage` | bool | With `stream`, sends one more chunk with `usage` and an empty `choices` array, after the last content chunk and before `data: [DONE]`. |
 | `stop` | string or array of strings | Stop strings, matched on the decoded text. |
-| `max_completion_tokens` | int | Output token limit. Wins over `max_tokens`. |
-| `max_tokens` | int | Output token limit when `max_completion_tokens` is absent. Default 128 (`openai_schema.h:23`). |
+| `max_completion_tokens` | int | Output token limit, at least 1. Wins over `max_tokens`. A value below 1 or with a fraction is refused with `400`. |
+| `max_tokens` | int | Output token limit when `max_completion_tokens` is absent. At least 1; a value below 1 or with a fraction is refused with `400`. Default 128 (`openai_schema.h:23`). |
 | `temperature` | number | Default 1.0, or the checkpoint's `generation_config.json` value (below). |
 | `top_p` | number | Default 1.0, or the checkpoint's value. |
 | `top_k` | int | `-1` turns it off. Default `-1`, or the checkpoint's value. |

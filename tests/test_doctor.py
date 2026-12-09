@@ -139,6 +139,62 @@ def test_kernels_the_server_cannot_load_fail_and_a_missing_c_toolchain_warns():
     assert doctor.exit_code(c.values()) == 0
 
 
+def test_an_nvrtc_that_cannot_target_the_gpu_warns_with_the_pip_command():
+    """torch 2.8.0 installs NVRTC 12.8, which does not know the B300. The doctor repeats the engine's verdict
+    (tnd.nvrtc_toolchain) and prints a command a pip install has; no verdict means no row."""
+    assert "NVRTC" not in by_name(doctor.run_checks(healthy()))
+    lib = "/venv/lib/python3.12/site-packages/nvidia/cuda_nvrtc/lib/libnvrtc.so.12"
+    ok = {"path": lib, "version": "12.9", "arch": "sm_103", "needed": False, "usable": True}
+    c = by_name(doctor.run_checks(healthy(nvrtc=[ok])))["NVRTC"]
+    assert c.status == doctor.PASS and "12.9" in c.detail and "sm_103" in c.detail and not c.fix
+    old = dict(ok, version="12.8", needed=True, usable=False)
+    checks = doctor.run_checks(healthy(nvrtc=[dict(ok, arch="sm_100"), old]))
+    c = by_name(checks)["NVRTC"]
+    assert c.status == doctor.WARN and "NVRTC 12.8" in c.detail and "sm_103" in c.detail and "sm_100" not in c.detail
+    assert 'pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps' in c.fix and "tnd-cuda-env" not in c.fix
+    assert doctor.exit_code(checks) == 0
+    c = by_name(doctor.run_checks(healthy(nvrtc=[dict(old, version="13.0")])))["NVRTC"]
+    assert c.status == doctor.WARN and "cu12" not in c.fix
+    c = by_name(doctor.run_checks(healthy(nvrtc=[dict(old, version=None, path=None)])))["NVRTC"]
+    assert c.status == doctor.WARN and "no NVRTC library" in c.detail
+
+
+def test_the_nvrtc_reader_asks_the_engine_rule_once_per_capability(monkeypatch):
+    """`_nvrtc` passes each GPU capability to tnd.nvrtc_toolchain.check and keeps its JSON; a failing probe or
+    an engine without the module gives no row."""
+    import types
+    seen = []
+
+    class D:
+        def __init__(self, cap):
+            self.cap = cap
+
+        def to_json(self):
+            return {"arch": f"sm_{self.cap[0]}{self.cap[1]}", "usable": self.cap != (10, 3), "version": "12.8",
+                    "path": "/x/libnvrtc.so.12"}
+
+    def check(cap, use_cache=True):
+        seen.append((cap, use_cache))
+        if cap == (9, 0):
+            raise OSError("probe broke")
+        return D(cap)
+
+    pkg = types.ModuleType("tnd")
+    pkg.__path__ = []
+    mod = types.ModuleType("tnd.nvrtc_toolchain")
+    mod.check = check
+    pkg.nvrtc_toolchain = mod
+    monkeypatch.setitem(sys.modules, "tnd", pkg)
+    monkeypatch.setitem(sys.modules, "tnd.nvrtc_toolchain", mod)
+    rows = doctor._nvrtc([(9, 0), (10, 0), (10, 3)])
+    assert seen == [((9, 0), False), ((10, 0), False), ((10, 3), False)]
+    assert [r["arch"] for r in rows] == ["sm_100", "sm_103"]
+    assert by_name(doctor.run_checks(healthy(nvrtc=rows)))["NVRTC"].status == doctor.WARN
+    monkeypatch.setitem(sys.modules, "tnd.nvrtc_toolchain", None)
+    del pkg.nvrtc_toolchain
+    assert doctor._nvrtc([(10, 3)]) is None
+
+
 def _activate_fn(name):
     """arch_covers as scripts/deb/tnd-abi-activate defines it in its embedded Python."""
     src = (ROOT / "scripts/deb/tnd-abi-activate").read_text(encoding="utf-8")

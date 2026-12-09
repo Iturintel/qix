@@ -99,7 +99,7 @@ What the wheel needs and brings:
 
 | | |
 |---|---|
-| Machine | Linux on x86_64 with glibc 2.28 or newer (the wheel's tag is `manylinux_2_28_x86_64`), an NVIDIA GPU, its driver, a C compiler and the Python headers (Triton builds a small launcher with them). A CUDA toolkit with `nvcc`, or FlashInfer's prebuilt kernels: `flashinfer-jit-cache` at the installed `flashinfer-python` version, from https://flashinfer.ai/whl/cu128 (the Linux packages install it; see [Serving with the driver only](#serving-with-the-driver-only)). The wheel keeps `flashinfer-python` below 0.6.18, the newest release with prebuilt cu128 kernels (0.6.17 on 2026-12-03), so pip installs 0.6.17. On a machine without nvcc, add the kernels: `uv pip install "flashinfer-jit-cache==0.6.17" --index-url https://flashinfer.ai/whl/cu128`. FlashInfer 0.7 is not supported yet: PyPI `iturai-qix` 0.1.2 has the cap, but 0.1.0 has none and installs 0.7, so with 0.1.0 pin `"flashinfer-python>=0.6.13,<0.6.18"` beside it, or install 0.1.2 |
+| Machine | Linux on x86_64 with glibc 2.28 or newer (the wheel's tag is `manylinux_2_28_x86_64`), an NVIDIA GPU, its driver, a C and C++ compiler and the Python headers (Triton builds a small C launcher with them; FlashInfer compiles C++). A CUDA toolkit with `nvcc`, or FlashInfer's prebuilt kernels: `flashinfer-jit-cache` at the installed `flashinfer-python` version, from https://flashinfer.ai/whl/cu128 (the Linux packages install it; see [Serving with the driver only](#serving-with-the-driver-only)). The wheel keeps `flashinfer-python` below 0.6.18, the newest release with prebuilt cu128 kernels (0.6.17 on 2026-12-03), so pip installs 0.6.17. On a machine without nvcc, add the kernels: `uv pip install "flashinfer-jit-cache==0.6.17" --index-url https://flashinfer.ai/whl/cu128`. FlashInfer 0.7 is not supported yet: PyPI `iturai-qix` 0.1.2 has the cap, but 0.1.0 has none and installs 0.7, so with 0.1.0 pin `"flashinfer-python>=0.6.13,<0.6.18"` beside it, or install 0.1.2 |
 | Python | 3.10 or 3.12: the PyPI releases (0.1.0, 0.1.2) have one wheel file for each. 3.11 and 3.13 wheels come with the next release. Not 3.14: `torch` 2.8.0 has no 3.14 wheel |
 | `torch` | `2.8.0`, installed with the wheel. The CUDA library in the wheel loads only against the `torch` release it was built with |
 | Other packages installed with it | `flashinfer-python`, `transformers`, `huggingface_hub`, `safetensors`, `numpy` |
@@ -175,11 +175,16 @@ Other run-time compilers on the serving path:
   installs `nvidia-cuda-nvcc-cu12` 12.9, and the engine points Triton at its `ptxas`. This starts
   with `iturai-qix` 0.1.2: on a B300, 0.1.0 stops at start-up with
   `ptxas fatal : Value 'sm_103a' is not defined for option 'gpu-name'`. Triton also builds a small
-  C launcher with the host C compiler and `Python.h` the first time it runs. Install `gcc` and the Python headers
-  (`apt-get install gcc python3-dev` on Debian and Ubuntu). The start-up check warns when no C
+  C launcher with the host C compiler and `Python.h` the first time it runs. FlashInfer compiles C++, and with `gcc` alone it
+  stops with a `cc1plus` error. Install `g++`, which brings `gcc` with it, and the Python headers
+  (`apt-get install g++ python3-dev` on Debian and Ubuntu). The start-up check warns when no C
   compiler is found.
 - **torch** compiles a few element-wise ops with NVRTC, a library that comes with `torch` itself.
-  It needs no toolkit.
+  It needs no toolkit. The NVRTC that `torch` 2.8.0 installs is from CUDA 12.8 and does not know the B300
+  (`sm_103`), and `torch` pins it exactly, so the wheel cannot require a newer one. On a B300, a model that
+  calls one of these ops (`exp2`, `erfc`, `lgamma`, `prod`, `special.*`) stops. `qix-doctor` warns
+  about it (the `NVRTC` row), and this installs one that knows the B300:
+  `pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps`.
 
 Not verified: no GPU machine without a CUDA toolkit has served from the wheel yet. The kernel list
 above was read from the `flashinfer-jit-cache` 0.6.13+cu128 wheel's file list, and the start-up
@@ -332,4 +337,5 @@ finds. `qix-doctor --model <id>` also says whether the checkpoint fits the GPUs.
 | A second server on the same host stops at start on a port bind | both servers count their internal ports from the same `MASTER_PORT` ([trusted-network.md](trusted-network.md)) | give each server its own `--port` and its own `MASTER_PORT` |
 | The server stops with an out-of-memory error while it loads | the weights and the KV pool do not fit this GPU | use a GPU with more memory, or more GPUs; `qix-serve --dry-run` prints the plan first |
 | On a B300 the server stops at start-up with `ptxas fatal : Value 'sm_103a' is not defined for option 'gpu-name'` | release 0.1.0 does not install an assembler that knows the B300 | upgrade to 0.1.2 or newer (`pip install -U iturai-qix`), or add the package by hand: `pip install "nvidia-cuda-nvcc-cu12==12.9.*"` |
+| On a B300 the server stops with an NVRTC error (`NVRTC_ERROR_INVALID_OPTION`, `invalid value for --gpu-architecture`), or `qix-doctor` warns on its `NVRTC` row | `torch` 2.8.0 installs NVRTC 12.8, which does not know the B300 | `pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps`, then start the server again |
 | The first start takes minutes | the server loads the weights and records CUDA graphs before it listens | wait for the `TND server listening` line ([quickstart.md](quickstart.md)) |

@@ -1,2 +1,10 @@
 # Run-log rows are append-only JSON lines: a merge or rebase keeps both sides' rows instead of a conflict.
 .github/events/*.jsonl merge=union
+
+# Component docs: each pull request adds a dated "## <date> ..." entry at the top, so two pull requests on one
+# component conflict there, and the conflict is always two added entries (ADR-2026-12-07, rule 3). A local merge or
+# rebase keeps both. GitHub's pull-request merge check ignores this attribute, so it helps the integration branch only.
+# Caution: union also keeps both sides of a real edit to the same line (a table row); review the merged diff.
+docs/*/ARCHITECTURE.md merge=union
+docs/*/IMPLEMENTATION.md merge=union
+docs/*/STATUS.md merge=union

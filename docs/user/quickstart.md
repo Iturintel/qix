@@ -7,8 +7,8 @@ and shows how to read the lines the launcher prints at start.
 
 There are two ways. Both give you the `qix-serve` command this page uses.
 
-**Install the wheel** with `uv` (recommended) or `pip`. The serving machine needs a C compiler and
-the Python headers (Triton builds a small launcher with them), and a CUDA toolkit with `nvcc`, or
+**Install the wheel** with `uv` (recommended) or `pip`. The serving machine needs a C and C++ compiler and
+the Python headers (`apt-get install g++ python3-dev` on Debian and Ubuntu; Triton builds a small launcher with them and FlashInfer compiles C++), and a CUDA toolkit with `nvcc`, or
 FlashInfer's prebuilt kernels (see [installation.md](installation.md#serving-with-the-driver-only)). Without either, FlashInfer cannot compile its attention kernels
 and a model that uses FlashInfer refuses to start:
 

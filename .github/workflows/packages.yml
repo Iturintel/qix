@@ -6,7 +6,7 @@
 #   `publish` job has created the GitHub release of a final tag. The wheel comes from that run's `dist` artifact
 #   (`dist_artifact`), so nothing waits for or looks up another run.
 # - by hand (workflow_dispatch), to re-run a past release: it takes the tag and downloads the wheel from that
-#   GitHub release.
+#   GitHub release. It packs that wheel with the scripts of the commit it runs on (usually `main`).
 # Why the release calls this file instead of starting on the release's completion: that trigger never fired
 # (0 runs after the v0.1.0 and v0.1.2 release runs succeeded). A called workflow is a job of the release run itself.
 #
@@ -68,9 +68,11 @@ jobs:
       DIST_ARTIFACT: ${{ inputs.dist_artifact }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      # The packaging scripts come from this run's own commit, not from the tag: a release run is started by the tag,
+      # so both are the same commit there, and a manual re-run of a past tag builds with today's fixed scripts.
+      # The tag's wheel is what makes the packages that release (qix 0.1.3's .rpm files failed on Rocky 9 until a
+      # later split-bundle.py; a re-run that checked out v0.1.3 rebuilt the same broken packages).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ env.TAG }}
 
       - name: Free disk space
         # torch and the CUDA libraries unpack to several GB, and the package, the smoke installs and the bundle

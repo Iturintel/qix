@@ -535,8 +535,8 @@ def startup_check(env: Optional[Dict[str, str]] = None) -> StartupVerdict:
         if not cc:
             level = "warn"
             lines.append("auto-config: triton = no C compiler (CC, gcc, clang): Triton builds "
-                         "its launcher with one at first use. Fix: install gcc and the Python "
-                         "headers (Debian/Ubuntu: apt-get install gcc python3-dev)")
+                         "its launcher with one at first use. Fix: install g++ (it brings gcc) and the Python "
+                         "headers (Debian/Ubuntu: apt-get install g++ python3-dev)")
     if importlib.util.find_spec("flashinfer") is None:
         return StartupVerdict(level, lines)
     nvcc = nvcc_path()

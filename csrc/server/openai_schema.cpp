@@ -2,6 +2,7 @@
 
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <limits>
@@ -48,6 +49,27 @@ std::vector<std::string> parse_stop(const json& j) {
     return out;
 }
 
+// The output limit a client sends (`max_tokens`, `max_completion_tokens`): a
+// whole number of at least 1. Downstream a value of 0 or less means "no limit of
+// the request's own" (spec_tokens_within_limit, the context check in
+// serve_loop.cpp), so `"max_tokens": -5` was served to its natural end. A float
+// with a whole value (16.0) is taken, as vLLM's request model takes it. A value
+// above the int range is held at the range's top: the context check refuses it.
+int parse_output_limit(const json& v, const char* name) {
+    constexpr int64_t kMax = std::numeric_limits<int32_t>::max();
+    if (v.is_number_unsigned()) {
+        const auto u = v.get<uint64_t>();
+        if (u >= 1) return static_cast<int>(u > static_cast<uint64_t>(kMax) ? kMax : u);
+    } else if (v.is_number_integer()) {
+        const auto x = v.get<int64_t>();
+        if (x >= 1) return static_cast<int>(x > kMax ? kMax : x);
+    } else if (v.is_number_float()) {
+        const double f = v.get<double>();
+        if (f >= 1.0 && f == std::floor(f)) return static_cast<int>(f > static_cast<double>(kMax) ? kMax : static_cast<int64_t>(f));
+    }
+    throw std::invalid_argument(std::string(name) + " must be an integer of at least 1");
+}
+
 // `d` supplies the value for every sampling field the body does not name. The
 // checkpoint's own generation_config.json arrives that way, so `j.contains(k)`
 // stays the presence bit at the one moment it exists: resolving after the parse
@@ -71,9 +93,9 @@ ServerSamplingParams parse_sampling(const json& j, const ServerSamplingParams& d
 
     // max_completion_tokens (newer) wins over max_tokens.
     if (j.contains("max_completion_tokens") && j["max_completion_tokens"].is_number()) {
-        p.max_new_tokens = j["max_completion_tokens"].get<int>();
+        p.max_new_tokens = parse_output_limit(j["max_completion_tokens"], "max_completion_tokens");
     } else if (j.contains("max_tokens") && j["max_tokens"].is_number()) {
-        p.max_new_tokens = j["max_tokens"].get<int>();
+        p.max_new_tokens = parse_output_limit(j["max_tokens"], "max_tokens");
     }
 
     if (j.contains("seed") && j["seed"].is_number_integer()) {

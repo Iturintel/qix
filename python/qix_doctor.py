@@ -17,6 +17,8 @@ The checks:
   nvcc              found (WARN only: FlashInfer may compile a kernel at first start)
   FlashInfer kernels  FAIL when the server would refuse to start: no prebuilt kernels and no nvcc
                     (asks tnd.flashinfer_toolchain.startup_check; skipped when this build has none)
+  NVRTC             torch's run-time compiler can target every GPU (WARN only: asks tnd.nvrtc_toolchain.check;
+                    the NVRTC 12.8 that torch 2.8.0 installs does not know the B300; skipped with no GPU)
   C toolchain       a C compiler and Python.h (WARN only: Triton builds its launcher with them)
   /dev/shm          1 GiB or more when there is more than one GPU
   disk              free space where the weights go (HF_HUB_CACHE, else HF_HOME/hub) and under QIX_CACHE_DIR
@@ -25,7 +27,7 @@ The checks:
 The doctor must run on a broken machine, so it is a top-level module and not
 part of the `tnd` package: importing `tnd` runs tnd/__init__.py, which imports
 numpy, loads the engine and probes Triton. This module imports only the
-standard library at module level, and `tnd` only inside `_engine_error` and `_kernels`. It reads package versions from their
+standard library at module level, and `tnd` only inside `_engine_error`, `_kernels` and `_nvrtc`. It reads package versions from their
 metadata and never imports torch or FlashInfer; NVML (pynvml) and
 huggingface_hub are imported inside the function that uses them, each behind a
 fallback (nvidia-smi; no size estimate).
@@ -119,6 +121,8 @@ class Facts:
     nvcc_release: Optional[str] = None
     # startup_check's ("ok" | "warn" | "fail", its lines); None when this build has no startup_check
     kernels: Optional[Tuple[str, List[str]]] = None
+    # tnd.nvrtc_toolchain's Decision.to_json() for each distinct GPU capability; None when it cannot be asked
+    nvrtc: Optional[List[dict]] = None
     cc: Optional[str] = "cc"             # the C compiler Triton would use; None: none found
     python_h: bool = True                # Python.h is present for this Python
     shm_bytes: Optional[int] = None
@@ -410,13 +414,45 @@ def check_kernels(f: Facts) -> Optional[Check]:
     return Check("FlashInfer kernels", PASS, text)
 
 
+# What the DEB's `tnd-cuda-env --ensure-nvrtc` installs. torch 2.8.0 pins nvidia-cuda-nvrtc-cu12==12.8.93
+# exactly, so the wheel cannot require a newer one and the install needs --no-deps.
+NVRTC_FIX_CU12 = ('pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps (with uv: uv pip install ...; '
+                  "--no-deps because torch pins 12.8.93), then start the server again")
+NVRTC_FIX_OTHER = "install a torch whose NVRTC targets this GPU"
+
+
+def check_nvrtc(f: Facts) -> Optional[Check]:
+    """Whether torch's run-time compiler can target every GPU; None when the engine cannot be asked.
+
+    A WARN, never a FAIL: only a model path that calls a run-time compiled torch op fails. Qwen2.5-7B served on
+    a B300 with NVRTC 12.8 (2026-12-07); a DeepSeek-V4 start on a B300 did not (a teammate's report, 2026-12-09)."""
+    if not f.nvrtc:
+        return None
+    name = "NVRTC"
+    bad = [d for d in f.nvrtc if not d.get("usable")]
+    if not bad:
+        d = f.nvrtc[0]
+        archs = ", ".join(str(x.get("arch")) for x in f.nvrtc)
+        return Check(name, PASS, f"NVRTC {d.get('version')} ({d.get('path')}) compiles for {archs}")
+    d = bad[0]
+    archs = ", ".join(str(x.get("arch")) for x in bad)
+    version = d.get("version")
+    if not version:
+        return Check(name, WARN, f"no NVRTC library could be loaded ({d.get('path') or 'none found'}): torch ops "
+                     "built at run time (exp2, erfc, lgamma, prod, special.*) cannot run", NVRTC_FIX_OTHER)
+    return Check(name, WARN,
+                 f"NVRTC {version} ({d.get('path')}) cannot compile for {archs}: torch ops built at run time "
+                 "(exp2, erfc, lgamma, prod, special.*) raise on this GPU, and a model that calls one stops",
+                 NVRTC_FIX_CU12 if str(version).startswith("12.") else NVRTC_FIX_OTHER)
+
+
 def check_c_toolchain(f: Facts) -> Check:
     name = "C toolchain"
     missing = [w for w, ok in (("no C compiler (CC, gcc, clang, cc)", f.cc), ("no Python.h", f.python_h)) if not ok]
     if not missing:
         return Check(name, PASS, f"{f.cc} and Python.h")
     return Check(name, WARN, " and ".join(missing) + ": Triton builds its launcher with them at first use",
-                 "install gcc and the Python headers (Debian/Ubuntu: apt-get install gcc python3-dev)")
+                 "install g++ (it brings gcc) and the Python headers (Debian/Ubuntu: apt-get install g++ python3-dev)")
 
 
 def check_shm(f: Facts) -> Check:
@@ -495,7 +531,8 @@ def run_checks(f: Facts, model: Optional[str] = None,
         check_python(f), check_torch(f), check_flashinfer(f), check_nvcc(f),
     ]
     kernels = check_kernels(f)
-    checks += ([kernels] if kernels else []) + [check_c_toolchain(f), check_shm(f)]
+    nvrtc = check_nvrtc(f)
+    checks += ([kernels] if kernels else []) + ([nvrtc] if nvrtc else []) + [check_c_toolchain(f), check_shm(f)]
     size = model_size[0] if model_size else None
     local = bool(model) and os.path.isdir(model)
     checks += check_disks(f, None if local or weights_cached else size)
@@ -684,6 +721,27 @@ def _kernels() -> Optional[Tuple[str, List[str]]]:
     return v.level, list(v.lines)
 
 
+def _nvrtc(caps: Sequence[Tuple[int, int]]) -> Optional[List[dict]]:
+    """The engine's NVRTC rule for each capability, or None when it cannot be asked.
+
+    `tnd.nvrtc_toolchain.check` is host-only: it finds the NVRTC library torch would load (the first one in
+    sys.path order) and, when the library does not list the GPU's arch, compiles a one-line kernel for it.
+    It does not import torch. Importing it runs tnd/__init__.py, so a broken engine gives None."""
+    try:
+        from tnd import nvrtc_toolchain  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 -- an older build or a broken engine: skip
+        return None
+    out: List[dict] = []
+    for cap in caps:
+        try:
+            d = nvrtc_toolchain.check(cap, use_cache=False)
+        except Exception:  # noqa: BLE001 -- a probe must never stop the doctor
+            continue
+        if d is not None:
+            out.append(d.to_json())
+    return out or None
+
+
 def _c_compiler() -> Optional[str]:
     return os.environ.get("CC") or next((c for c in (shutil.which(n) for n in ("gcc", "clang", "cc")) if c), None)
 
@@ -743,6 +801,7 @@ def gather_facts() -> Facts:
     f.engine_error = _engine_error()
     f.nvcc, f.nvcc_release = _nvcc()
     f.kernels = None if f.engine_error else _kernels()
+    f.nvrtc = None if f.engine_error or not f.gpus else _nvrtc(sorted({g.cap for g in f.gpus}))
     f.cc, f.python_h = _c_compiler(), _python_h()
     f.shm_bytes = _free_or_size("/dev/shm")
     # One row per file system: two cache directories on one disk share its free space.
