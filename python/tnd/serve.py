@@ -2527,8 +2527,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "(tensor parallelism; expert parallelism with the ragged forward off); "
              "'off' never runs it; 'auto' (default) runs it for a model with an MTP "
              "block only where a run measured it ahead of plain decoding (B300 as "
-             "replicas, or under expert parallelism with 2 ranks per group), and stays "
-             "off everywhere else.",
+             "replicas, or under expert parallelism; measured with 2 ranks per group, on "
+             "at every rank count), and stays off everywhere else.",
     )
     p.add_argument(
         "--ngram-speculative", action="store_true", default=False,
@@ -3969,20 +3969,34 @@ MTP_LAYOUT_REFUSALS = {
 #:)
 #:   - replicas, 90 sessions: 1,321.5 -> 1,510.3 gen tok/s (1.14x);
 #:   - ep with 2 ranks, 100 sessions: 1,367.1 -> 1,559.4 gen tok/s (1.14x).
+#: The ep case holds for any rank count (engineer's decision, 2026-12-10): the EP run had 2
+#: ranks per group (`MTP_EP_MEASURED_RANKS`), and a group of another size takes the same
+#: default. Every rank runs the same MTP step whatever the group size (one MTP exchange per
+#: step, `V4ForCausalLM._lockstep_mtp_step`), so the rank count is not a condition of the
+#: default. More than 2 ranks per group is UNMEASURED (EP4 on 4x B300: no run), and the
+#: start-up line says so (`MTP_AUTO_ON_EP_OTHER_RANKS`).
 #: Every other case is UNMEASURED and ``auto`` leaves MTP off there: B200, H100, H200, RTX and
-#: other cards; one B300 alone (``single``); expert parallelism with more than 2 ranks per
-#: group. Open against the measured cases: TTFT p99 of turns 2-10 at 118.5 s against 20.3 s
+#: other cards; one B300 alone (``single``). Open against the measured cases: TTFT p99 of
+#: turns 2-10 at 118.5 s against 20.3 s
 #: (EP2; the waiting queue), 0.561x at 60 sessions on an earlier build (2x B300
 #: replicas, 2026-11-21, not re-measured), and sampled requests at 18.37 against 12.77 ms per
 #: step. A case joins this table when its own plain-against-MTP run puts MTP ahead
 #: (row E5). Owner's decision, 2026-12-06.
-MTP_AUTO_MEASURED = (("b300", "replicas", None), ("b300", "ep", 2))
+MTP_AUTO_MEASURED = (("b300", "replicas", None), ("b300", "ep", None))
+#: The ranks per group of the run behind the ``ep`` case of `MTP_AUTO_MEASURED`.
+MTP_EP_MEASURED_RANKS = 2
 #: ``auto`` on a measured case (the case goes in the braces, `_mtp_case`). The string is
 #: public (it is logged at every start): the run details above stay in this comment.
 MTP_AUTO_ON_REASON = (
     "the model has an MTP block, and on {} MTP measured 1.14x plain gen tok/s (2x B300, "
     "coding sessions); the rest of the plain-against-MTP matrix has not run. "
     "--mtp-speculative off turns it off")
+#: ``auto`` under ``ep`` with a group size the run did not have: on, and the line says which
+#: size was measured (the case, then `MTP_EP_MEASURED_RANKS`, go in the braces).
+MTP_AUTO_ON_EP_OTHER_RANKS = (
+    "the model has an MTP block; on {} MTP is UNMEASURED and takes the default measured "
+    "with {} ranks per group (1.14x plain gen tok/s, 2x B300, coding sessions): the MTP step "
+    "is the same at every rank count. --mtp-speculative off turns it off")
 #: ``auto`` on a case no run has measured (the case goes in the braces).
 MTP_AUTO_OFF_UNMEASURED = (
     "MTP has not been measured against plain decoding on {} (UNMEASURED); "
@@ -4025,7 +4039,8 @@ def _mtp_case(gpu: str, layout_kind: str, ep_ranks: int = 1) -> str:
 
 
 def mtp_auto_measured(gpu: str, layout_kind: str, ep_ranks: int = 1) -> bool:
-    """A run measured MTP ahead of plain decoding on this case (`MTP_AUTO_MEASURED`). Pure."""
+    """A run measured MTP ahead of plain decoding on this case (`MTP_AUTO_MEASURED`). Pure.
+    Under ``ep`` the table names no rank count: every group size takes the measured default."""
     return any(g == gpu and k == layout_kind and (r is None or r == ep_ranks)
                for g, k, r in MTP_AUTO_MEASURED)
 
@@ -4053,8 +4068,9 @@ def mtp_speculative_choice(value, layout_kind: str, *, model_drafts: bool = True
     - ``off``: never runs. The line says the operator asked for it, for a model that could
       draft; another model gets no line.
     - ``auto``: on for a model with an MTP block only on a case a run measured MTP ahead
-      (`MTP_AUTO_MEASURED`: B300 as replicas, and B300 under expert parallelism with 2 ranks
-      per group). Off on every other case, and the line names the case as UNMEASURED; off
+      (`MTP_AUTO_MEASURED`: B300 as replicas, and B300 under expert parallelism; that run had
+      2 ranks per group, and another group size is on too, with a line that calls it
+      UNMEASURED). Off on every other case, and the line names the case as UNMEASURED; off
       under ``tp``, where MTP cannot run; off when ``auto_off`` names a reason: a default
       falls back where ``on`` would stop the start. A model with no MTP block gets no line.
       A serving-profile row can still pass ``--mtp-speculative off`` or ``on``
@@ -4081,6 +4097,9 @@ def mtp_speculative_choice(value, layout_kind: str, *, model_drafts: bool = True
     case = _mtp_case(gpu, layout_kind, ep_ranks)
     if not mtp_auto_measured(gpu, layout_kind, ep_ranks):
         return False, MTP_DECISION_LINE.format("off", MTP_AUTO_OFF_UNMEASURED.format(case))
+    if layout_kind == "ep" and ep_ranks != MTP_EP_MEASURED_RANKS:
+        return True, MTP_DECISION_LINE.format(
+            "on", MTP_AUTO_ON_EP_OTHER_RANKS.format(case, MTP_EP_MEASURED_RANKS))
     return True, MTP_DECISION_LINE.format("on", MTP_AUTO_ON_REASON.format(case))
 
 
@@ -4903,7 +4922,9 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
             logger.info("auto-config: TND_EP_LOAD_STATS=1 (EP world %d): moe_lb every %s "
                         "steps; TND_EP_LOAD_STATS=0 turns it off", ep,
                         os.environ.get("TND_EP_LOAD_WINDOW") or 128)
-        bs = getattr(args, "block_size", None) or 128   # V4.1's default block (resolved below)
+        from tnd.kv_spec import resolve_config_block_size
+        bs = (int(args.block_size) if getattr(args, "block_size", None) is not None
+              else resolve_config_block_size(hf, None)[0])
         # The fit check's and the KV sizer's default, by card size (0.91 on a B200).
         total = int(prof["vram_gb"] * 1e9)
         util = getattr(args, "gpu_memory_utilization", None)
@@ -4955,7 +4976,9 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
         # counted whole here, which over-estimates the weights and so only ever asks for fewer
         # rows than the rank could take.
         shard = max(ep, tp)
-        bs = getattr(args, "block_size", None) or 128   # V4's default block (resolved below)
+        from tnd.kv_spec import resolve_config_block_size
+        bs = (int(args.block_size) if getattr(args, "block_size", None) is not None
+              else resolve_config_block_size(hf, None)[0])
         # The prefill-budget fit below and the sessions warning keep the length they were
         # measured against: the operator's, else 1,225 (V4 multi-turn, 2026-11-10:
         # 8,192 on a B200, 16,384 on a B300). The rows use `_boot_expected_seq_len`.
@@ -5672,6 +5695,13 @@ def _report_degraded(forward_cb) -> None:
 
 def _teardown_runner(runner, args) -> None:
     """Release the runner's distributed resources, in the only safe order."""
+    # Stop any detached host-tier restore worker before destroying CUDA graphs
+    # or deregistering RDMA memory regions over the KV pool. Leaves spaces and
+    # counters intact so the atexit host-tier summary still logs normally.
+    _tier = getattr(runner, "kv_host_tier", None)
+    _stop_w = getattr(_tier, "stop_restore_worker", None)
+    if callable(_stop_w):
+        _stop_w()
     # EP Phase 0 teardown: the CUDA-graph banks must be destroyed BEFORE the
     # EpDispatcher's ncclCommFinalize (hangs on a live cudaGraphExec; proven).
     # No-op when EP was never wired — non-EP shutdown is byte-identical.
@@ -6120,27 +6150,15 @@ def _serve_tnd(args) -> None:
         if _fp8_refusal is not None:
             raise SystemExit(_fp8_refusal)
     if args.block_size is None:
-        # Same V4 detection as model_loader._dsa_indexer_policy (model_type OR
-        # architectures) — also exactly what the model registry routes to the
-        # V4 runner. Reading the checkpoint's own declaration keeps this
-        # independent of what the runner has or has not built yet.
-        from tnd.models.deepseek_v41 import is_deepseek_v4, is_deepseek_v41
-        _mt = getattr(hf_config, "model_type", None)
-        _arch = getattr(hf_config, "architectures", None)
-        if is_deepseek_v4(_mt, _arch):
-            args.block_size = 128
-            logger.info(
-                "block_size resolved to 128 for DeepSeek-V4 (compressor "
-                "requires block_size % 128 == 0)"
-            )
-        elif is_deepseek_v41(_mt, _arch):
-            # 128 = the attention window: a cache hit's re-run is one aligned
-            # block, and no ratio-2 group straddles a block boundary.
-            args.block_size = 128
-            logger.info("block_size resolved to 128 for DeepSeek-V4.1")
-        else:
-            args.block_size = 16
-            logger.info("block_size resolved to 16 (default)")
+        # Derive the default block size from the checkpoint's CacheSpec
+        # (CacheSpec.resolve_block_size): 16 for dense/MLA, 128 for DeepSeek-V4
+        # (lcm of kernel alignment and per-layer compressor strides) and V4.1.
+        from tnd.kv_spec import resolve_config_block_size
+        args.block_size, _bs_spec = resolve_config_block_size(hf_config, None)
+        logger.info(
+            "block_size resolved to %d (%s cache spec, min_block_size=%d)",
+            args.block_size, _bs_spec.family, _bs_spec.min_block_size(),
+        )
 
     # the CUDAGraphBuffers, AND the C++ Server all size per-seq buffers from
     # this value, so the Python runner and the C++ Server must agree on it.
@@ -7726,7 +7744,8 @@ def connect_kv_host_tier(runner, server) -> None:
     """Give the tier the engine's ``set_host_restore_cost`` and
     ``set_host_spill_cost``, so the scheduler reads the measured restore time
     and spill host time per block (BlockManager::host_restore_cost,
-    host_spill_cost; the spill gate). Nothing when the tier is off or the
+    host_spill_cost; the spill gate), and attach the non-blocking detached
+    restore-ahead callbacks when supported. Nothing when the tier is off or the
     server has no such method."""
     tier = getattr(runner, "kv_host_tier", None)
     if tier is None:
@@ -7737,6 +7756,14 @@ def connect_kv_host_tier(runner, server) -> None:
     fn = getattr(server, "set_host_spill_cost", None)
     if fn is not None:
         tier.spill_cost_sink = fn
+    set_cb = getattr(server, "set_host_restore_callbacks", None)
+    poll_fn = getattr(runner, "poll_completed_restores", None)
+    enq_fn = getattr(runner, "enqueue_host_restores", None)
+    if callable(set_cb) and callable(poll_fn) and callable(enq_fn):
+        if set_cb(poll_fn, enq_fn):
+            start_w = getattr(tier, "start_restore_worker", None)
+            if callable(start_w):
+                start_w()
 
 
 def host_tier_start_costs(runner, tier, link=None) -> tuple:
@@ -7779,6 +7806,12 @@ def _log_kv_host_tier_at_exit(t) -> None:
                 t.pinned_bytes() / 2**30, t.reserved_bytes() / 2**30, c["spilled"],
                 c["restored"], c["pin_waits"], 1e3 * c["pin_wait_s"], t.restore_cost_us,
                 getattr(t, "spill_gpu_us", 0.0))
+    if c.get("restore_ahead_jobs", 0) > 0:
+        logger.info("kv host tier restore-ahead at exit: %d jobs (%d blocks, %d planes), "
+                    "avg %.2f ms, in_flight %d, steps waited on restore %d",
+                    c["restore_ahead_jobs"], c["restore_ahead_blocks"], c["restore_ahead_planes"],
+                    c["restore_ahead_avg_ms"], c["restore_ahead_in_flight"],
+                    c["steps_waited_on_restore"])
     # Per space: what pinning cost, and what the page-size chooser measured and chose.
     for s in getattr(t, "spaces", []):
         lz = getattr(s, "lazy", None)
@@ -7789,6 +7822,22 @@ def _log_kv_host_tier_at_exit(t) -> None:
         logger.info("kv host tier pinning at exit [%s]: %.2f GiB registered in %.2f s (%.3f s/GiB), "
                     "fault-in %.2f s; %s", s.name, gib, k["register_s"],
                     k["register_s"] / gib if gib else 0.0, k["fault_s"], lz.page_size_line())
+
+
+def host_tier_plane_conversations(args, env=None) -> tuple[int, str]:
+    """``(conversations, why)`` the host tier's window-plane slots are sized for
+    (`tnd.kv_host_tier.host_plane_slots`): the sessions the host tier's block
+    slots are sized for (``max_num_seqs``, `tnd.kv_host_tier.session_host_tokens`),
+    raised by this process's share of ``--expected-sessions`` when larger, as
+    `_v4_plane_counts` raises the GPU's cached planes. ``(0, "")`` with neither."""
+    seqs = int(getattr(args, "max_num_seqs", 0) or 0)
+    sessions = 0
+    if int(getattr(args, "expected_sessions", 0) or 0) > 0:
+        sessions = int(_rank_sessions_of(args, env)[0])
+    conv = max(seqs, sessions)
+    if conv <= 0:
+        return 0, ""
+    return conv, f"max(max_num_seqs {seqs}, sessions held here {sessions})"
 
 
 def attach_kv_host_tier(runner, args, env, exchange=None, session_tokens: int = 0,
@@ -7834,6 +7883,10 @@ def attach_kv_host_tier(runner, args, env, exchange=None, session_tokens: int = 
             measure=lambda: measure_dense_host_tier(runner, session_len))
         floor = HOST_TIER_DEFAULT_MIN_POOLS
     extra = {"session_tokens": int(session_tokens)} if int(session_tokens or 0) > 0 else {}
+    conv, conv_why = host_tier_plane_conversations(args, env)
+    if conv > 0:
+        extra["plane_conversations"] = conv
+        extra["plane_conversations_why"] = conv_why
     arm = host_tier_arm(args, explicit)
     extra["pin_policy"] = host_tier_pin_policy(getattr(runner, "kv_cache", None), arm, env)
     tier = (runner.enable_kv_host_tier(gib, min_pools=floor, share=share, **extra)

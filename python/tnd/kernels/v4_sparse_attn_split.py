@@ -41,7 +41,7 @@ import torch
 from tnd.fp_bits import e8m0_to_float32  # 2**e without NVRTC (torch.exp2 is run-time compiled)
 
 __all__ = ["HAVE_TRITON", "sparse_attn_2src", "sparse_attn_2src_torch",
-           "choose_splits"]
+           "choose_splits", "page_block_k", "page_num_stages"]
 
 try:
     import triton
@@ -366,6 +366,19 @@ def _dequant_window_torch(pay: torch.Tensor, scale: torch.Tensor,
     return torch.cat([y.to(rope.dtype), rope], dim=-1)
 
 
+def _smem_optin(device) -> int:
+    """Per-block opt-in shared memory budget (bytes) for ``device``, cached in `_SMS`."""
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return 0
+    i = dev.index if dev.index is not None else torch.cuda.current_device()
+    key = ("smem", i)
+    if key not in _SMS:
+        p = torch.cuda.get_device_properties(i)
+        _SMS[key] = int(getattr(p, "shared_memory_per_block_optin", 0) or 101376)
+    return _SMS[key]
+
+
 def page_block_k(D: int, device) -> int:
     """Keys per tile when a table is FP8 pages: `BLOCK_K` (64, the bf16 tile, so
     the sums are the unpacked table's) when the card's per-block shared memory holds
@@ -374,12 +387,26 @@ def page_block_k(D: int, device) -> int:
     tile ``16 * D * 2``, the key tile ``64 * D * 2`` and ``64 * D`` of layout
     scratch. RTX 5080 (101,376 B a block) runs D = 512 at 32 keys; a B200 (232,448)
     at 64."""
-    i = device.index if device.index is not None else torch.cuda.current_device()
-    key = ("smem", i)
-    if key not in _SMS:
-        p = torch.cuda.get_device_properties(i)
-        _SMS[key] = int(getattr(p, "shared_memory_per_block_optin", 0) or 101376)
-    return BLOCK_K if 224 * int(D) <= _SMS[key] else 32
+    return BLOCK_K if 224 * int(D) <= _smem_optin(device) else 32
+
+
+def page_num_stages(D: int, bk: int, device) -> int:
+    """Software-pipeline stages for `_attn_2src_kernel` when a table is FP8 pages.
+
+    Models per-block shared memory from the measured single-stage footprint
+    (115,200 B at D = 512, bk = 64): fixed query tile ``BLOCK_H * D * 2`` plus
+    ``3 * bk * D + bk * 8`` bytes per pipeline stage (bf16 key tile, e4m3
+    payload/layout scratch, and scale/index overhead).
+
+    Requires at least 2 concurrent CTAs per SM (`2 * (q_bytes + 2 * stage_bytes) <= smem`)
+    before enabling 2 stages: on B300 (sm_103, 232,448 B opt-in smem), ``D = 512,
+    bk = 64`` at 2 stages takes 214,016 B/CTA (dropping occupancy from 2 CTAs/SM
+    to 1 CTA/SM) and regressed 128-row sparse_attn_2src from 153.2 us (1 stage)
+    to 260.5 us (2 stages, 1.70x slower; measured 2026-12-09 on 1x B300 SXM6)."""
+    smem = _smem_optin(device)
+    q_bytes = BLOCK_H * int(D) * 2
+    stage_bytes = 3 * int(bk) * int(D) + int(bk) * 8
+    return 2 if 2 * (q_bytes + 2 * stage_bytes) <= smem else 1
 
 
 def _page_rows_torch(pages: torch.Tensor, ids: torch.Tensor, P: int, width: int, rope: int):
@@ -477,10 +504,7 @@ def sparse_attn_2src(q: torch.Tensor, tab1: torch.Tensor, idx1: torch.Tensor,
         rd, sb = int(page_rope), sbp
         page_kw = dict(PAGE1=int(t1_page), PAGE2=int(t2_page) if has2 else 0, ROWB=rowb, SROW=srow,
                        OPAQUE=os.environ.get("TRITON_INTERPRET", "0") != "1")
-        # no software pipelining of the tile loop: three stages of the page loads (e4m3
-        # bytes, scale bytes, RoPE) at 64 keys x 512 needed 345,088 B of shared memory
-        # on sm_120 (RTX 5080 limit 101,376)
-        page_kw["num_stages"] = 1
+        page_kw["num_stages"] = page_num_stages(D, bk, q.device)
     nt1 = triton.cdiv(K1, bk)
     ntiles = nt1 + (triton.cdiv(K2, bk) if has2 else 0)
     n_hg = triton.cdiv(H, BLOCK_H)

@@ -405,12 +405,12 @@ from tnd.models.deepseek_v4_paged_compressor import V4PagedCompressor as _PC  # 
 def _twin_kernel(calls):
     """Stands in for the Triton launch: the twin, finishing in the toy's fp32."""
     def run(comp, layer_row, block_table, starts, lens, kv, score, ape, norm_weight, eps,
-            freqs_cis, rd, rotate, fp4_block=32, fp8_round=False):
+            freqs_cis, rd, rotate, fp4_block=32, fp8_round=False, ring_block_table=None):
         assert not fp8_round, "the toy has no kv_fp8 compressor"
         calls.append((comp.ratio, comp.width, int(layer_row), int(lens.reshape(-1)[0])))
         cp.compressor_feed_torch(comp, layer_row, block_table, starts, lens, kv, score, ape,
                                  norm_weight, eps, freqs_cis, rd, rotate, fp4_block,
-                                 dtype=torch.float32)
+                                 dtype=torch.float32, ring_block_table=ring_block_table)
     return run
 
 

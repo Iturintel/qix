@@ -95,11 +95,8 @@ def test_negative_cached_is_refused(flash):
 # --- the store ------------------------------------------------------------------------------
 
 def _state(flash, on):
-    """W6 (index state kept only at resume points) on or off: the fused compressor
-    writers patched away (the CPU rule of `state_planes_engaged` on any host), and the
-    A/B override ``TND_V4_STATE_PLANES=0`` for off."""
-    from tnd.models import deepseek_v4_paged_window as pw
-    flash.setattr(pw, "fused_ring_writers", lambda: "")
+    """W6 (index state kept only at resume points) on by default, or off via the A/B
+    override ``TND_V4_STATE_PLANES=0``."""
     if on:
         flash.delenv("TND_V4_STATE_PLANES", raising=False)
     else:

@@ -13,6 +13,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 1 << 30
 
@@ -34,7 +36,7 @@ def healthy(**over):
     f = doctor.Facts(
         system="Linux", machine="x86_64", glibc=(2, 35), python=(3, 12, 3),
         gpus=[doctor.Gpu("NVIDIA B200", (10, 0), 180 * GIB)] * 2, driver_version="580.95.05",
-        abi=dict(ABI), packages={"torch": "2.8.0+cu128", "flashinfer-python": "0.6.13"},
+        abi=dict(ABI), packages={"torch": "2.8.0+cu128", "flashinfer-python": "0.6.18"},
         nvcc="/usr/local/cuda/bin/nvcc", nvcc_release="12.9", shm_bytes=64 * GIB,
         disks=[("HF_HOME", "/data/hf", 900 * GIB)],
     )
@@ -152,11 +154,84 @@ def test_an_nvrtc_that_cannot_target_the_gpu_warns_with_the_pip_command():
     c = by_name(checks)["NVRTC"]
     assert c.status == doctor.WARN and "NVRTC 12.8" in c.detail and "sm_103" in c.detail and "sm_100" not in c.detail
     assert 'pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps' in c.fix and "tnd-cuda-env" not in c.fix
+    assert "qix-doctor --fix" in c.fix
     assert doctor.exit_code(checks) == 0
     c = by_name(doctor.run_checks(healthy(nvrtc=[dict(old, version="13.0")])))["NVRTC"]
     assert c.status == doctor.WARN and "cu12" not in c.fix
     c = by_name(doctor.run_checks(healthy(nvrtc=[dict(old, version=None, path=None)])))["NVRTC"]
     assert c.status == doctor.WARN and "no NVRTC library" in c.detail
+
+
+
+B300_OLD_NVRTC = [{"path": "/venv/nvidia/cuda_nvrtc/lib/libnvrtc.so.12", "version": "12.8", "arch": "sm_103",
+                   "needed": True, "usable": False}]
+
+
+class FakeRun:
+    """subprocess.run for --fix: records each command; the doctor child answers with `after` as the NVRTC row."""
+
+    def __init__(self, after="PASS", install_rc=0):
+        self.calls, self.after, self.install_rc = [], after, install_rc
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(list(cmd))
+        if cmd[1:3] == ["-m", "qix_doctor"]:
+            rows = [{"name": "NVRTC", "status": self.after, "detail": "", "fix": ""}] if self.after else []
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+        return subprocess.CompletedProcess(cmd, self.install_rc, "", "ERROR: no matching distribution")
+
+
+def test_fix_installs_a_newer_nvrtc_with_no_deps_and_checks_in_a_new_process():
+    """a pip install has no tnd-cuda-env, so `qix-doctor --fix` does its NVRTC step."""
+    run = FakeRun(after="PASS")
+    versions = iter(["12.8.93", "12.9.86"])
+    changed, msg = doctor.fix_nvrtc(healthy(nvrtc=B300_OLD_NVRTC), python="/venv/bin/python", run=run,
+                                    install_cmd=["/venv/bin/python", "-m", "pip", "install"],
+                                    installed=lambda name: next(versions))
+    assert changed and "12.9.86" in msg and "was 12.8.93" in msg
+    assert run.calls[0] == ["/venv/bin/python", "-m", "pip", "install", "--no-deps", "nvidia-cuda-nvrtc-cu12>=12.9,<13"]
+    assert run.calls[1] == ["/venv/bin/python", "-m", "qix_doctor", "--json"]
+    assert len(run.calls) == 2
+
+
+def test_fix_puts_the_old_nvrtc_back_when_the_new_one_still_cannot_target_the_gpu():
+    run = FakeRun(after="WARN")
+    changed, msg = doctor.fix_nvrtc(healthy(nvrtc=B300_OLD_NVRTC), run=run, install_cmd=["pip", "install"],
+                                    installed=lambda name: "12.8.93")
+    assert not changed and "put 12.8.93 back" in msg
+    assert run.calls[-1] == ["pip", "install", "--no-deps", "nvidia-cuda-nvrtc-cu12==12.8.93"]
+
+
+def test_fix_touches_nothing_it_should_not():
+    run = FakeRun()
+    ok = [dict(B300_OLD_NVRTC[0], version="12.9", needed=False, usable=True)]
+    for facts in (healthy(), healthy(nvrtc=ok), healthy(nvrtc=[dict(B300_OLD_NVRTC[0], version="13.0")])):
+        changed, _ = doctor.fix_nvrtc(facts, run=run, install_cmd=["pip", "install"], installed=lambda n: None)
+        assert not changed
+    assert run.calls == []
+    failing = FakeRun(install_rc=1)
+    changed, msg = doctor.fix_nvrtc(healthy(nvrtc=B300_OLD_NVRTC), run=failing, install_cmd=["pip", "install"],
+                                    installed=lambda n: "12.8.93")
+    assert not changed and "install failed" in msg and len(failing.calls) == 1
+
+
+def test_fix_uses_uv_in_a_venv_without_pip():
+    """`uv venv` makes no pip module, so `python -m pip` would fail there."""
+    assert doctor.installer("/v/bin/python", has_pip=True) == ["/v/bin/python", "-m", "pip", "install"]
+    assert doctor.installer("/v/bin/python", which=lambda n: "/u/uv", has_pip=False) == \
+        ["/u/uv", "pip", "install", "--python", "/v/bin/python"]
+    assert doctor.installer("/v/bin/python", which=lambda n: None, has_pip=False) is None
+
+
+def test_the_doctor_and_the_server_warning_name_the_same_nvrtc_range():
+    sys.path.insert(0, str(ROOT / "python"))
+    try:
+        spec = importlib.util.spec_from_file_location("_nt", ROOT / "python/tnd/nvrtc_toolchain.py")
+        nt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(nt)
+    finally:
+        sys.path.pop(0)
+    assert nt.NVRTC_REQ_CU12 == doctor.NVRTC_REQ_CU12
 
 
 def test_the_nvrtc_reader_asks_the_engine_rule_once_per_capability(monkeypatch):
@@ -290,9 +365,10 @@ def test_every_install_path_gives_the_command():
     assert "-m qix_doctor" in (ROOT / "scripts/qix-doctor.in").read_text()
 
 
-def test_flashinfer_hint_prints_the_wheels_range_and_0_7_is_a_warning():
-    """The install hint is the wheel's own range (setup.py CUDA_DEPENDENCIES) and says 0.7 is not supported yet;
-    an installed 0.7 is a WARN (no GPU run has measured it). The DEB's 0.6.18 passes."""
+def test_flashinfer_range_is_the_wheels_and_0_7_is_a_warning():
+    """The judged range is the wheel's own (setup.py CUDA_DEPENDENCIES); an installed 0.7 is a WARN
+    (no GPU run has measured it). The DEB's 0.6.18 passes. The hint is the toolchain's
+    choice for this machine, the same for a missing, an old and a 0.7 FlashInfer."""
     import re
     from pathlib import Path
 
@@ -301,7 +377,6 @@ def test_flashinfer_hint_prints_the_wheels_range_and_0_7_is_a_warning():
     assert wheel and (doctor.FLASHINFER_FLOOR, doctor.FLASHINFER_CEILING) == wheel.groups()
     missing = by_name(doctor.run_checks(healthy(packages={"torch": "2.8.0+cu128"})))["FlashInfer"]
     assert missing.status == doctor.FAIL
-    assert missing.fix.startswith('pip install "flashinfer-python>=0.6.13,<0.6.18"')
     assert "0.7 is not supported yet" in missing.fix
     old = by_name(doctor.run_checks(healthy(packages={"torch": "2.8.0+cu128", "flashinfer-python": "0.6.8"})))
     assert old["FlashInfer"].status == doctor.FAIL and old["FlashInfer"].fix == missing.fix
@@ -310,3 +385,106 @@ def test_flashinfer_hint_prints_the_wheels_range_and_0_7_is_a_warning():
     assert new["FlashInfer"].fix == missing.fix
     deb = by_name(doctor.run_checks(healthy(packages={"torch": "2.8.0+cu128", "flashinfer-python": "0.6.18"})))
     assert deb["FlashInfer"].status == doctor.PASS
+
+
+def _fi_hint(caps, torch, installed=None):
+    pkgs = {"torch": torch}
+    if installed:
+        pkgs["flashinfer-python"] = installed
+    gpus = [doctor.Gpu("GPU", c, 80 * GIB) for c in caps]
+    return by_name(doctor.run_checks(healthy(gpus=gpus, packages=pkgs)))["FlashInfer"]
+
+
+def _pin(fix):
+    m = re.search(r'flashinfer-python==([\d.]+)', fix)
+    return m.group(1) if m else None
+
+
+@pytest.mark.parametrize("caps, torch", [
+    ([(10, 3)], "2.8.0+cu128"),      # B300 under a CUDA-12.8 torch: needs 0.6.18 and the cu129 cache
+    ([(10, 0)], "2.8.0+cu128"),      # B200
+    ([(9, 0)], "2.11.0+cu130"),      # any GPU under a CUDA-13 torch
+    ([(10, 3)], "2.11.0+cu130"),
+])
+def test_the_hint_names_0_6_18_where_the_toolchain_needs_it(caps, torch):
+    """the hint said `>=0.6.13,<0.6.18` on every machine, a range that excludes the release
+    the engine picks on Blackwell and on CUDA 13 (`_FLOORS`), and that has no jit-cache for cu130 under 0.6.18."""
+    for installed in (None, "0.6.8", "0.7.6"):
+        fix = _fi_hint(caps, torch, installed).fix
+        assert _pin(fix) == "0.6.18", fix
+        assert "<0.6.18" not in fix
+        assert "python -m tnd.flashinfer_toolchain prebuilt" in fix
+        assert "0.7 is not supported yet" in fix
+
+
+def test_the_hint_is_the_toolchains_own_choice():
+    """The doctor asks `install_release`, the function `prebuilt_commands` asks, so the two cannot disagree."""
+    tc = doctor._toolchain()
+    assert tc is not None and hasattr(tc, "install_release")
+    for caps, torch, cu in (([(9, 0)], "2.8.0+cu128", 128), ([(8, 0)], "2.8.0+cu128", 128),
+                            ([(10, 3)], "2.8.0+cu128", 128), ([(9, 0)], "2.11.0+cu130", 130), ([], "2.8.0+cu128", 128)):
+        want, _ = tc.install_release(None, cu, caps)
+        assert _pin(_fi_hint(caps, torch).fix) == want
+        cmd = tc.prebuilt_commands("py", None, cu, caps, installer=([], "pip install"))
+        assert f'"flashinfer-python=={want}"' in cmd[0]
+        assert not want.startswith("0.7")
+
+
+def test_a_hopper_on_cuda_12_is_pointed_at_a_release_inside_the_wheels_range():
+    fix = _fi_hint([(9, 0)], "2.8.0+cu128").fix
+    assert _pin(fix) == "0.6.13"
+
+
+def test_pypi_torch_with_no_tag_takes_abi_cuda_and_a_cpu_torch_falls_back_to_the_range():
+    assert doctor.torch_cuda_variant(healthy(packages={"torch": "2.8.0"})) == 128
+    assert doctor.torch_cuda_variant(healthy(packages={"torch": "2.8.0+cpu"})) is None
+    fix = _fi_hint([(9, 0)], "2.8.0+cpu").fix
+    assert fix == doctor.FLASHINFER_INSTALL
+
+
+def test_without_a_toolchain_the_hint_is_the_wheels_range():
+    f = healthy(packages={"torch": "2.8.0+cu128"})
+    assert doctor.flashinfer_install(f, toolchain=False) == doctor.FLASHINFER_INSTALL
+
+
+@pytest.mark.parametrize("caps, torch, installed", [
+    ([(10, 3)], "2.8.0+cu128", "0.6.17"),    # B300 with the wheel's default
+    ([(10, 0)], "2.8.0+cu128", "0.6.13"),    # B200 at the floor of the wheel's range
+    ([(10, 3)], "2.8.0+cu128", "0.6.15"),
+    ([(9, 0)], "2.11.0+cu130", "0.6.17"),    # CUDA 13 needs 0.6.18 on any GPU
+])
+def test_a_release_below_the_gpus_floor_warns_with_the_toolchains_choice(caps, torch, installed):
+    """ review: 0.6.13 to 0.6.17 passed on Blackwell although tnd-setup upgrades it to 0.6.18."""
+    c = _fi_hint(caps, torch, installed)
+    assert c.status == doctor.WARN, c
+    assert "below 0.6.18" in c.detail and _pin(c.fix) == "0.6.18"
+
+
+@pytest.mark.parametrize("caps, torch, installed", [
+    ([(9, 0)], "2.8.0+cu128", "0.6.17"),     # Hopper: 0.6.17 is kept, not moved to 0.6.13
+    ([(9, 0)], "2.8.0+cu128", "0.6.13"),
+    ([(10, 3)], "2.8.0+cu128", "0.6.18"),    # the DEB's release on a B300
+    ([(9, 0)], "2.11.0+cu130", "0.6.18"),
+])
+def test_a_release_at_or_above_the_floor_passes(caps, torch, installed):
+    assert _fi_hint(caps, torch, installed).status == doctor.PASS
+
+
+def test_without_a_published_jit_cache_the_hint_says_ops_compile_at_first_use():
+    """ review: `prebuilt` installs nothing where FlashInfer publishes no jit-cache for the GPU and CUDA
+    (a cu118 torch here), so the doctor does not send the user there."""
+    tc = doctor._toolchain()
+    assert tc.published_jit_cache(118, [(9, 0)], "0.6.13") is None
+    fix = _fi_hint([(9, 0)], "2.4.0+cu118").fix
+    assert _pin(fix) == "0.6.13"
+    assert "tnd.flashinfer_toolchain prebuilt" not in fix and "compiles at first use" in fix
+    refuse = ["auto-config: flashinfer kernels = no prebuilt FlashInfer kernels (flashinfer-jit-cache is not "
+              "installed) and no CUDA compiler (nvcc), so FlashInfer cannot load its attention kernels."]
+    f = healthy(gpus=[doctor.Gpu("H100", (9, 0), 80 * GIB)], kernels=("fail", refuse), nvcc=None,
+                packages={"torch": "2.4.0+cu118", "flashinfer-python": "0.6.13"})
+    c = by_name(doctor.run_checks(f))
+    for row in ("FlashInfer kernels", "nvcc"):
+        assert "tnd.flashinfer_toolchain prebuilt" not in c[row].fix, c[row]
+        assert "compiles at first use" in c[row].fix
+    # Where a jit-cache is published, `prebuilt` is still the fix.
+    assert "tnd.flashinfer_toolchain prebuilt" in _fi_hint([(9, 0)], "2.8.0+cu128").fix

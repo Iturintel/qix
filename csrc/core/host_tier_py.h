@@ -44,4 +44,40 @@ inline void drop_host_copies(pybind11::dict& d) {
         if (d.contains(key)) PyDict_DelItemString(d.ptr(), key);
 }
 
+// Convert one PendingRestoreJob to a Python dict with int32 numpy arrays.
+inline pybind11::dict pending_restore_job_to_dict(const PendingRestoreJob& job) {
+    auto to_arr = [](const std::vector<int32_t>& v) {
+        pybind11::array_t<int32_t> a(static_cast<pybind11::ssize_t>(v.size()));
+        if (!v.empty()) std::memcpy(a.mutable_data(), v.data(), v.size() * sizeof(int32_t));
+        return a;
+    };
+    pybind11::dict d;
+    d["req_id"] = job.req_id;
+    d["restore_slots"] = to_arr(job.restore_slots);
+    d["restore_blocks"] = to_arr(job.restore_blocks);
+    d["restore_plane_slots"] = to_arr(job.restore_plane_slots);
+    d["restore_planes"] = to_arr(job.restore_planes);
+    if (job.has_prereq_spills()) {
+        pybind11::dict p;
+        if (!job.prereq_spill_blocks.empty()) {
+            p["spill_blocks"] = to_arr(job.prereq_spill_blocks);
+            p["spill_slots"] = to_arr(job.prereq_spill_slots);
+        }
+        if (!job.prereq_spill_planes.empty()) {
+            p["spill_planes"] = to_arr(job.prereq_spill_planes);
+            p["spill_plane_slots"] = to_arr(job.prereq_spill_plane_slots);
+        }
+        if (!job.prereq_rotate_blocks.empty()) {
+            p["rotate_blocks"] = to_arr(job.prereq_rotate_blocks);
+            p["rotate_slots"] = to_arr(job.prereq_rotate_slots);
+            p["rotate_lens"] = to_arr(job.prereq_rotate_lens);
+        }
+        if (!job.prereq_rotate_flush.empty()) {
+            p["rotate_flush"] = to_arr(job.prereq_rotate_flush);
+        }
+        d["prereq"] = std::move(p);
+    }
+    return d;
+}
+
 }  // namespace tnd

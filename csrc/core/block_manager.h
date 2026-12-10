@@ -354,6 +354,8 @@ public:
     // planes a copy, 30 sessions) the end class held 706-722 of 768 planes,
     // superseded turns among them, and take_plane took live end planes of
     // sessions that finished early (18 turn-8 requests cached 0 tokens).
+    // Host tier on: the group's host plane copies move to the reuse-first
+    // list too (see the host tier section, "Host plane reuse order").
     void retire_end_groups(int32_t req_idx);
     // On (default): retire_end_groups acts. Off: the rule before (for the
     // replay's before/after only).
@@ -572,6 +574,43 @@ public:
     //    the LRU takes after that spills as before. 4x B300 EP4, lg4 c512
     //    (2026-11-24): every rank spilled ~400 such planes (2.1 GB) per 5.5 s
     //    and restored none.
+    //  * Plane classes decide where a plane's copy goes (plane classes on,
+    //    plane protect not active). An end plane or a tail plane, the planes a
+    //    finished conversation's next turn ends its hit at, takes any slot and
+    //    joins the live list. An INTERIOR plane is copied only into a free or
+    //    reuse-first slot, and goes to the reuse-first list itself
+    //    (HostTierStats::plane_interior_copied); with only live slots left it
+    //    is not copied (plane_interior_skipped). A returning turn does not end
+    //    its hit at an interior plane, but a NEW conversation's hit on a shared
+    //    prefix ends at the prefix's last block, whose plane is interior once
+    //    a conversation ran past it. Before this rule every cached plane
+    //    spilled into one plain LRU, and the interior ones overwrote the end
+    //    planes a returning turn needed: a V4-architecture test checkpoint
+    //    (2026-12-06, pool 384 blocks, 64 conversations, 81 host plane slots)
+    //    spilled ~800 planes into the 81 slots, and ~40 of 64 turns from turn 3
+    //    on hit only the 1,024-token shared prefix although their blocks were
+    //    on the host (hit rate 0.630 with the tier, 0.853 without). With plane
+    //    classes off, or under LRFU plane protect (the chain tree decides which
+    //    planes are chain ends, and no end group exists), every cached plane
+    //    spills as before.
+    //  * Host plane reuse order: a free slot, else the oldest reuse-first
+    //    slot, else the oldest live slot. The reuse-first list holds interior
+    //    copies and the copies of retired end groups: when retire_end_groups
+    //    retires a group (a later turn of that conversation was admitted past
+    //    it), the host slots holding copies of the group's planes move there
+    //    (HostSlotPool::demote). retire_end_groups finds them by the group tag
+    //    (host_plane_group_) and, for a copy whose GPU plane is gone or was
+    //    restored, by probing the host map with each block hash of the
+    //    admitted request (O(the request's blocks), once per admission, only
+    //    while some host slot carries a group). A tail plane taken while its
+    //    request still ran spilled with no group; free_request tags its host
+    //    copy with the request's new group (one probe per tail block).
+    //  * A restored plane keeps its host copy: the hash names the same bytes on
+    //    both sides (rule 3), so a later spill of that plane finds it present
+    //    and copies nothing. An end-class spill moves the copy to the live list
+    //    and into the plane's group (HostSlotPool::touch); an interior spill
+    //    leaves it on its list. The restoring turn's admission retires the
+    //    group, which moves the copy to the reuse-first list.
     //  * Restore: a prefix hit runs over blocks that are on the GPU or on the
     //    host (prefix_hit_blocks). allocate_slots gives each host block a GPU
     //    block, registers its hash in the GPU map as if the request had just
@@ -663,6 +702,35 @@ public:
     void take_host_copies(HostTierCopies& out);
     // The copies listed since the last take_host_copies (tests).
     const HostTierCopies& pending_host_copies() const { return host_copies_; }
+
+    // Async detached restore-ahead helpers.
+    // Read-only probe: true when resuming at `num_computed` needs at least one
+    // host-tier block or window plane restore.
+    bool host_needs_restore(int32_t req_idx, int32_t num_computed,
+                            const uint64_t* hash_lo, const uint64_t* hash_hi,
+                            int32_t num_hashes, int32_t* out_host_blocks = nullptr,
+                            int32_t* out_host_planes = nullptr) const;
+    // Reserve GPU hit blocks, newly popped GPU restore blocks (content_hash=0,
+    // unindexed until commit_async_restore), and held GPU window planes; async-pin
+    // source host slots; and populate `out_job` without touching host_copies_.restore_*.
+    // Returns false with no state mutated if GPU blocks/planes are insufficient
+    // or the host hit vanished.
+    bool prepare_async_restore(int32_t req_idx, uint64_t req_id, int32_t num_computed,
+                               const uint64_t* hash_lo, const uint64_t* hash_hi,
+                               int32_t num_hashes, PendingRestoreJob& out_job);
+    // Finalize a completed async restore: unpin async host slots and register
+    // the restored blocks' content hashes into hash_map_ (plus chain tree / LRFU).
+    void commit_async_restore(int32_t req_idx, const uint64_t* hash_lo,
+                              const uint64_t* hash_hi, int32_t num_hashes,
+                              const PendingRestoreJob& job);
+    // Clean up an aborted restoring request once its DMA completes: unpin async
+    // host slots and free all reserved GPU blocks and held planes.
+    void abort_async_restore(int32_t req_idx, const PendingRestoreJob& job);
+    void note_restore_ahead_cap_wait() { ++host_stats_.restore_ahead_cap_waits; }
+    int32_t num_request_blocks(int32_t req_idx) const {
+        if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return 0;
+        return static_cast<int32_t>(req_entries_[req_idx].blocks.size());
+    }
 
     // KV block tracking: the hook data KV_LIFECYCLE reads (D46 §3
     // "KV_LIFECYCLE (version 0)"). Off until enable_kv_sec(): the wiring turns it on only
@@ -787,6 +855,13 @@ private:
     struct EndGroup {
         std::vector<int32_t> planes;
         int32_t live = 0;  // members still in it
+        // Host plane slots holding a copy of one of its planes (host tier).
+        // A slot is still a member while host_plane_group_[slot] names this
+        // group; the list may hold stale entries. The group stays in
+        // end_groups_ while live > 0 or host_live > 0, so its retirement
+        // still finds its host copies after every GPU plane has left.
+        std::vector<int32_t> host_slots;
+        int32_t host_live = 0;
     };
     std::unordered_map<int32_t, EndGroup> end_groups_;
     int32_t next_group_ = 0;
@@ -985,7 +1060,20 @@ private:
     std::vector<int32_t> host_scratch_;  // per position of a hit: GPU block or ~slot
     // block_id leaves the GPU map: copy it (and its cached plane) to the host.
     void host_spill_block(int32_t block_id);
-    void host_spill_plane(uint64_t lo, uint64_t hi, int32_t plane);
+    // A cached plane leaves its block. `end`: it was in the end class (an end
+    // or tail plane) when it left; `group`: its end group then, or -1. The
+    // caller reads both before it clears the plane's class.
+    void host_spill_plane(uint64_t lo, uint64_t hi, int32_t plane, bool end, int32_t group);
+    // Plane classes decide which planes spill: on with plane classes, off when
+    // they are off or when plane protect (LRFU) decides the classes instead.
+    bool plane_spill_by_class() const { return plane_classes_ && !protect_active(); }
+    // Host plane slot -> end group bookkeeping (see EndGroup::host_slots).
+    void host_plane_tag(int32_t slot, int32_t group);
+    void host_plane_untag(int32_t slot);
+    void host_plane_groups_clear();  // every slot untagged (reset, re-enable)
+    std::vector<int32_t> host_plane_group_;  // per host plane slot: its end group, or -1
+    int32_t host_grouped_ = 0;               // host plane slots with a group
+    std::vector<int32_t> host_scratch_slots_;  // free_request: host copies joining a new group
     // A block / plane with a listed restore gets a new owner before the copies
     // are handed over: remove that restore from the list.
     void cancel_block_restore(int32_t block_id);

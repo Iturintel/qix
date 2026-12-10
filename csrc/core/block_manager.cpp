@@ -758,6 +758,8 @@ void BlockManager::enable_window_planes(int32_t num_planes, int32_t window_token
     plane_live_reply_.assign(num_planes, 0);
     plane_group_.assign(num_planes, -1);
     end_groups_.clear();
+    std::fill(host_plane_group_.begin(), host_plane_group_.end(), -1);  // their groups are gone
+    host_grouped_ = 0;
     next_group_ = 0;
     groups_retired_ = 0;
     num_end_planes_ = 0;
@@ -861,6 +863,7 @@ int32_t BlockManager::take_plane() {
     // The oldest cold plane; a protected chain-end plane only when none is
     // left, lowest block key first (plane protect).
     int32_t p = lru_next_[num_planes_];
+    bool end = false;  // an end-class plane (plane classes): read before its mark clears
     if (p != num_planes_) {
         lru_remove(p);
     } else {
@@ -870,24 +873,28 @@ int32_t BlockManager::take_plane() {
         // conversation's next hit is cut back for want of a plane.
         ++ends_taken_;
         if (plane_is_end_[p]) {
+            end = true;
             plane_is_end_[p] = 0;
             --num_end_planes_;
         }
     }
     --num_cached_planes_;
-    leave_group(p);
+    const int32_t group = plane_group_[p];
     const int32_t b = plane_block_[p];
     const bool live = plane_live_reply_[p] != 0;
     plane_live_reply_[p] = 0;
     // Host tier: the plane of a cached block keeps its content on the host,
     // unless it is a live reply plane: its request still runs, so no hit can
-    // end at its block before the request ends.
+    // end at its block before the request ends. The spill runs before
+    // leave_group, so a host copy can join the plane's end group while the
+    // group still exists.
     if (host_on_ && arena_[b].content_hash != 0) {
         if (live)
             ++host_stats_.plane_live_kept;
         else
-            host_spill_plane(arena_[b].content_hash, block_hash_hi_[b], p);
+            host_spill_plane(arena_[b].content_hash, block_hash_hi_[b], p, end, group);
     }
+    leave_group(p);
     plane_of_[b] = -1;
     plane_block_[p] = -1;
     ++planes_evicted_;
@@ -1043,7 +1050,10 @@ void BlockManager::leave_group(int32_t plane) {
     if (g < 0) return;
     plane_group_[plane] = -1;
     auto it = end_groups_.find(g);
-    if (it != end_groups_.end() && --it->second.live <= 0) end_groups_.erase(it);
+    if (it == end_groups_.end()) return;
+    // A group whose host copies are still tagged stays: its retirement must
+    // still find them (EndGroup::host_slots).
+    if (--it->second.live <= 0 && it->second.host_live <= 0) end_groups_.erase(it);
 }
 
 void BlockManager::demote_group(int32_t group) {
@@ -1057,6 +1067,15 @@ void BlockManager::demote_group(int32_t group) {
             plane_cache_insert(p, /*end=*/false);
         }
     }
+    // Host tier: the group's host copies move to the reuse-first list; their
+    // slots are reused before any live one (HostSlotPool::demote).
+    for (int32_t s : it->second.host_slots) {
+        if (host_plane_group_[s] != group) continue;  // left the group since
+        host_plane_group_[s] = -1;
+        --host_grouped_;
+        host_planes_.demote(s);
+        ++host_stats_.plane_slots_retired;
+    }
     end_groups_.erase(it);
     ++groups_retired_;
 }
@@ -1064,9 +1083,51 @@ void BlockManager::demote_group(int32_t group) {
 void BlockManager::retire_end_groups(int32_t req_idx) {
     if (!retire_groups_ || num_planes_ == 0 || end_groups_.empty()) return;
     if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return;
+    // A group's planes may be on the GPU (found by the plane's group) or only
+    // on the host (found by the block's hash in the host plane map: the GPU
+    // plane was taken, or the hit restored it as a new plane with no group).
+    // The host probe runs only while some host slot carries a group.
+    const bool probe_host = host_grouped_ > 0;
     for (int32_t b : req_entries_[req_idx].blocks) {
         const int32_t p = plane_of(b);
         if (p >= 0 && plane_group_[p] >= 0) demote_group(plane_group_[p]);
+        if (!probe_host || b < 0 || arena_[b].content_hash == 0 || host_grouped_ == 0) continue;
+        const int32_t s = host_planes_.find(arena_[b].content_hash, block_hash_hi_[b]);
+        if (s >= 0 && host_plane_group_[s] >= 0) demote_group(host_plane_group_[s]);
+    }
+}
+
+void BlockManager::host_plane_tag(int32_t slot, int32_t group) {
+    if (group < 0 || host_plane_group_[slot] == group) return;
+    auto it = end_groups_.find(group);
+    if (it == end_groups_.end()) return;
+    host_plane_untag(slot);  // erases at most another group: `it` stays valid
+    host_plane_group_[slot] = group;
+    it->second.host_slots.push_back(slot);
+    ++it->second.host_live;
+    ++host_grouped_;
+}
+
+void BlockManager::host_plane_untag(int32_t slot) {
+    const int32_t g = host_plane_group_[slot];
+    if (g < 0) return;
+    host_plane_group_[slot] = -1;
+    --host_grouped_;
+    auto it = end_groups_.find(g);
+    if (it == end_groups_.end()) return;
+    if (--it->second.host_live <= 0 && it->second.live <= 0) end_groups_.erase(it);
+}
+
+void BlockManager::host_plane_groups_clear() {
+    std::fill(host_plane_group_.begin(), host_plane_group_.end(), -1);
+    host_grouped_ = 0;
+    for (auto it = end_groups_.begin(); it != end_groups_.end();) {
+        it->second.host_slots.clear();
+        it->second.host_live = 0;
+        if (it->second.live <= 0)
+            it = end_groups_.erase(it);
+        else
+            ++it;
     }
 }
 
@@ -1308,6 +1369,8 @@ void BlockManager::enable_host_tier(int32_t num_host_slots, int32_t max_spill_pe
         host_on_ ? (max_plane_spill_per_step < 0 ? max_spill_per_step : max_plane_spill_per_step) : 0;
     host_.reset(num_host_slots);
     host_planes_.reset(host_on_ ? (num_host_planes < 0 ? num_host_slots : num_host_planes) : 0);
+    host_plane_group_.assign(static_cast<size_t>(host_planes_.size()), -1);
+    host_plane_groups_clear();
     host_copies_.clear();
     host_stats_ = HostTierStats{};
     step_spills_ = step_plane_spills_ = 0;
@@ -1375,16 +1438,30 @@ int32_t BlockManager::host_spill_conversation(const int32_t* block_ids, int32_t 
     return listed;
 }
 
-void BlockManager::host_spill_plane(uint64_t lo, uint64_t hi, int32_t plane) {
+void BlockManager::host_spill_plane(uint64_t lo, uint64_t hi, int32_t plane, bool end,
+                                    int32_t group) {
     if (host_planes_.size() == 0) return;
-    int32_t s = host_planes_.find(lo, hi);
     // This plane's own restore has not been handed over: its content is still
     // only on the host. Drop the listed restore; the plane gets a new owner.
     if (plane_restore_pending_[plane]) cancel_plane_restore(plane);
+    // Plane classes: an end or tail plane takes any slot and joins the live
+    // list. An interior plane takes only a free or reuse-first slot and goes
+    // to the reuse-first list: a new conversation's hit on a shared prefix
+    // can end at it, but it must never push out the end planes returning
+    // turns need (see the host tier section of block_manager.h). With plane
+    // classes off, or under LRFU plane protect (the chain tree decides the
+    // classes there, and no plane carries the end mark), every plane spills
+    // as before this rule.
+    const bool interior = plane_spill_by_class() && !end;
+    int32_t s = host_planes_.find(lo, hi);
     if (s >= 0) {
-        // Already on the host: a hash names one content (rule 3).
+        // Already on the host: a hash names one content (rule 3). An end-class
+        // plane wants the copy again: onto the live list, into its group. An
+        // interior plane leaves the copy on the list it is on.
         ++host_stats_.plane_spill_present;
+        if (interior) return;
         host_planes_.touch(s);
+        host_plane_tag(s, group);
         return;
     }
     if (!host_spill_open_) {
@@ -1400,13 +1477,29 @@ void BlockManager::host_spill_plane(uint64_t lo, uint64_t hi, int32_t plane) {
         ++host_stats_.plane_dropped_bound;
         return;
     }
-    bool evicted = false;
-    s = host_planes_.acquire(lo, hi, &evicted);
-    if (s < 0) {
-        ++host_stats_.plane_dropped;
-        return;
+    bool evicted = false, reuse_first = false;
+    if (interior) {
+        s = host_planes_.acquire_reuse_first(lo, hi, &evicted);
+        reuse_first = evicted;
+        if (s < 0) {
+            // Only live slots (or pinned ones) are left: not copied.
+            ++host_stats_.plane_interior_skipped;
+            return;
+        }
+        ++host_stats_.plane_interior_copied;
+    } else {
+        s = host_planes_.acquire(lo, hi, &evicted, &reuse_first);
+        if (s < 0) {
+            ++host_stats_.plane_dropped;
+            return;
+        }
     }
-    if (evicted) ++host_stats_.plane_host_evictions;
+    if (evicted) {
+        ++host_stats_.plane_host_evictions;
+        if (reuse_first) ++host_stats_.plane_host_evictions_reuse_first;
+    }
+    host_plane_untag(s);  // the slot's old content left with its group, if it had one
+    if (!interior) host_plane_tag(s, group);
     host_copies_.spill_planes.push_back(plane);
     host_copies_.spill_plane_slots.push_back(s);
     ++step_plane_spills_;
@@ -1416,10 +1509,13 @@ void BlockManager::host_spill_plane(uint64_t lo, uint64_t hi, int32_t plane) {
 void BlockManager::host_spill_block(int32_t block_id) {
     const uint64_t lo = arena_[block_id].content_hash, hi = block_hash_hi_[block_id];
     // The block's cached plane goes with it. A held plane cannot be here: drop_hash
-    // runs only on free blocks, and only a listed block's plane is held.
+    // runs only on free blocks, and only a listed block's plane is held. Every
+    // caller of drop_hash detaches the plane only after it (drop_plane), so the
+    // plane's class and group are still on it here.
     if (num_planes_ > 0) {
         const int32_t p = plane_of_[block_id];
-        if (p >= 0 && plane_holds_[p] == 0 && !plane_tainted_[p]) host_spill_plane(lo, hi, p);
+        if (p >= 0 && plane_holds_[p] == 0 && !plane_tainted_[p])
+            host_spill_plane(lo, hi, p, plane_is_end_[p] != 0, plane_group_[p]);
     }
     int32_t s = host_.find(lo, hi);
     // Rotated out earlier: the runner may still hold this block's copy in its
@@ -1674,6 +1770,294 @@ void BlockManager::take_host_copies(HostTierCopies& out) {
     step_spills_ = step_plane_spills_ = 0;
 }
 
+bool BlockManager::host_needs_restore(int32_t req_idx, int32_t num_computed,
+                                      const uint64_t* hash_lo, const uint64_t* hash_hi,
+                                      int32_t num_hashes, int32_t* out_host_blocks,
+                                      int32_t* out_host_planes) const {
+    if (out_host_blocks) *out_host_blocks = 0;
+    if (out_host_planes) *out_host_planes = 0;
+    if (!host_on_ || !enable_caching_ || num_computed <= 0 || num_hashes <= 0) return false;
+    const int32_t want_blocks = std::min(num_hashes, num_computed / block_size_);
+    if (want_blocks <= 0) return false;
+    const int32_t held = (req_idx >= 0 && static_cast<size_t>(req_idx) < req_entries_.size())
+                             ? static_cast<int32_t>(req_entries_[req_idx].blocks.size())
+                             : 0;
+    int32_t host_blocks = 0;
+    for (int32_t i = held; i < want_blocks; ++i) {
+        if (gpu_block_of(hash_lo[i], hash_hi[i]) >= 0) continue;
+        if (host_.find(hash_lo[i], hash_hi[i]) >= 0) {
+            ++host_blocks;
+        } else {
+            break;
+        }
+    }
+    int32_t host_planes = 0;
+    if (num_planes_ > 0 && host_planes_.size() > 0) {
+        const int32_t lo_i = std::max(0, num_computed - window_tokens_ + 1) / block_size_;
+        const int32_t hi_i = std::min((num_computed - 1) / block_size_, want_blocks - 1);
+        for (int32_t i = lo_i; i <= hi_i; ++i) {
+            const int32_t b = (i < held) ? req_entries_[req_idx].blocks[i]
+                                         : gpu_block_of(hash_lo[i], hash_hi[i]);
+            if (b >= 0 && plane_of_[b] >= 0) continue;
+            if (host_planes_.find(hash_lo[i], hash_hi[i]) >= 0) ++host_planes;
+        }
+    }
+    if (out_host_blocks) *out_host_blocks = host_blocks;
+    if (out_host_planes) *out_host_planes = host_planes;
+    return host_blocks > 0 || host_planes > 0;
+}
+
+bool BlockManager::prepare_async_restore(int32_t req_idx, uint64_t req_id, int32_t num_computed,
+                                         const uint64_t* hash_lo, const uint64_t* hash_hi,
+                                         int32_t num_hashes, PendingRestoreJob& out_job) {
+    out_job = PendingRestoreJob{};
+    if (!host_on_ || !enable_caching_ || num_computed <= 0 || num_hashes <= 0 || req_idx < 0)
+        return false;
+    const int32_t want_blocks = std::min(num_hashes, num_computed / block_size_);
+    if (want_blocks <= 0) return false;
+    if (req_idx >= static_cast<int32_t>(req_entries_.size()))
+        req_entries_.resize(static_cast<size_t>(req_idx) + 1);
+    auto& entry = req_entries_[req_idx];
+    if (!entry.blocks.empty()) return false;
+
+    // Step 1: Classify every hit block [0, want_blocks): GPU block (>= 0) or host slot (~slot).
+    host_scratch_.clear();
+    host_scratch_.reserve(static_cast<size_t>(want_blocks));
+    int32_t n_host = 0, n_gpu_free = 0;
+    for (int32_t i = 0; i < want_blocks; ++i) {
+        const int32_t b = gpu_block_of(hash_lo[i], hash_hi[i]);
+        if (b >= 0) {
+            host_scratch_.push_back(b);
+            if (arena_[b].ref_cnt == 0) ++n_gpu_free;
+            continue;
+        }
+        const int32_t s = host_.find(hash_lo[i], hash_hi[i]);
+        if (s < 0) return false;  // hit shrunk since probe
+        host_scratch_.push_back(~s);
+        ++n_host;
+    }
+
+    // Step 2: Classify window planes overlapping [num_computed - W + 1, num_computed - 1]
+    // and check GPU block + plane capacity before mutating any state.
+    int32_t lo_i = 0, hi_i = -1;
+    int32_t planes_needed = 0;
+    int32_t existing_cached_planes = 0;
+    plane_scratch_.clear();  // per index in [lo_i, hi_i]: host plane slot or -1
+    if (num_planes_ > 0) {
+        lo_i = std::max(0, num_computed - window_tokens_ + 1) / block_size_;
+        hi_i = std::min((num_computed - 1) / block_size_, want_blocks - 1);
+        for (int32_t i = lo_i; i <= hi_i; ++i) {
+            const int32_t b = host_scratch_[i];
+            if (b >= 0 && plane_of_[b] >= 0) {
+                if (plane_holds_[plane_of_[b]] == 0) ++existing_cached_planes;
+                plane_scratch_.push_back(-1);
+                continue;
+            }
+            const int32_t hs = host_planes_.size() > 0 ? host_planes_.find(hash_lo[i], hash_hi[i]) : -1;
+            if (hs >= 0) {
+                ++planes_needed;
+                plane_scratch_.push_back(hs);
+            } else {
+                plane_scratch_.push_back(-1);
+            }
+        }
+    }
+    if (n_host == 0 && planes_needed == 0) return false;
+    if (n_host + n_gpu_free > pool_free()) {
+        host_stats_.refused_no_gpu += static_cast<uint64_t>(n_host);
+        return false;
+    }
+    if (num_planes_ > 0 &&
+        planes_needed + existing_cached_planes >
+            static_cast<int32_t>(free_planes_.size()) + num_cached_planes_) {
+        host_stats_.plane_restore_failed += static_cast<uint64_t>(planes_needed);
+        return false;
+    }
+
+    // Step 3: Async-pin every host block slot and host plane slot FIRST, so
+    // spills triggered by pool_pop_n / take_plane below never overwrite them.
+    for (int32_t i = 0; i < want_blocks; ++i) {
+        if (host_scratch_[i] < 0) host_.pin_async(~host_scratch_[i]);
+    }
+    for (int32_t hs : plane_scratch_) {
+        if (hs >= 0) host_planes_.pin_async(hs);
+    }
+
+    // Step 4: Touch all GPU-resident hit blocks first so pool_pop_n cannot
+    // evict them, and hold all existing GPU planes before any take_plane().
+    std::vector<int32_t> block_ids(static_cast<size_t>(want_blocks), -1);
+    for (int32_t i = 0; i < want_blocks; ++i) {
+        if (host_scratch_[i] >= 0) {
+            block_ids[i] = host_scratch_[i];
+            touch(&block_ids[i], 1);
+        }
+    }
+    if (num_planes_ > 0) {
+        for (int32_t i = lo_i; i <= hi_i; ++i) {
+            const int32_t b = block_ids[i];
+            if (b >= 0 && plane_of_[b] >= 0) {
+                if (std::find(entry.plane_blocks.begin(), entry.plane_blocks.end(), b) ==
+                    entry.plane_blocks.end()) {
+                    hold_plane(b, /*must_exist=*/true, req_idx);
+                    entry.plane_blocks.push_back(b);
+                }
+            }
+        }
+    }
+
+    // Step 5: Pop destination GPU blocks for host-resident hit blocks.
+    // Keep content_hash == 0 (NOT inserted into hash_map_) until DMA completes
+    // in commit_async_restore(), preventing any concurrent request from reading
+    // uninitialized blocks.
+    out_job.req_id = req_id;
+    out_job.restore_slots.reserve(static_cast<size_t>(n_host));
+    out_job.restore_blocks.reserve(static_cast<size_t>(n_host));
+    for (int32_t i = 0; i < want_blocks; ++i) {
+        if (host_scratch_[i] >= 0) continue;
+        const int32_t s = ~host_scratch_[i];
+        int32_t b = -1;
+        pool_pop_n(1, &b);
+        if (kv_sec_on_) [[unlikely]] sec_note_pop(&b, 1, req_idx);
+        maybe_evict_hash(b);
+        drop_plane(b);
+        BlockMeta& meta = arena_[b];
+        meta.ref_cnt = 1;
+        meta.content_hash = 0;
+        block_hash_hi_[b] = 0;
+        block_ids[i] = b;
+        out_job.restore_slots.push_back(s);
+        out_job.restore_blocks.push_back(b);
+    }
+    append_blocks_to_request(req_idx, block_ids.data(), want_blocks);
+
+    // Step 6: Allocate and hold destination GPU planes for host-resident planes.
+    // Keep plane_of_[b] == -1 (unlinked) until DMA completes in
+    // commit_async_restore(), so no concurrent request sharing GPU-cached block
+    // b can observe an uninitialized plane while _restore_stream writes it.
+    if (num_planes_ > 0 && planes_needed > 0) {
+        out_job.restore_plane_slots.reserve(static_cast<size_t>(planes_needed));
+        out_job.restore_planes.reserve(static_cast<size_t>(planes_needed));
+        out_job.restore_plane_blocks.reserve(static_cast<size_t>(planes_needed));
+        for (int32_t i = lo_i; i <= hi_i; ++i) {
+            const int32_t hs = plane_scratch_[i - lo_i];
+            if (hs < 0) continue;
+            const int32_t b = block_ids[i];
+            if (b < 0 || plane_of_[b] >= 0) {
+                // Unexpectedly already had a plane; release the extra async pin.
+                host_planes_.unpin_async(hs);
+                continue;
+            }
+            const int32_t p = take_plane();
+            if (p < 0) {
+                host_planes_.unpin_async(hs);
+                ++host_stats_.plane_restore_failed;
+                continue;
+            }
+            if (kv_sec_on_) [[unlikely]] sec_note_plane(p, req_idx);
+            plane_block_[p] = -1;
+            plane_tainted_[p] = 0;
+            plane_live_reply_[p] = 0;
+            plane_holds_[p] = 1;  // reserved (neither free nor cached) until commit/abort
+            out_job.restore_plane_slots.push_back(hs);
+            out_job.restore_planes.push_back(p);
+            out_job.restore_plane_blocks.push_back(b);
+        }
+    }
+
+    host_stats_.host_hits += static_cast<uint64_t>(n_host);
+    host_stats_.restored += static_cast<uint64_t>(out_job.restore_blocks.size());
+    host_stats_.plane_restored += static_cast<uint64_t>(out_job.restore_planes.size());
+    ++host_stats_.restore_ahead_jobs;
+    host_stats_.restore_ahead_blocks += static_cast<uint64_t>(out_job.restore_blocks.size());
+    host_stats_.restore_ahead_planes += static_cast<uint64_t>(out_job.restore_planes.size());
+    return true;
+}
+
+void BlockManager::commit_async_restore(int32_t req_idx, const uint64_t* hash_lo,
+                                        const uint64_t* hash_hi, int32_t num_hashes,
+                                        const PendingRestoreJob& job) {
+    if (host_on_) {
+        for (int32_t s : job.restore_slots) host_.unpin_async(s);
+        for (int32_t hs : job.restore_plane_slots) host_planes_.unpin_async(hs);
+    }
+    if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return;
+    auto& entry = req_entries_[req_idx];
+    const int32_t n = std::min(static_cast<int32_t>(entry.blocks.size()), num_hashes);
+    const bool lrfu = policy_ == EvictionPolicy::LRFU;
+    const double now = lrfu ? static_cast<double>(clock_) / half_life_ : 0.0;
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t b = entry.blocks[i];
+        if (b < 0) continue;
+        BlockMeta& meta = arena_[b];
+        if (meta.content_hash != 0) continue;  // already cached GPU hit
+        meta.content_hash = hash_lo[i];
+        block_hash_hi_[b] = hash_hi[i];
+        hash_map_.insert(hash_lo[i], hash_hi[i], b);
+        const int32_t parent = i > 0 ? entry.blocks[i - 1] : -1;
+        if (tree_on()) tree_link(b, parent);
+        if (lrfu) {
+            depth_[b] = i + 1;
+            double l = now;
+            if (parent >= 0 && arena_[parent].content_hash != 0)
+                l = std::min(l, crf_log2_[parent]);
+            crf_log2_[b] = l;
+        }
+    }
+    if (num_planes_ > 0) {
+        const size_t np = std::min(job.restore_planes.size(), job.restore_plane_blocks.size());
+        for (size_t k = 0; k < np; ++k) {
+            const int32_t p = job.restore_planes[k];
+            const int32_t b = job.restore_plane_blocks[k];
+            if (p < 0 || p >= num_planes_) continue;
+            if (b >= 0 && b < static_cast<int32_t>(plane_of_.size()) && plane_of_[b] < 0) {
+                plane_of_[b] = p;
+                plane_block_[p] = b;
+                plane_tainted_[p] = 0;
+                plane_live_reply_[p] = 0;
+                plane_holds_[p] = 1;
+                if (std::find(entry.plane_blocks.begin(), entry.plane_blocks.end(), b) ==
+                    entry.plane_blocks.end()) {
+                    entry.plane_blocks.push_back(b);
+                }
+            } else {
+                // Another concurrent restore already linked a plane onto block b;
+                // return the duplicate reserved plane and hold b's live plane.
+                plane_holds_[p] = 0;
+                plane_block_[p] = -1;
+                plane_tainted_[p] = 0;
+                plane_live_reply_[p] = 0;
+                free_planes_.push_back(p);
+                if (b >= 0 && b < static_cast<int32_t>(plane_of_.size()) && plane_of_[b] >= 0 &&
+                    std::find(entry.plane_blocks.begin(), entry.plane_blocks.end(), b) ==
+                        entry.plane_blocks.end()) {
+                    hold_plane(b, /*must_exist=*/true, req_idx);
+                    entry.plane_blocks.push_back(b);
+                }
+            }
+        }
+    }
+    ++host_stats_.restore_ahead_completed;
+}
+
+void BlockManager::abort_async_restore(int32_t req_idx, const PendingRestoreJob& job) {
+    if (host_on_) {
+        for (int32_t s : job.restore_slots) host_.unpin_async(s);
+        for (int32_t hs : job.restore_plane_slots) host_planes_.unpin_async(hs);
+    }
+    if (num_planes_ > 0) {
+        for (int32_t p : job.restore_planes) {
+            if (p < 0 || p >= num_planes_) continue;
+            plane_holds_[p] = 0;
+            plane_block_[p] = -1;
+            plane_tainted_[p] = 0;
+            plane_live_reply_[p] = 0;
+            free_planes_.push_back(p);
+        }
+    }
+    free_request(req_idx);
+    ++host_stats_.restore_ahead_aborted;
+}
+
 HostTierStats BlockManager::host_tier_stats() const {
     HostTierStats s = host_stats_;
     s.num_slots = host_.size();
@@ -1816,10 +2200,21 @@ void BlockManager::free_request(int32_t req_idx) {
     // passes one of them (retire_end_groups).
     if (plane_classes_ && !protect_active()) {
         EndGroup g;
+        // A member whose GPU plane is gone was taken while the request ran
+        // (the prompt's last full block: a tail plane, not a live reply
+        // plane) and spilled with no group. Its host copy joins the group, so
+        // the group's retirement finds it. One host-map probe per tail block.
+        host_scratch_slots_.clear();
         auto add = [&](int32_t b, uint64_t hash) {
-            const int32_t p = plane_of(b);
-            if (p < 0 || !plane_is_end_[p] || plane_group_[p] >= 0 || plane_holds_[p] > 0) return;
             if (hash != 0 && arena_[b].content_hash != hash) return;
+            const int32_t p = plane_of(b);
+            if (p < 0) {
+                if (!host_on_ || host_planes_.size() == 0 || arena_[b].content_hash == 0) return;
+                const int32_t s = host_planes_.find(arena_[b].content_hash, block_hash_hi_[b]);
+                if (s >= 0 && host_plane_group_[s] < 0) host_scratch_slots_.push_back(s);
+                return;
+            }
+            if (!plane_is_end_[p] || plane_group_[p] >= 0 || plane_holds_[p] > 0) return;
             g.planes.push_back(p);
         };
         for (const auto& t : entry.tail_blocks) add(t.first, t.second);
@@ -1829,11 +2224,12 @@ void BlockManager::free_request(int32_t req_idx) {
                 break;
             }
         }
-        if (!g.planes.empty()) {
+        if (!g.planes.empty() || !host_scratch_slots_.empty()) {
             const int32_t gid = next_group_++;
             for (int32_t p : g.planes) plane_group_[p] = gid;
             g.live = static_cast<int32_t>(g.planes.size());
             end_groups_.emplace(gid, std::move(g));
+            for (int32_t s : host_scratch_slots_) host_plane_tag(s, gid);
         }
     }
     entry.tail_blocks.clear();
@@ -2032,6 +2428,7 @@ void BlockManager::reset_prefix_cache() {
     if (host_on_) {
         host_.clear_map();
         host_planes_.clear_map();
+        host_plane_groups_clear();
         std::fill(rotate_listed_.begin(), rotate_listed_.end(), 0);
     }
 }

@@ -1124,7 +1124,9 @@ def v4_cache_spec_from_config(config, block_size: int, *, request_slots: bool = 
     if predict and (storage or kv_storage_mode()) == "auto":
         if device is None and torch.cuda.is_available():
             device = torch.device("cuda", torch.cuda.current_device())
-        spec, _ = decide_lane_storage(spec, None, device or "cpu", assume_exact=True)
+        spec, _ = decide_lane_storage(
+            spec, None, device or "cpu", assume_exact=True, block_size=block_size,
+        )
     return spec
 
 
@@ -1713,6 +1715,16 @@ class V4ForCausalLM(nn.Module):
     # of that slot checks (`check_async_select_faults`, plan-2026-11-15 A5).
     _select_faults_slot = None
     _select_faults_slots = None
+    # Pinned host copies of plane-addressed compressors' `state_faults`, queued behind
+    # every replay/step (`_queue_state_faults`) and checked without sync in `check_deferred`,
+    # `_check_select_faults`, and `check_async_select_faults`. Non-verify calls pull from
+    # a small reusable `(host, event)` pool so dual-stream overlap and pipelined async steps
+    # never race on one buffer or starve behind a later step's event.
+    _state_faults_free = None
+    _state_faults_inflight = None
+    _state_faults_slots = None
+    _state_faults_slot_evs = None
+    _state_faults_slot_pending = None
     # THE GRAPH PLAN of the current step (`tnd.graph_family.StepPlan`), set by the
     # model runner before each forward; None without a planner. The decode rows
     # (`_decode_rows`) and the later-chunk rows (`_forward_paged`) execute it.
@@ -3559,6 +3571,68 @@ class V4ForCausalLM(nn.Module):
                     "-> FlashInfer up to %s rows", ", ".join(
                         f"{b}:{a:.1f}/{f:.1f}" for b, (a, f) in sorted(t.items())),
                     fi_dec._FI_MAX_ROWS.get(attn.n_heads, 0))
+        if self._entries_use_fp8_page():
+            self._calibrate_attn_fp8_page()
+
+    def _entries_use_fp8_page(self) -> bool:
+        """Whether this model stores (or is configured to store) compressed entries in FP8 pages."""
+        decided = getattr(self, "_kv_lane_formats", None)
+        if v4_entries_format(decided=decided)[0] == "fp8_page":
+            return True
+        if self._comps:
+            for c in self._comps.values():
+                p = getattr(c, "packed", None)
+                if p is not None and getattr(p, "format", None) == "fp8_page":
+                    return True
+        return False
+
+    def _calibrate_attn_fp8_page(self) -> None:
+        """Measure up to how many rows FlashInfer's selected-entry FP8-page decode
+        bridge (`decode_fp8_page`) beats `sparse_attn_2src(t2_page=...)` on this GPU,
+        and reserve the captured scratch buffer for the winning size."""
+        attn = getattr(self.stack.blocks[0], "attn", None) if len(self.stack.blocks) else None
+        sink = getattr(attn, "attn_sink", None)
+        if sink is None or not sink.is_cuda or not v4_fi_decode_allowed():
+            return
+        from tnd.kernels import v4_fi_sparse_decode as fi_dec
+        q = torch.empty(1, 1, attn.n_heads, attn.head_dim, dtype=torch.bfloat16,
+                        device=sink.device)
+        if not fi_dec.supported(q, None, attn.window_size):
+            return
+        if not fi_dec.fi_decode_fp8_page_allowed():
+            logger.info("V4 FP8-page decode attention: sparse_attn_2src on every row count "
+                        "(%s=0)", fi_dec.FI_DECODE_FP8_PAGE_ENV)
+            return
+        idx = next((b.attn.indexer for b in self.stack.blocks
+                    if getattr(b.attn, "indexer", None) is not None), None)
+        topk = int(idx.index_topk) if idx is not None else 512
+        rope = int(getattr(attn, "rope_head_dim", 64) or 64)
+        P = None
+        if self._comps:
+            c4 = self._comps.get(4)
+            if c4 is not None and getattr(c4, "entries_per_block", None):
+                P = int(c4.entries_per_block)
+            else:
+                for c in self._comps.values():
+                    if getattr(c, "entries_per_block", None):
+                        P = int(c.entries_per_block)
+                        break
+        if P is None:
+            csa_r = next((int(b.attn.compress_ratio) for b in self.stack.blocks
+                          if getattr(b.attn, "compress_ratio", 0) and getattr(b.attn, "indexer", None) is not None), 4)
+            ws = int(getattr(attn, "window_size", 128) or 128)
+            P = max(1, ws // max(csa_r, 1))
+        try:
+            with torch.inference_mode():
+                tp = fi_dec.calibrate_fp8_page(attn.n_heads, sink.device, topk=topk, P=P, rope=rope)
+        except Exception as e:  # noqa: BLE001 -- sparse_attn_2src stays
+            logger.warning("V4 attention: FlashInfer FP8-page decode calibration failed (%s); "
+                           "FP8-page decode keeps sparse_attn_2src", e)
+            return
+        logger.info("V4 FP8-page decode attention, us per call sparse_attn_2src/FlashInfer by rows: "
+                    "%s -> FlashInfer up to %s rows", ", ".join(
+                        f"{b}:{a:.1f}/{f:.1f}" for b, (a, f) in sorted(tp.items())),
+                    fi_dec._FI_PAGE_MAX_ROWS.get(attn.n_heads, 0))
 
     def _calibrate_flashmla_prefill(self) -> None:
         """Decide, before any graph records it, whether the prefill roads run FlashMLA's
@@ -3832,6 +3906,9 @@ class V4ForCausalLM(nn.Module):
         if getattr(self, "_verify_graphs", None) is not None:
             self._verify_graphs = _VerifyGraphs(self._verify_graphs.buckets)
         self._select_faults_host = self._select_faults_slots = None
+        self._state_faults_free = self._state_faults_inflight = None
+        self._state_faults_slots = self._state_faults_slot_evs = None
+        self._state_faults_slot_pending = None
         self._spec_draft = self._spec_reject = self._spec_last_drafts = None
         self._spec_shift = None
         self._spec_last_accept = None
@@ -4570,6 +4647,14 @@ class V4ForCausalLM(nn.Module):
         cache builder then follow it. Under ``TND_KV_STORAGE=auto`` a model that
         never received a decision keeps every candidate lane native."""
         self._kv_lane_formats = dict(formats)
+        # If `_calibrate_kernels` already ran during the native load-time probe
+        # forward and the decision moved entries to FP8 pages, calibrate the
+        # FlashInfer FP8-page decode bridge now before any graph capture.
+        if self._kernels_calibrated and self._entries_use_fp8_page():
+            from tnd.kernels import v4_fi_sparse_decode as fi_dec
+            attn = getattr(self.stack.blocks[0], "attn", None) if len(self.stack.blocks) else None
+            if attn is None or attn.n_heads not in fi_dec._FI_PAGE_MAX_ROWS:
+                self._calibrate_attn_fp8_page()
 
     def kv_lane_samples(self, max_entries: int = 4096) -> dict:
         """``{lane: (values [N, W], rope)}``: entries the model's own writers stored,
@@ -4767,7 +4852,7 @@ class V4ForCausalLM(nn.Module):
             # W6 (V4 state at resume points): where the CSA state lives
             on = [c for c in self._comps.values() if c.plane_of is not None]
             if on:
-                logger.info("DeepSeek-V4 compressor state: on the window planes (W6), %d arenas, "
+                logger.info("DeepSeek-V4 compressor state: on the window planes, %d arenas, "
                             "%.2f GiB outside the block pool", len(on),
                             sum(3 * c.m.numel() * c.m.element_size() for c in on) / 1024**3)
             else:
@@ -5248,9 +5333,14 @@ class V4ForCausalLM(nn.Module):
         Returns the logits ``[2B, vocab]`` interleaved per row.
         """
         self._check_select_faults()
-        return self._decode_rows(token_ids, positions, slot_mapping, block_table,
-                                 max_seq_len, spec_slots=spec_slots, groups=groups,
-                                 carry=carry, eager=eager, ep_tokens=ep_tokens)
+        out = self._decode_rows(token_ids, positions, slot_mapping, block_table,
+                                max_seq_len, spec_slots=spec_slots, groups=groups,
+                                carry=carry, eager=eager, ep_tokens=ep_tokens)
+        replayed = (getattr(self, "_last_decode_graph", False)
+                    or (groups == 2 and getattr(self, "_last_verify_graph", False)))
+        if self.state_planes and not replayed:
+            self._queue_state_faults()
+        return out
 
     def _decode_rows(self, token_ids, positions, slot_mapping, block_table,
                      max_seq_len: int, spec_slots=None, groups: int = 1, carry=None,
@@ -5411,7 +5501,8 @@ class V4ForCausalLM(nn.Module):
 
     def _check_select_faults(self) -> None:
         """Raise if an earlier captured selecting step counted a fault
-        (`V4PagedCompressor.note_select_faults`). Reads a pinned host copy the
+        (`V4PagedCompressor.note_select_faults`) or a plane-addressed compressor
+        counted a state fault (`_check_state_faults`). Reads a pinned host copy the
         replay queued behind itself; the model runner reads each step's tokens
         back before the next step, so the copy has landed. No device sync.
         Both selecting families queue into the same buffer: `_SelectGraphs`
@@ -5424,6 +5515,7 @@ class V4ForCausalLM(nn.Module):
         if self._select_faults_slot is not None:
             return
         self._raise_on_select_faults(self._select_faults_host)
+        self._check_state_faults()
 
     def check_async_select_faults(self, slot: int) -> None:
         """`_check_select_faults` for the async step collected from ``slot``:
@@ -5434,6 +5526,7 @@ class V4ForCausalLM(nn.Module):
         bufs = self._select_faults_slots
         if bufs is not None:
             self._raise_on_select_faults(bufs[slot])
+        self._check_async_state_faults(slot)
 
     def _raise_on_select_faults(self, host) -> None:
         """Raise on the counters of a landed pinned copy ``host`` (or None)."""
@@ -5456,12 +5549,177 @@ class V4ForCausalLM(nn.Module):
                 f"compressed entries than its context bucket holds; the host "
                 f"chose the bucket from max_seq_len, so max_seq_len was wrong")
 
+    def _state_faults_tensors(self) -> list:
+        """Device `state_faults` scalar counters on every plane-addressed compressor
+        (including any lazily attached indexer lane), deduplicated by tensor identity."""
+        if not self._comps:
+            return []
+        seen: set[int] = set()
+        out = []
+        for c in self._comps.values():
+            for comp in (c, getattr(c, "indexer_lane", None)):
+                t = getattr(comp, "state_faults", None)
+                if t is not None and id(t) not in seen:
+                    seen.add(id(t))
+                    out.append(t)
+        return out
+
+    def _zero_state_faults(self) -> None:
+        """Clear every plane-addressed compressor's `state_faults` counter and its
+        pinned host copies (waiting only for any still-in-flight non-slot copy on
+        this teardown/error path so no pinned buffer is reused mid-DMA)."""
+        for t in self._state_faults_tensors():
+            t.zero_()
+        if self._state_faults_inflight:
+            free = self._state_faults_free
+            if free is None:
+                free = self._state_faults_free = []
+            for host, ev in self._state_faults_inflight:
+                if ev is not None:
+                    ev.synchronize()
+                host.zero_()
+                free.append((host, ev))
+            self._state_faults_inflight.clear()
+        if self._state_faults_free:
+            for host, _ev in self._state_faults_free:
+                host.zero_()
+        if self._state_faults_slots is not None:
+            for h in self._state_faults_slots:
+                h.zero_()
+        if self._state_faults_slot_pending is not None:
+            self._state_faults_slot_pending[:] = [False, False]
+
+    def _state_faults_dest(self, on_cuda: bool):
+        """``(host_buf, cuda_event_or_None, slot_or_None)`` for `_queue_state_faults`."""
+        slot = self._select_faults_slot
+        if slot is None:
+            if self._state_faults_free is None:
+                self._state_faults_free = []
+            if self._state_faults_inflight is None:
+                self._state_faults_inflight = []
+            if self._state_faults_free:
+                host, ev = self._state_faults_free.pop()
+                if on_cuda and ev is None:
+                    ev = torch.cuda.Event()
+                elif not on_cuda:
+                    ev = None
+            else:
+                # Allocate outside inference_mode so later host.zero_() in
+                # check_deferred() / _zero_state_faults() never fails when the
+                # first _queue_state_faults() runs inside torch.inference_mode().
+                with torch.inference_mode(False):
+                    host = torch.zeros((), dtype=torch.int64, pin_memory=on_cuda)
+                ev = torch.cuda.Event() if on_cuda else None
+            return host, ev, None
+        if self._state_faults_slots is None:
+            with torch.inference_mode(False):
+                self._state_faults_slots = [torch.zeros((), dtype=torch.int64, pin_memory=on_cuda)
+                                            for _ in range(2)]
+        if self._state_faults_slot_pending is None:
+            self._state_faults_slot_pending = [False, False]
+        if on_cuda and self._state_faults_slot_evs is None:
+            self._state_faults_slot_evs = [torch.cuda.Event() for _ in range(2)]
+        return (self._state_faults_slots[slot],
+                (self._state_faults_slot_evs[slot] if on_cuda else None),
+                slot)
+
+    def _queue_state_faults(self) -> None:
+        """Queue a non-blocking copy of plane-addressed compressors' ``state_faults``
+        into a pooled pinned host buffer behind the step's GPU work. No device sync;
+        zero steady-state per-step host allocation; safe under dual-stream overlap
+        and pipelined async steps."""
+        ts = self._state_faults_tensors()
+        if not ts:
+            return
+        on_cuda = bool(ts[0].is_cuda)
+        if on_cuda and torch.cuda.is_current_stream_capturing():
+            return
+        total = ts[0]
+        for t in ts[1:]:
+            total = total + t
+        dest, ev, slot = self._state_faults_dest(on_cuda)
+        dest.copy_(total, non_blocking=on_cuda)
+        if ev is not None:
+            ev.record()
+        if slot is None:
+            self._state_faults_inflight.append((dest, ev))
+        else:
+            self._state_faults_slot_pending[slot] = True
+
+    def _raise_on_state_faults(self, host, ev=None, *, wait: bool = False) -> bool:
+        """Check one landed host state-fault buffer without syncing unless ``wait``.
+        Returns True once checked; raises RuntimeError if any state fault occurred."""
+        if host is None:
+            return True
+        if ev is not None:
+            if wait:
+                ev.synchronize()
+            elif not ev.query():
+                return False
+        n = int(host)
+        if n > 0:
+            self._zero_state_faults()
+            raise RuntimeError(
+                f"a step read compressor state from {n} block(s) with no window plane; "
+                f"open accumulators live on the window planes and every live carry "
+                f"source must hold a plane")
+        return True
+
+    def _check_state_faults(self, *, wait: bool = False) -> None:
+        """Raise RuntimeError if any plane-addressed compressor counted a state fault.
+        Reads every landed pinned host copy without syncing on CUDA (keeping still-in-flight
+        copies queued for the next check); on CPU also checks the counters directly."""
+        if self._select_faults_slot is None and self._state_faults_inflight:
+            still = []
+            free = self._state_faults_free
+            if free is None:
+                free = self._state_faults_free = []
+            max_fault = 0
+            for host, ev in self._state_faults_inflight:
+                if ev is not None:
+                    if wait:
+                        ev.synchronize()
+                    elif not ev.query():
+                        still.append((host, ev))
+                        continue
+                n = int(host)
+                if n > max_fault:
+                    max_fault = n
+                host.zero_()
+                free.append((host, ev))
+            self._state_faults_inflight[:] = still
+            if max_fault > 0:
+                self._zero_state_faults()
+                raise RuntimeError(
+                    f"a step read compressor state from {max_fault} block(s) with no window plane; "
+                    f"open accumulators live on the window planes and every live carry "
+                    f"source must hold a plane")
+        ts = self._state_faults_tensors()
+        if ts and not ts[0].is_cuda:
+            n = sum(int(t) for t in ts)
+            if n > 0:
+                self._zero_state_faults()
+                raise RuntimeError(
+                    f"a step read compressor state from {n} block(s) with no window plane; "
+                    f"open accumulators live on the window planes and every live carry "
+                    f"source must hold a plane")
+
+    def _check_async_state_faults(self, slot: int) -> None:
+        """`_check_state_faults` for the async step collected from ``slot``."""
+        if (self._state_faults_slots is not None
+                and self._state_faults_slot_pending is not None
+                and self._state_faults_slot_pending[slot]):
+            ev = None if self._state_faults_slot_evs is None else self._state_faults_slot_evs[slot]
+            if self._raise_on_state_faults(self._state_faults_slots[slot], ev, wait=False):
+                self._state_faults_slot_pending[slot] = False
+
     def check_deferred(self) -> None:
-        """The key-coverage refusals a prompt step's launch counted on the device instead
-        of reading them on the host (`deepseek_v4_attention.refuse_later`): raised here,
-        from the model runner's collect, once the step's GPU work is done. No wait."""
+        """The key-coverage refusals (`deepseek_v4_attention.refuse_later`) and plane
+        compressor state-fault checks (`_check_state_faults`), raised here from the
+        model runner's collect once the step's GPU work is done. No wait."""
         from tnd.models.deepseek_v4_attention import check_deferred_refusals
         check_deferred_refusals()
+        self._check_state_faults()
 
     def _queue_select_faults(self) -> None:
         """Queue a copy of the indexer lane's fault counters into a pinned host
@@ -5475,13 +5733,18 @@ class V4ForCausalLM(nn.Module):
         """The pinned buffer this step's select-fault copy goes to: the step's
         async slot buffer on an async verify step, else `_select_faults_host`."""
         slot = self._select_faults_slot
+        # Pinned only when the counters live on a GPU, as `_state_faults_dest`
+        # does: a CPU lane needs no pinned buffer, and pinning needs a driver.
+        pin = self._comps["index"].select_faults.is_cuda
         if slot is None:
             if self._select_faults_host is None:
-                self._select_faults_host = torch.zeros(2, dtype=torch.int64, pin_memory=True)
+                with torch.inference_mode(False):
+                    self._select_faults_host = torch.zeros(2, dtype=torch.int64, pin_memory=pin)
             return self._select_faults_host
         if self._select_faults_slots is None:
-            self._select_faults_slots = [torch.zeros(2, dtype=torch.int64, pin_memory=True)
-                                         for _ in range(2)]
+            with torch.inference_mode(False):
+                self._select_faults_slots = [torch.zeros(2, dtype=torch.int64, pin_memory=pin)
+                                             for _ in range(2)]
         return self._select_faults_slots[slot]
 
     def _verify_rows(self, ids0, pos_g, sl_g, bt1, max_seq_len: int, slots=None,
@@ -7033,6 +7296,8 @@ class V4ForCausalLM(nn.Module):
                     out = CHUNK_PROFILE.run(run, step)
             if out is None:
                 out = run()
+            if self.state_planes:
+                self._queue_state_faults()
             return out.index_select(0, sample_indices.to(out.device).long()) if full else out
 
         # The per-sequence token loop (no paged arenas from the runner): a test and
@@ -7275,6 +7540,7 @@ class _PrefillGraphs:
             self._capture(model, Bb, Sb, dev, pad=pad)
         # The warmups ran eagerly on the capture stream; the caching allocator
         # keeps their segments for that stream. Only the graph pool needs to stay.
+        _zero_select_faults(model)
         torch.cuda.empty_cache()
         if self.shapes:
             # The coupling, said out loud (P4 of
@@ -7450,7 +7716,6 @@ class _ChunkGraphs:
         `feed_fused_ok` for the attention's arena and, on a CSA layer, the
         indexer lane. An arena that is not bound yet answers False."""
         from tnd.kernels import v4_compress_prefill as _cp
-        from tnd.models.deepseek_v4_compressor import ring_by_block_id
         if not _cp.feed_fused_on():
             return False
         stack = model.stack
@@ -7462,13 +7727,11 @@ class _ChunkGraphs:
             if not r or attn.compressor is None:
                 continue
             comp = model._comps.get(r) if model._comps else None
-            # (`ring_by_block_id`: a ring on the window planes, W6, takes the torch feed)
-            if (comp is None or not ring_by_block_id(comp)
-                    or not _cp.feed_fused_ok(comp, attn.compressor, probe, w.dtype)):
+            if comp is None or not _cp.feed_fused_ok(comp, attn.compressor, probe, w.dtype):
                 return False
             if attn.indexer is not None:
                 lane = stack._icomp(model._comps, r)
-                if (lane is None or not ring_by_block_id(lane)
+                if (lane is None
                         or not _cp.feed_fused_ok(lane, attn.indexer.compressor,
                                                  probe, w.dtype)):
                     return False
@@ -7651,6 +7914,7 @@ class _ChunkGraphs:
                         self._pool = torch.cuda.graph_pool_handle()
                         self._stream = torch.cuda.Stream(device=dev)
                         torch.cuda.empty_cache()
+        _zero_select_faults(model)
         torch.cuda.empty_cache()
         if dropped:
             logger.warning("V4 chunk graphs, %d rows: context buckets %s ran out of memory at "
@@ -7711,6 +7975,8 @@ class _ChunkGraphs:
             _set_next(buf["next"], nxt)
         self._replay(model, key)
         self.replays += 1
+        if getattr(model, "state_planes", False):
+            model._queue_state_faults()
         if "draft" in buf:
             return buf["logits"][0, -1], buf["draft"]
         return buf["logits"][0, -1]
@@ -8481,10 +8747,7 @@ class _SelectGraphs:
         self.replays = 0
         # Dummy rows count no fault today; clear both counters anyway so nothing a
         # measurement left can fail the first real step (`_check_select_faults`).
-        if model._comps and "index" in model._comps:
-            model._comps["index"].select_faults.zero_()
-        if model._select_faults_host is not None:
-            model._select_faults_host.zero_()
+        _zero_select_faults(model)
         logger.info("V4 decode graphs: prices measured in %.1f s",
                     time.perf_counter() - t0)
 
@@ -8708,10 +8971,7 @@ class _SelectGraphs:
         if like_bt.is_cuda:
             # the warm-ups' and price runs' dummy rows count no fault; clear anyway
             self.replays = 0
-            if model._comps and "index" in model._comps:
-                model._comps["index"].select_faults.zero_()
-            if model._select_faults_host is not None:
-                model._select_faults_host.zero_()
+            _zero_select_faults(model)
             # The warm-ups ran eagerly on the capture stream and the caching
             # allocator keeps their segments for it; only the pool must stay.
             torch.cuda.empty_cache()
@@ -8761,6 +9021,8 @@ class _SelectGraphs:
         self.replays += 1
         if key[1] is not None:
             model._queue_select_faults()
+        if getattr(model, "state_planes", False):
+            model._queue_state_faults()
         # A copy: the next replay of this key overwrites `out` in place.
         return buf["out"][:B].clone()
 
@@ -8795,10 +9057,7 @@ class _LaneFamily:
         # capture stall (1xB300, 2026-10-17). The planner prices the new size from
         # its neighbours (D_b = F + b p) until its own replays are timed.
         # The warm-up's dummy rows count no fault; clear anyway, as `measure` does.
-        if model._comps and "index" in model._comps:
-            model._comps["index"].select_faults.zero_()
-        if model._select_faults_host is not None:
-            model._select_faults_host.zero_()
+        _zero_select_faults(model)
         self.slots[slot] = int(rows)
         return (g.capture_ms_at[key], g.warm_ms_at[key], g.bytes_at.get(key, 0), 0.0, 0.0)
 
@@ -8839,10 +9098,7 @@ class _LaneFamily:
                 # kept for `plain_decode_pad_prices` (what one more row costs)
                 pts = g.points.setdefault(self.w, {"pad": {}, "real": {}, "eager": []})
                 pts["pad"][int(rows)], pts["real"][int(rows)] = pad, real
-            if model._comps and "index" in model._comps:
-                model._comps["index"].select_faults.zero_()
-            if model._select_faults_host is not None:
-                model._select_faults_host.zero_()
+            _zero_select_faults(model)
         return cap_ms, warm_ms, nbytes, pad, real
 
     def drop(self, slot: int) -> None:
@@ -9034,6 +9290,7 @@ class _VerifyGraphs:
         if like_bt.is_cuda:
             # The warm-ups' segments stay cached for the capture stream; only
             # the pool and the static buffers must stay.
+            _zero_select_faults(model)
             torch.cuda.empty_cache()
         grown = (torch.cuda.memory_reserved(like_bt.device) - r0) if like_bt.is_cuda else 0
         logger.info("[TND-MTP-GRAPH] V4 verify graphs captured at load: %d in %.1f s, "
@@ -9114,6 +9371,7 @@ class _VerifyGraphs:
                          "" if err is None else f"{type(err).__name__}: {err}"[:160]))
             del err
         if like_bt.is_cuda:
+            _zero_select_faults(model)
             torch.cuda.empty_cache()
         grown = (torch.cuda.memory_reserved(like_bt.device) - r0) if like_bt.is_cuda else 0
         (logger.warning if lost else logger.info)(
@@ -9181,6 +9439,8 @@ class _VerifyGraphs:
         self.replays += 1
         if kmax is not None:
             model._queue_select_faults()
+        if getattr(model, "state_planes", False):
+            model._queue_state_faults()
         lg = buf["logits"].view(2, Bb, -1)
         logits = torch.cat([lg[0, :B], lg[1, :B]])                    # group-major [2B, V]
         return logits, buf["drafts"][:B], buf["accepted"][:B], buf["emitted"][:B]
@@ -9339,9 +9599,12 @@ class _VerifyFamily:
 
 
 def _zero_select_faults(model) -> None:
-    """Clear the selecting lane's fault counters after load-time runs of dummy
-    rows (they count no fault; cleared anyway, as `_SelectGraphs.measure` does)."""
+    """Clear the selecting lane's fault counters and plane state-fault counters
+    after load-time runs of dummy rows (they count no fault; cleared anyway, as
+    `_SelectGraphs.measure` does)."""
     if model._comps and "index" in model._comps:
         model._comps["index"].select_faults.zero_()
     if getattr(model, "_select_faults_host", None) is not None:
         model._select_faults_host.zero_()
+    if callable(getattr(model, "_zero_state_faults", None)):
+        model._zero_state_faults()

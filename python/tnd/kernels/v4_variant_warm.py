@@ -195,6 +195,13 @@ def plan(g: Geometry, *, dg_in=None) -> list:
     out.append(Launch("index_table", ("HAS2", False), {"K2": 0}))
     for blk in table_blocks(g):
         out.append(Launch("index_table", ("HAS2", True, "BLOCK2", blk), {"K2": blk}))
+        out.append(Launch("index_table", ("HAS2", True, "BLOCK2", blk, "REMAP", True),
+                          {"K2": blk, "remap": True}))
+    if g.head_dim > g.rope_dim and not (g.head_dim & (g.head_dim - 1)):
+        for epb in sorted({max(1, g.block_size // max(g.ratio, 1)),
+                           max(1, g.block_size // max(g.max_ratio, 1))}):
+            out.append(Launch("unpack_fp8_page_selected",
+                              ("P", epb, "D", g.head_dim, "RD", g.rope_dim), {"P": epb}))
     for dt in (torch.bfloat16, torch.float32):
         for ch, rows in sorted(argmax_widths(g).items()):
             out.append(Launch("argmax_rows", ("CH", ch, str(dt)), {"rows": rows, "dtype": dt}))
@@ -243,7 +250,15 @@ def _launch(l: Launch, g: Geometry, dev, bt_dtype, hc=None) -> None:
         from tnd.kernels.v4_fi_sparse_decode import WINDOW, index_table
         w = torch.full((1, WINDOW), -1, dtype=torch.int32, device=dev)
         e = (torch.full((1, s["K2"]), -1, dtype=torch.int32, device=dev) if s["K2"] else None)
-        index_table(w, e)
+        index_table(w, e, remap=bool(s.get("remap", False)))
+    elif l.launcher == "unpack_fp8_page_selected":
+        from tnd.kernels.v4_fi_sparse_decode import unpack_fp8_page_selected
+        from tnd.kv_spec import fp8_page_bytes
+        P = int(s["P"])
+        pages = torch.zeros(1, fp8_page_bytes(P, g.head_dim, g.rope_dim),
+                            dtype=torch.uint8, device=dev)
+        ids = torch.full((1, 1), -1, dtype=torch.int32, device=dev)
+        unpack_fp8_page_selected(pages, ids, P, D=g.head_dim, rope=g.rope_dim)
     elif l.launcher == "argmax_rows":
         from tnd.kernels.argmax_rows import argmax_rows
         argmax_rows(torch.zeros(s["rows"], g.vocab, dtype=s["dtype"], device=dev))

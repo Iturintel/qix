@@ -533,6 +533,11 @@ public:
   bool oom_depth_cap() const { return loop_->oom_depth_cap(); }
   void set_host_restore_cost(double us) { loop_->set_host_restore_cost(us); }
   void set_host_spill_cost(double us) { loop_->set_host_spill_cost(us); }
+  bool set_host_restore_callbacks(py::object poll_cb, py::object enqueue_cb) {
+    return loop_->set_host_restore_fns(
+        make_python_host_restore_bridge(std::move(poll_cb), std::move(enqueue_cb)));
+  }
+  bool host_restore_ahead() const { return loop_->host_restore_ahead(); }
   void set_request_slots(bool enable) { loop_->set_request_slots(enable); }
   int32_t set_window_ring(int32_t window_tokens, int32_t max_step_tokens,
                           int32_t window_layers) {
@@ -746,6 +751,13 @@ PYBIND11_MODULE(_tnd_server, m) {
            "The host time a spilled block adds on the step path, microseconds "
            "(BlockManager::set_host_spill_cost; the spill gate logs it and does not "
            "price it).")
+      .def("set_host_restore_callbacks", &tnd::server::Server::set_host_restore_callbacks,
+           py::arg("poll_completed"), py::arg("enqueue_restores"),
+           "Attach non-blocking callbacks for detached async host-tier restore-ahead "
+           "(poll_completed() -> list[int], enqueue_restores(jobs)). Returns whether "
+           "restore-ahead is now active.")
+      .def("host_restore_ahead", &tnd::server::Server::host_restore_ahead,
+           "True when detached async host-tier restore-ahead is active on the serve loop.")
       .def("set_prefill_memory_cap", &tnd::server::Server::set_prefill_memory_cap,
            py::arg("rows"), py::call_guard<py::gil_scoped_release>(),
            "Cap the prefill rows of one step at what free memory carries "

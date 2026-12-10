@@ -64,7 +64,26 @@ class DecisionTest(unittest.TestCase):
         line = d.log_line()
         self.assertIn("12.8 (sm_103: missing)", line)
         self.assertIn("INVALID_OPTION", line)
-        self.assertIn("--ensure-nvrtc", line)
+        self.assertIn("Fix: install an NVRTC", line)
+
+    def test_the_fix_names_a_command_this_install_has(self):
+        """a pip install has no tnd-cuda-env, so its warning names qix-doctor --fix and pip."""
+        deb = nt.fix_hint(12, which=lambda name: "/usr/bin/" + name, pip_dists=[])
+        self.assertIn("tnd-cuda-env --ensure-nvrtc", deb)
+        # B300 image, 2026-12-09: the DEB's /usr/bin/tnd-cuda-env and a pip venv on one machine.
+        both = nt.fix_hint(12, which=lambda name: "/usr/bin/" + name, pip_dists=["iturai-qix"])
+        self.assertIn("qix-doctor --fix", both)
+        self.assertNotIn("tnd-cuda-env", both)
+        pip = nt.fix_hint(12, which=lambda name: None, pip_dists=[])
+        self.assertNotIn("tnd-cuda-env", pip)
+        self.assertIn("qix-doctor --fix", pip)
+        self.assertIn('pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps', pip)
+        self.assertIn("qix-doctor --fix", nt.fix_hint(None, which=lambda name: None, pip_dists=[]))
+        self.assertNotIn("cu12", nt.fix_hint(13, which=lambda name: None).split("(")[0])
+        with unittest.mock.patch.object(nt.shutil, "which", return_value="/usr/bin/tnd-cuda-env"), \
+                unittest.mock.patch.object(nt, "_pip_distributions", return_value=["iturai-qix"]):
+            d = nt.decide((10, 3), FakeNvrtc(archs=(90, 100)), "/v/libnvrtc.so.12", nt.MAPS)
+        self.assertIn("qix-doctor --fix", d.log_line())
 
     def test_no_library_is_missing_not_a_crash(self):
         d = nt.decide((10, 3), None, None, nt.SONAME)

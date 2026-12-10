@@ -114,6 +114,81 @@ def test_slots_for_v4_and_dense_blocks():
         host_slots_for(GIB, 0)
 
 
+def test_host_plane_slots_rule(monkeypatch):
+    """Window-plane slots: the larger of one end group (1 end + T tail planes) per
+    conversation and one slot per PLANE_EVERY block slots (the rule before
+    ), taken out of the host room first. The tail count comes from the
+    engine, not a second literal."""
+    from tnd.kv_host_tier import (PLANE_EVERY, host_plane_slots, plane_slots_per_blocks,
+                                  plane_tail_blocks, serve_loop_tail_blocks)
+    plane, block = 5_636_096, 1_326_080          # V4-Flash bf16 plane, a block with planes
+    # V4-Flash, 128 conversations, T = 8, an explicit 144 GiB, for a 20, 50 and
+    # 100 GiB GPU pool (the pool size sets only the auto aim, which an explicit
+    # size does not read). The room holds 102,927 blocks at one plane per 32, so
+    # the per-blocks rule (3,216) is above the 1,152 the conversations want.
+    for pool_gib in (20, 50, 100):
+        aim = AUTO_POOL_MULTIPLE * pool_gib * GIB + 1_152 * plane
+        nbytes = resolve_host_tier_bytes(144, mem_total=4096 * GIB, mem_available=4096 * GIB,
+                                         auto_cap=aim)
+        per_blocks = plane_slots_per_blocks(nbytes, plane, block)
+        assert per_blocks == int(nbytes // (block + plane / PLANE_EVERY)) // PLANE_EVERY > 1_152
+        assert host_plane_slots(128, 8, nbytes, plane, block) == (
+            per_blocks, 1_152, nbytes // (plane + block)), pool_gib
+    # A small room with many conversations: the per-conversation rule is the
+    # larger (a V4-class model, 1.03 GiB, 128 conversations, T = 8: 1,152
+    # against 81 by blocks).
+    gp, gb = 655_360, 113_667
+    room = int(1.03 * GIB)
+    assert plane_slots_per_blocks(room, gp, gb) < 128 * 9
+    assert host_plane_slots(128, 8, room, gp, gb)[:2] == (1_152, 1_152)
+    # A short-session server: 8 rows, end planes only (T = 0). 8 is the larger
+    # until the room holds 9 x PLANE_EVERY blocks with their planes.
+    small = 8 * PLANE_EVERY * block + 8 * plane
+    assert plane_slots_per_blocks(small, plane, block) == 8
+    assert host_plane_slots(8, 0, small, plane, block)[0] == 8
+    assert host_plane_slots(8, 0, 64 * GIB, plane, block)[0] == plane_slots_per_blocks(
+        64 * GIB, plane, block) > 8
+    # Never below one, never more than one plane slot per block slot of room.
+    assert host_plane_slots(128, 8, plane + block - 1, plane, block)[0] == 1
+    assert host_plane_slots(10_000, 8, 10 * (plane + block), plane, block)[0] == 10
+    # The tail count: the serve loop's env value when it would honour it, else the engine's.
+    monkeypatch.setenv("TND_PLANE_TAIL_BLOCKS", "3")
+    assert plane_tail_blocks() == (3, "TND_PLANE_TAIL_BLOCKS")
+    monkeypatch.setenv("TND_PLANE_TAIL_BLOCKS", "-1")   # ignored by the serve loop
+    n, why = plane_tail_blocks()
+    assert why != "TND_PLANE_TAIL_BLOCKS"
+    try:
+        from tnd import _paged_core
+    except ImportError:
+        assert n is None
+    else:
+        assert n == _paged_core.DEFAULT_PLANE_TAIL_BLOCKS
+    # Exactly what the serve loop's strtol check takes: leading whitespace and
+    # a sign, no trailing text, 0 to 2**20.
+    for raw, want in (("8", 8), ("  8", 8), ("+8", 8), ("-0", 0), ("0", 0),
+                      (str(1 << 20), 1 << 20), (str((1 << 20) + 1), None), ("8 ", None),
+                      ("1_0", None), ("0x8", None), ("-1", None), ("", None), ("  ", None),
+                      (None, None)):
+        assert serve_loop_tail_blocks(raw) == want, raw
+
+
+def test_serve_plane_conversations_rule():
+    """`serve.host_tier_plane_conversations`: max_num_seqs, raised by this
+    process's share of --expected-sessions; nothing with neither."""
+    serve = pytest.importorskip("tnd.serve")
+    assert serve.host_tier_plane_conversations(_args(), env={}) == (0, "")
+    conv, why = serve.host_tier_plane_conversations(_args(max_num_seqs=128), env={})
+    assert conv == 128 and "max_num_seqs 128" in why
+    # One GPU holds all of --expected-sessions: 200 raises the 128 rows.
+    conv, why = serve.host_tier_plane_conversations(
+        _args(max_num_seqs=128, expected_sessions=200), env={})
+    assert conv == 200 and "sessions held here 200" in why
+    # Fewer sessions than rows: the rows stay.
+    conv, _ = serve.host_tier_plane_conversations(
+        _args(max_num_seqs=128, expected_sessions=50), env={})
+    assert conv == 128
+
+
 def test_copy_runs():
     assert copy_runs(np.array([], dtype=np.int64)) == []
     assert copy_runs(np.array([5])) == [(0, 5, 1)]

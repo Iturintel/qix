@@ -74,10 +74,43 @@ TEST(PromRender, EngineCountersRenderEachSeriesOnceWithTheSeededValue) {
     EXPECT_EQ(type, 1) << name;
   }
   EXPECT_EQ(std::count(lines.begin(), lines.end(), "# TYPE tnd_kv_seats gauge"), 1);
-  // Every counter is a counter: only kv_seats may be a gauge.
+  // Every counter is a counter: only kv_seats may be a gauge. 11 families above
+  // plus the 9 window-plane families checked below.
   EXPECT_EQ(std::count_if(lines.begin(), lines.end(),
                           [](const std::string &l) { return l.rfind("# TYPE ", 0) == 0; }),
-            11);
+            20);
+  // The host tier's window-plane counters, one series each (three families
+  // split by a label).
+  EnginePromSnapshot p;
+  p.kv_host_plane_spilled = 1;
+  p.kv_host_plane_spill_present = 2;
+  p.kv_host_plane_dropped_gate = 3;
+  p.kv_host_plane_dropped_bound = 4;
+  p.kv_host_plane_dropped_no_slot = 5;
+  p.kv_host_plane_interior_skipped = 6;
+  p.kv_host_plane_interior_copied = 12;
+  p.kv_host_plane_live_kept = 13;
+  p.kv_host_plane_slots_retired = 14;
+  p.kv_host_plane_evictions = 9;
+  p.kv_host_plane_evictions_reuse_first = 7;
+  p.kv_host_plane_restored = 10;
+  p.kv_host_plane_restore_failed = 11;
+  const std::string planes = render_engine_prometheus(p, "m");
+  for (const char *want :
+       {"tnd_kv_host_plane_spilled_total{model_name=\"m\"} 1",
+        "tnd_kv_host_plane_spill_present_total{model_name=\"m\"} 2",
+        "tnd_kv_host_plane_dropped_total{reason=\"gate\",model_name=\"m\"} 3",
+        "tnd_kv_host_plane_dropped_total{reason=\"bound\",model_name=\"m\"} 4",
+        "tnd_kv_host_plane_dropped_total{reason=\"no_slot\",model_name=\"m\"} 5",
+        "tnd_kv_host_plane_interior_total{outcome=\"skipped\",model_name=\"m\"} 6",
+        "tnd_kv_host_plane_interior_total{outcome=\"copied\",model_name=\"m\"} 12",
+        "tnd_kv_host_plane_live_kept_total{model_name=\"m\"} 13",
+        "tnd_kv_host_plane_slots_retired_total{model_name=\"m\"} 14",
+        "tnd_kv_host_plane_evictions_total{slot=\"reuse_first\",model_name=\"m\"} 7",
+        "tnd_kv_host_plane_evictions_total{slot=\"live\",model_name=\"m\"} 2",
+        "tnd_kv_host_plane_restored_total{model_name=\"m\"} 10",
+        "tnd_kv_host_plane_restore_failed_total{model_name=\"m\"} 11"})
+    EXPECT_TRUE(has_line(planes, want)) << want;
   const std::string zeros = render_engine_prometheus(EnginePromSnapshot{}, "m");
   EXPECT_TRUE(has_line(zeros, "tnd_kv_seats{model_name=\"m\"} 0"));
 }
@@ -465,7 +498,8 @@ TEST(PromRender, MetricsBodyWithThePr4RenderersHasEachFamilyOnce) {
   for (const auto &l : lines_of(body))
     if (l.rfind("# TYPE ", 0) == 0) ++type[l.substr(7, l.find(' ', 7) - 7)];
   for (const auto &kv : type) EXPECT_EQ(kv.second, 1) << kv.first;
-  EXPECT_EQ(type.size(), 6u + 11u + 11u + 1u + 3u + 4u);
+  // engine: 11 families + 9 window-plane families of the host tier
+  EXPECT_EQ(type.size(), 6u + 20u + 11u + 1u + 3u + 4u);
 }
 
 // GET /metrics concatenates several renderers (http_server.cpp: window, engine, OOM, request).

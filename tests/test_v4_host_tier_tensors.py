@@ -236,8 +236,7 @@ def test_block_bytes_match_the_budget(planes, state):
         m = V4ForCausalLM(types.SimpleNamespace(**wp.CFG), max_seq_len=1024,
                           dtype=torch.bfloat16)
     if planes:
-        with mock.patch.object(pw, "fused_ring_writers", lambda: ""), \
-                mock.patch.dict(os.environ, {"TND_V4_STATE_PLANES": "1" if state else "0"}):
+        with mock.patch.dict(os.environ, {"TND_V4_STATE_PLANES": "1" if state else "0"}):
             m.set_window_planes(planes, wp.STAGES)
         assert m.state_planes == state
     wp._call(m, [(list(range(10)), 0, [3])], wp.Book() if planes else None)

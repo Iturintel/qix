@@ -2839,3 +2839,160 @@ TEST(ServeLoopGrammar, TheLoopNamesWhyItCannotMask) {
     EXPECT_NE(why.find("tensor parallelism"), std::string::npos);
   }
 }
+
+// EP stay-set audit fix: TND_KV_STAY_SET=1 engages when TND_KV_FIT_CAP=1 and
+// prefix caching are on, even when TND_LPM_SCHEDULING=0 (the B300 EP auto-config
+// combination), keeps waiting first-turn counts fresh, pins finished conversations,
+// and lets own-pin requests pass a refused head under a rotation bound.
+TEST(ServeLoop, StaySetEngagesWithoutLpmWhenFitCapAndCachingAreOn) {
+  ForwardSampleFn stub = [](const tnd::BatchAssembler::AssembledBatch& b,
+      const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*,
+      const RowSampling*, uint64_t* rid, int32_t* tok, bool* fin,
+      int32_t*, int32_t*, int32_t*) -> int32_t {
+    for (int i = 0; i < b.num_reqs; ++i) {
+      rid[i] = b.req_ids[i];
+      tok[i] = 5;
+      fin[i] = false;
+    }
+    return b.num_reqs;
+  };
+  DecodeFn decode = [](const std::vector<int32_t>& ids) { return std::string(ids.size(), 'x'); };
+  ServeConfig cfg;
+  cfg.num_blocks = 20;
+  cfg.block_size = 16;
+  cfg.max_num_seqs = 8;
+  cfg.max_num_tokens = 512;
+
+  ::setenv("TND_LPM_SCHEDULING", "0", 1);
+  ::setenv("TND_KV_FIT_CAP", "1", 1);
+  ::setenv("TND_KV_STAY_SET", "1", 1);
+  ::setenv("TND_KV_STAY_ROUNDS", "2", 1);
+  {
+    ServeLoop loop(cfg, stub, decode);
+    EXPECT_FALSE(loop.lpm_scheduling());
+    EXPECT_TRUE(loop.kv_fit_cap());
+    EXPECT_TRUE(loop.kv_stay_set())
+        << "TND_KV_STAY_SET=1 must engage with fit cap + caching even when LPM is off";
+
+    loop.open_for_test();
+    std::vector<int32_t> a1(128);
+    for (int i = 0; i < 128; ++i) a1[i] = 100 + i;
+    ServerSamplingParams sp1;
+    sp1.max_new_tokens = 1;
+    auto s1 = std::make_shared<CollectingSink>();
+    loop.submit(a1, sp1, s1);
+    loop.run_until_drained_for_test(32);
+    ASSERT_TRUE(s1->done);
+
+    // Second turn of conversation A establishes return membership and pins its blocks.
+    std::vector<int32_t> a2 = a1;
+    for (int i = 0; i < 16; ++i) a2.push_back(7000 + i);
+    auto s2 = std::make_shared<CollectingSink>();
+    loop.submit(a2, sp1, s2);
+    loop.run_until_drained_for_test(32);
+    ASSERT_TRUE(s2->done);
+    EXPECT_GT(loop.stay_pinned_blocks_for_test(), 0)
+        << "stay set must pin a returning conversation's blocks without LPM";
+  }
+  // Still refused when fit cap is off.
+  ::setenv("TND_KV_FIT_CAP", "0", 1);
+  {
+    ServeLoop loop(cfg, stub, decode);
+    EXPECT_FALSE(loop.kv_stay_set()) << "stay set still requires fit cap";
+  }
+  ::unsetenv("TND_LPM_SCHEDULING");
+  ::unsetenv("TND_KV_FIT_CAP");
+  ::unsetenv("TND_KV_STAY_SET");
+  ::unsetenv("TND_KV_STAY_ROUNDS");
+}
+
+// ServeLoop detached host-tier restore-ahead wiring (sync and async paths) and
+// TND_KV_HOST_RESTORE_AHEAD=0 legacy fallback.
+TEST(ServeLoop, HostRestoreAheadRunsEndToEndWithCallbacksAndOffModeStaysSync) {
+  DecodeFn decode = [](const std::vector<int32_t>& ids) { return std::string(ids.size(), 'x'); };
+  ServeConfig cfg;
+  cfg.num_blocks = 12;
+  cfg.block_size = 16;
+  cfg.max_num_seqs = 8;
+  cfg.max_num_tokens = 512;
+
+  for (bool restore_ahead : {true, false}) {
+    SCOPED_TRACE(restore_ahead ? "restore_ahead=on" : "restore_ahead=off");
+    ::setenv("TND_KV_HOST_SLOTS", "64", 1);
+    ::setenv("TND_KV_HOST_ARM", "start", 1);
+    ::setenv("TND_KV_HOST_RESTORE_AHEAD", restore_ahead ? "1" : "0", 1);
+    ::setenv("TND_KV_STAY_SET", "0", 1);
+    ::setenv("TND_KV_FIT_CAP", "0", 1);
+    ::setenv("TND_LPM_SCHEDULING", "0", 1);
+
+    int32_t batch_restores_seen = 0;
+    int32_t async_jobs_enqueued = 0;
+    std::vector<int64_t> ready_ids;
+
+    ForwardSampleFn stub = [&](const tnd::BatchAssembler::AssembledBatch& b,
+        const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*,
+        const RowSampling*, uint64_t* rid, int32_t* tok, bool* fin,
+        int32_t*, int32_t*, int32_t*) -> int32_t {
+      if (b.host_copies) {
+        batch_restores_seen += static_cast<int32_t>(b.host_copies->restore_blocks.size());
+      }
+      for (int i = 0; i < b.num_reqs; ++i) {
+        rid[i] = b.req_ids[i];
+        tok[i] = 5;
+        fin[i] = false;
+      }
+      return b.num_reqs;
+    };
+
+    ServeLoop loop(cfg, stub, decode);
+    HostRestoreFns fns;
+    fns.poll_completed = [&]() {
+      std::vector<int64_t> out;
+      out.swap(ready_ids);
+      return out;
+    };
+    fns.enqueue = [&](const std::vector<tnd::PendingRestoreJob>& jobs) {
+      for (const auto& j : jobs) {
+        ++async_jobs_enqueued;
+        ready_ids.push_back(static_cast<int64_t>(j.req_id));
+      }
+    };
+    EXPECT_EQ(loop.set_host_restore_fns(std::move(fns)), restore_ahead);
+    EXPECT_EQ(loop.host_restore_ahead(), restore_ahead);
+    loop.open_for_test();
+
+    std::vector<int32_t> a(64), b(160);
+    for (int i = 0; i < 64; ++i) a[i] = 100 + i;
+    for (int i = 0; i < 160; ++i) b[i] = 5000 + i;
+    ServerSamplingParams sp;
+    sp.max_new_tokens = 1;
+    auto s1 = std::make_shared<CollectingSink>();
+    loop.submit(a, sp, s1);
+    loop.run_until_drained_for_test(32);
+    ASSERT_TRUE(s1->done);
+
+    auto s2 = std::make_shared<CollectingSink>();
+    loop.submit(b, sp, s2);
+    loop.run_until_drained_for_test(32);
+    ASSERT_TRUE(s2->done);
+
+    auto s3 = std::make_shared<CollectingSink>();
+    loop.submit(a, sp, s3);
+    loop.run_until_drained_for_test(32);
+    ASSERT_TRUE(s3->done);
+
+    if (restore_ahead) {
+      EXPECT_GT(async_jobs_enqueued, 0) << "host hit must dispatch via enqueue_host_restores";
+      EXPECT_EQ(batch_restores_seen, 0) << "restore-ahead must emit 0 in-step batch restores";
+    } else {
+      EXPECT_EQ(async_jobs_enqueued, 0) << "off mode must not emit async restore jobs";
+      EXPECT_GT(batch_restores_seen, 0) << "off mode must preserve synchronous in-step restores";
+    }
+  }
+  ::unsetenv("TND_KV_HOST_SLOTS");
+  ::unsetenv("TND_KV_HOST_ARM");
+  ::unsetenv("TND_KV_HOST_RESTORE_AHEAD");
+  ::unsetenv("TND_KV_STAY_SET");
+  ::unsetenv("TND_KV_FIT_CAP");
+  ::unsetenv("TND_LPM_SCHEDULING");
+}

@@ -62,6 +62,37 @@ _NEG_INF = float("-inf")
 SEGMENT_DTYPE = torch.int64
 
 
+def ring_table_for(comp, block_table: torch.Tensor) -> torch.Tensor:
+    """Ring-row table for ``block_table``: when ``comp`` keeps its softmax ring on
+    window planes (`V4PagedCompressor.plane_of`), maps every block id through the
+    block -> plane table and sends unmapped or negative ids to ``comp.ring_trash``.
+    Pure device ops, zero host sync, CUDA-graph capturable. Returns ``block_table``
+    unchanged when the ring is not plane-addressed."""
+    plane_of = getattr(comp, "plane_of", None)
+    if plane_of is None:
+        plane_of = getattr(comp, "b2p", None)
+    if plane_of is None:
+        return block_table
+    n = plane_of.numel()
+    trash = getattr(comp, "ring_trash", None)
+    trash = int(comp.m.shape[1] - 1) if trash is None else int(trash)
+    if HAVE_TRITON and block_table.is_cuda and plane_of.is_cuda and block_table.numel() > 0:
+        bt_c = block_table if block_table.is_contiguous() else block_table.contiguous()
+        pl_c = plane_of if plane_of.is_contiguous() else plane_of.contiguous()
+        out = torch.empty_like(bt_c)
+        n_elem = bt_c.numel()
+        _ring_table_kernel[(triton.cdiv(n_elem, 256),)](
+            bt_c, pl_c, out, n_elem, n, trash, BLOCK=256,
+        )
+        return out
+    bt_l = block_table.long()
+    safe = bt_l.clamp(0, n - 1)
+    p = plane_of[safe]
+    valid = (bt_l >= 0) & (bt_l < n) & (p >= 0)
+    out = torch.where(valid, p, torch.full_like(p, trash))
+    return out if out.dtype == block_table.dtype else out.to(block_table.dtype)
+
+
 def param_f32(t: torch.Tensor) -> torch.Tensor:
     """``t`` as fp32, for a kernel that reads an fp32 parameter (``ape`` here,
     FlashMLA's ``attn_sink`` in `v4_flashmla_prefill`). The loader casts every
@@ -104,6 +135,18 @@ if HAVE_TRITON:
     from tnd.kernels.v4_decode_fused import (_fp4_round_trip, _fp8_page_store, _fp8_round,
                                              _hadamard, _mx4_store, _pool_update,
                                              _real_freqs, _rope_all_pairs)
+
+    @triton.jit(do_not_specialize=["n_elem", "n_planes", "trash", "bt_ptr", "pl_ptr", "out_ptr"])
+    def _ring_table_kernel(bt_ptr, pl_ptr, out_ptr, n_elem, n_planes, trash, BLOCK: tl.constexpr):
+        """One-launch map of block ids -> plane ids with out-of-range/unmapped sent to ``trash``."""
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = offs < n_elem
+        b = tl.load(bt_ptr + offs, mask=m, other=-1).to(tl.int64)
+        in_rng = (b >= 0) & (b < n_planes)
+        safe = tl.where(in_rng, b, 0)
+        p = tl.load(pl_ptr + safe, mask=m & in_rng, other=-1).to(tl.int64)
+        res = tl.where(in_rng & (p >= 0), p, trash)
+        tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty), mask=m)
 
     @triton.jit
     def _finish_entry(a, l, j, nw_ptr, freqs_ptr, d,
@@ -175,13 +218,14 @@ if HAVE_TRITON:
     # 2**31 from layer row 1, the load-time walk's pool (2,126 blocks) never did, and rank 1's
     # first eager mid-sequence chunk compiled three feed-kernel variants for 51 s while its
     # peers waited at the convoy's 30 s round deadline.
-    @triton.jit(do_not_specialize=["S", "J_ENTRIES", "n_bt_cols", "stride_kvb", "stride_ob", "stride_bt"])
+    @triton.jit(do_not_specialize=["S", "J_ENTRIES", "n_bt_cols", "stride_kvb", "stride_ob",
+                                   "stride_bt", "stride_rbt", "bt_ptr", "rbt_ptr", "ring_ptr"])
     def _compressor_prefill_kernel(
         m_ptr, l_ptr, acc_ptr, ent_ptr, out_ptr,                 # arenas, dense entries out
-        kv_ptr, sc_ptr, ape_ptr, nw_ptr, freqs_ptr, len_ptr, bt_ptr, ring_ptr,
+        kv_ptr, sc_ptr, ape_ptr, nw_ptr, freqs_ptr, len_ptr, bt_ptr, rbt_ptr, ring_ptr,
         base_m: tl.int64, base_e: tl.int64, S, J_ENTRIES, n_bt_cols, block_size,
         stride_kvb, stride_kvs, stride_ape,
-        stride_mb, stride_mr, stride_eb, stride_eo, stride_ob, stride_oj, stride_bt,
+        stride_mb, stride_mr, stride_eb, stride_eo, stride_ob, stride_oj, stride_bt, stride_rbt,
         RATIO: tl.constexpr, W: tl.constexpr, RD: tl.constexpr, COFF: tl.constexpr,
         EPB: tl.constexpr, EPS: tl.constexpr, ROTATE: tl.constexpr, FP4_BLOCK: tl.constexpr,
         LOG2W: tl.constexpr, HSCALE: tl.constexpr, TB: tl.constexpr, RING: tl.constexpr,
@@ -198,7 +242,9 @@ if HAVE_TRITON:
         # the rounded value, which is what the page holds.
         # RING: the accumulators are a per-request HCA ring (`V4PagedCompressor`,
         # ``ring_slots``) and ``ring_ptr`` is its ``ring_of`` table; otherwise
-        # ``ring_ptr`` is unread.
+        # ``ring_ptr`` is unread. ``rbt_ptr`` holds the ring row id for each block-table
+        # column (plane ids when the CSA ring lives on window planes, else ``bt_ptr``);
+        # entry stores always read ``bt_ptr``.
         #
         # J_ENTRIES (= S // RATIO) is a RUNTIME argument on purpose: as a constexpr
         # every distinct padded prompt length compiled a new kernel (~1 s each) --
@@ -212,6 +258,8 @@ if HAVE_TRITON:
         n_full = L // RATIO
         cutoff = n_full * RATIO
         kb = b.to(tl.int64) * stride_kvb
+        sb = b.to(tl.int64) * stride_bt
+        sbr = b.to(tl.int64) * stride_rbt
         zero_i = j * 0                                    # a runtime 0 for `_pool_range` bounds
         HI: tl.constexpr = (COFF - 1) * W                 # column offset of the second half (0 when COFF == 1)
 
@@ -229,13 +277,13 @@ if HAVE_TRITON:
                 # window j-1 ends a block strictly inside the prompt (j * RATIO is a
                 # block end and j < n_full), entry j is that block's OPEN accumulator
                 # -- window j-1's first half and nothing else, which is (m, l, a)
-                # right here. Store it into the block of token j * RATIO - 1 at ring
+                # right here. Store it into the ring of token j * RATIO - 1 at slot
                 # j % 2, so a prefix-cache suffix starting there carries a full ring.
                 # The last block's rings belong to the j == n_full branch below;
                 # j < n_full keeps the two apart.
                 if (j > 0) & (j < n_full) & ((j * RATIO) % block_size == 0):
                     colp = tl.minimum((j * RATIO) // block_size - 1, n_bt_cols - 1)
-                    blkp = tl.load(bt_ptr + b.to(tl.int64) * stride_bt + colp)
+                    blkp = tl.load(rbt_ptr + sbr + colp)
                     bp = base_m + blkp.to(tl.int64) * stride_mb + (j % 2).to(tl.int64) * stride_mr
                     tl.store(m_ptr + bp + d, m); tl.store(l_ptr + bp + d, l); tl.store(acc_ptr + bp + d, a)
             m, l, a = _pool_range(m, l, a, kv_ptr, sc_ptr, ape_ptr, kb,
@@ -246,7 +294,7 @@ if HAVE_TRITON:
             tl.store(out_ptr + b.to(tl.int64) * stride_ob + j.to(tl.int64) * stride_oj + d, e.to(tl.bfloat16))
             if j < n_full:
                 col = tl.minimum((j * RATIO) // block_size, n_bt_cols - 1)
-                blk = tl.load(bt_ptr + b.to(tl.int64) * stride_bt + col)
+                blk = tl.load(bt_ptr + sb + col)
                 if STORE_ENT:
                     eb = base_e + blk.to(tl.int64) * stride_eb + (j % EPB).to(tl.int64) * stride_eo
                     tl.store(ent_ptr + eb + d, e.to(tl.bfloat16))
@@ -257,15 +305,16 @@ if HAVE_TRITON:
                     _fp8_page_store(e, mx_ptr + base_x + blk.to(tl.int64) * stride_xb, j % EPB,
                                     j >= 0, W, RD, G, EPB, DS, SROW)
 
-        # ---- the open window: seed the accumulators in the block of token L-1 ---------
+        # ---- the open window: seed the accumulators in the ring of token L-1 ---------
         if j == n_full:
             last = tl.maximum(L - 1, 0)
             col = tl.minimum(last // block_size, n_bt_cols - 1)
-            blk = tl.load(bt_ptr + b.to(tl.int64) * stride_bt + col)
             if RING:
                 # the request's bank bound to that block (`ring_bind`); this program
                 # is the row's only ring writer
-                blk = tl.load(ring_ptr + blk)
+                blk = tl.load(ring_ptr + tl.load(bt_ptr + sb + col))
+            else:
+                blk = tl.load(rbt_ptr + sbr + col)
             base_dst = base_m + blk.to(tl.int64) * stride_mb
             m = tl.zeros([W], dtype=tl.float32) + float("-inf")
             l = tl.zeros([W], dtype=tl.float32)
@@ -281,7 +330,7 @@ if HAVE_TRITON:
                 # token L-1 (below) gets it merged with the tail's second half.
                 if (cutoff > 0) & (cutoff < L) & (cutoff % block_size == 0):
                     colp = tl.minimum(cutoff // block_size - 1, n_bt_cols - 1)
-                    blkp = tl.load(bt_ptr + b.to(tl.int64) * stride_bt + colp)
+                    blkp = tl.load(rbt_ptr + sbr + colp)
                     bp = base_m + blkp.to(tl.int64) * stride_mb + (j % 2).to(tl.int64) * stride_mr
                     tl.store(m_ptr + bp + d, m); tl.store(l_ptr + bp + d, l); tl.store(acc_ptr + bp + d, a)
                 m, l, a = _pool_range(m, l, a, kv_ptr, sc_ptr, ape_ptr, kb,
@@ -324,20 +373,23 @@ def compressor_prefill(comp, layer_row: int, block_table: torch.Tensor,
                        kv: torch.Tensor, score: torch.Tensor, ape: torch.Tensor,
                        norm_weight: torch.Tensor, eps: float, freqs_cis: torch.Tensor,
                        rd: int, rotate: bool, lengths: torch.Tensor | None,
-                       fp4_block: int = 32, fp8_round: bool = False):
+                       fp4_block: int = 32, fp8_round: bool = False,
+                       ring_block_table: torch.Tensor | None = None):
     """One launch: every complete entry of the padded batch pooled and finished, the
     complete ones of each sequence stored in ``comp``'s arena, the open window's
     accumulators seeded. Returns the dense entries ``[B, S // ratio, W]`` bf16, or
     None when no window is complete (the accumulators are still seeded).
     ``fp8_round``: round the entries through fp8 (the compressor's ``kv_fp8``); an
     FP8-page lane is always rounded, and the dense entries are the rounded ones.
+    ``ring_block_table``: optional ``[B, n]`` (or ``[n]``) ring row ids (e.g. window
+    plane ids from `ring_table_for`); None derives it from ``comp`` automatically.
 
     ``kv`` / ``score``: ``[B, S, coff * W]`` fp32 (the wkv / wgate projections);
     ``block_table``: ``[B, n]`` or ``[n]`` block ids; ``lengths``: ``[B]`` real
     lengths (None: every row is S long); ``freqs_cis``: the compressed-RoPE table
     ``[P, rd/2]`` complex64.
     """
-    if not HAVE_TRITON or not kv.is_cuda:
+    if not HAVE_TRITON or (not kv.is_cuda and os.environ.get("TRITON_INTERPRET") != "1"):
         raise RuntimeError("compressor_prefill needs Triton and CUDA tensors")
     B, S, cw = kv.shape
     W = comp.width
@@ -357,6 +409,13 @@ def compressor_prefill(comp, layer_row: int, block_table: torch.Tensor,
         bt = bt.to(torch.int32).contiguous()               # no launch when the caller passes int32
     if bt.shape[0] != B:
         raise ValueError(f"block table has {bt.shape[0]} rows for {B} sequences")
+    rbt = ring_table_for(comp, bt) if ring_block_table is None else ring_block_table
+    if rbt.dim() == 1:
+        rbt = rbt.unsqueeze(0)
+    if rbt.shape != bt.shape:
+        raise ValueError(f"ring block table is {tuple(rbt.shape)}, expected {tuple(bt.shape)}")
+    if rbt.dtype != bt.dtype or not rbt.is_contiguous():
+        rbt = rbt.to(bt.dtype).contiguous()
     if lengths is None:
         lens = torch.full((B,), S, dtype=torch.int32, device=dev)
     else:
@@ -373,13 +432,13 @@ def compressor_prefill(comp, layer_row: int, block_table: torch.Tensor,
     ent, store_ent = st["ent"], st["STORE_ENT"]
     _compressor_prefill_kernel[(B, J + 1)](
         comp.m, comp.l, comp.acc, ent, out,
-        kv, score, ape, norm_weight, freqs, lens, bt, bt if ring is None else ring,
+        kv, score, ape, norm_weight, freqs, lens, bt, rbt, bt if ring is None else ring,
         int(layer_row) * comp.m.stride(0), int(layer_row) * ent.stride(0) if store_ent else 0,
         S, J, bt.shape[1], comp.block_size,
         kv.stride(0), kv.stride(1), ape.stride(0),
         comp.m.stride(1), comp.m.stride(2),
         ent.stride(1) if store_ent else 0, ent.stride(2) if store_ent else 0,
-        out.stride(0), out.stride(1), bt.stride(0),
+        out.stride(0), out.stride(1), bt.stride(0), rbt.stride(0),
         RATIO=ratio, W=W, RD=rd, COFF=comp.coff, EPB=comp.entries_per_block, EPS=eps,
         ROTATE=rotate, FP4_BLOCK=fp4_block, LOG2W=W.bit_length() - 1, HSCALE=W ** -0.5,
         TB=min(ratio, 16 if W <= 128 else 8), RING=ring is not None,
@@ -590,13 +649,14 @@ if HAVE_TRITON:
     # load, and where they point moves with the step (a ragged step's lengths sat 8 * N bytes
     # into its segment table; a chunk's block-table row is a view at row i). 2026-11-24: an
     # odd N compiled three variants, 21 s, inside served step 3193 on 3 of 4 EP4 ranks.
-    @triton.jit(do_not_specialize=["n_seg", "n_bt_cols", "stride_bt", "start_ptr", "len_ptr",
-                                   "bt_ptr", "ring_ptr"])
+    @triton.jit(do_not_specialize=["n_seg", "n_bt_cols", "stride_bt", "stride_rbt",
+                                   "start_ptr", "len_ptr", "bt_ptr", "rbt_ptr", "ring_ptr",
+                                   "faults_ptr", "ring_trash", "trash_blk"])
     def _compressor_feed_kernel(
         m_ptr, l_ptr, acc_ptr, ent_ptr, keyed_ptr,                # arenas
-        kv_ptr, sc_ptr, ape_ptr, nw_ptr, freqs_ptr, start_ptr, len_ptr, bt_ptr, ring_ptr,
+        kv_ptr, sc_ptr, ape_ptr, nw_ptr, freqs_ptr, start_ptr, len_ptr, bt_ptr, rbt_ptr, ring_ptr,
         n_seg, base_m: tl.int64, base_e: tl.int64, n_bt_cols, block_size,
-        stride_kvs, stride_ape, stride_mb, stride_mr, stride_eb, stride_eo, stride_bt,
+        stride_kvs, stride_ape, stride_mb, stride_mr, stride_eb, stride_eo, stride_bt, stride_rbt,
         RATIO: tl.constexpr, W: tl.constexpr, RD: tl.constexpr, COFF: tl.constexpr,
         EPB: tl.constexpr, EPS: tl.constexpr, ROTATE: tl.constexpr, FP4_BLOCK: tl.constexpr,
         LOG2W: tl.constexpr, HSCALE: tl.constexpr, TB: tl.constexpr, RING: tl.constexpr,
@@ -604,6 +664,7 @@ if HAVE_TRITON:
         MX4: tl.constexpr = False, STORE_ENT: tl.constexpr = True,
         FP8R: tl.constexpr = False, FP8P: tl.constexpr = False, G: tl.constexpr = 64,
         DS: tl.constexpr = 1, SROW: tl.constexpr = 8,
+        faults_ptr=None, ring_trash=0, trash_blk=-1, CHECK_FAULT: tl.constexpr = False,
     ):
         # MX4 / STORE_ENT / FP8R / FP8P: as in `_compressor_prefill_kernel` (`_close_store`).
         # Program (segment, k). Program k == 0 OWNS EVERY RING ACCESS THAT CAN CONFLICT:
@@ -657,6 +718,7 @@ if HAVE_TRITON:
         end = p + s
         kb = (row0 - p).to(tl.int64) * stride_kvs       # row of token t: kb + t * stride
         sb = seg.to(tl.int64) * stride_bt
+        sbr = seg.to(tl.int64) * stride_rbt
         jlo = p // RATIO
         nb0 = p // block_size                            # block-table column of token p
         n_blk = (end - 1) // block_size - nb0 + 1        # blocks the segment touches
@@ -680,7 +742,12 @@ if HAVE_TRITON:
                                ^ 1).to(tl.int64) * stride_mb
             else:
                 colp = tl.minimum(tl.maximum(p - 1, 0) // block_size, n_bt_cols - 1)
-                rp = base_m + tl.load(bt_ptr + sb + colp).to(tl.int64) * stride_mb
+                carry_row = tl.load(rbt_ptr + sbr + colp).to(tl.int64)
+                if CHECK_FAULT:
+                    src_blk = tl.load(bt_ptr + sb + colp).to(tl.int64)
+                    if (s > 0) & (p > 0) & (carry_row == ring_trash) & ((trash_blk < 0) | (src_blk != trash_blk)):
+                        tl.atomic_add(faults_ptr, 1)
+                rp = base_m + carry_row * stride_mb
             mk0 = (d >= 0) & (c0 != 0)
             o0 = rp + (jlo % COFF).to(tl.int64) * stride_mr
             cm0 = tl.load(m_ptr + o0 + d, mask=mk0, other=float("-inf"))
@@ -742,12 +809,12 @@ if HAVE_TRITON:
                     rr0 = base_m + tl.load(ring_ptr + tl.load(bt_ptr + sb + tl.minimum(nb0, n_bt_cols - 1))).to(tl.int64) * stride_mb
                     _store_ring(m_ptr, l_ptr, acc_ptr, rr0, ja % COFF, ma, la, aa, d, stride_mr)
             else:
-                rb0 = base_m + tl.load(bt_ptr + sb + tl.minimum(nb0, n_bt_cols - 1)).to(tl.int64) * stride_mb
+                rb0 = base_m + tl.load(rbt_ptr + sbr + tl.minimum(nb0, n_bt_cols - 1)).to(tl.int64) * stride_mb
                 _store_ring(m_ptr, l_ptr, acc_ptr, rb0, ja % COFF, ma, la, aa, d, stride_mr)
             if COFF == 2:
                 _store_ring(m_ptr, l_ptr, acc_ptr, rb0, (ja + 1) % 2, mb, lb, ab, d, stride_mr)
                 if take1 != 0:
-                    rb1 = base_m + tl.load(bt_ptr + sb + tl.minimum(nb0 + 1, n_bt_cols - 1)).to(tl.int64) * stride_mb
+                    rb1 = base_m + tl.load(rbt_ptr + sbr + tl.minimum(nb0 + 1, n_bt_cols - 1)).to(tl.int64) * stride_mb
                     _store_ring(m_ptr, l_ptr, acc_ptr, rb1, jb % 2, mc, lc, ac, d, stride_mr)
                     _store_ring(m_ptr, l_ptr, acc_ptr, rb1, (jb + 1) % 2, md, ld, ad, d, stride_mr)
         else:
@@ -770,9 +837,10 @@ if HAVE_TRITON:
             if wk:
                 ek = tl.minimum((nb0 + k + 1) * block_size, end)
                 jk = ek // RATIO
-                bk = tl.load(bt_ptr + sb + tl.minimum(nb0 + k, n_bt_cols - 1))
                 if RING:
-                    bk = tl.load(ring_ptr + bk)
+                    bk = tl.load(ring_ptr + tl.load(bt_ptr + sb + tl.minimum(nb0 + k, n_bt_cols - 1)))
+                else:
+                    bk = tl.load(rbt_ptr + sbr + tl.minimum(nb0 + k, n_bt_cols - 1))
                 rbk = base_m + bk.to(tl.int64) * stride_mb
                 mq, lq, aq = _entry_until(jk, ek, p, jlo, neg, zero, zero, neg, zero, zero,
                                           kv_ptr, sc_ptr, ape_ptr, kb, d, stride_kvs, stride_ape,
@@ -809,7 +877,8 @@ def compressor_feed(comp, layer_row: int, block_table: torch.Tensor,
                     kv: torch.Tensor, score: torch.Tensor, ape: torch.Tensor,
                     norm_weight: torch.Tensor, eps: float, freqs_cis: torch.Tensor,
                     rd: int, rotate: bool, fp4_block: int = 32,
-                    fp8_round: bool = False) -> None:
+                    fp8_round: bool = False,
+                    ring_block_table: torch.Tensor | None = None) -> None:
     """One launch: feed every segment into ``comp``'s arena at ``layer_row`` --
     close, finish and store the entries that close, leave every touched block's
     ring as `_feed_chunk_serial` would, mark the stored blocks' key coverage. See
@@ -818,7 +887,9 @@ def compressor_feed(comp, layer_row: int, block_table: torch.Tensor,
     ``kv`` / ``score``: ``[T, coff * W]`` bf16 or fp32 (the wkv / wgate
     projections, ``score`` without ``ape``; column slices of one GEMM output are
     taken as they are). Segment i's rows follow segment i-1's; ``sum(lens) <= T``.
-    ``block_table``: ``[n, cols]`` (or one row), int32 or int64. ``starts`` /
+    ``block_table``: ``[n, cols]`` (or one row), int32 or int64. ``ring_block_table``:
+    optional ``[n, cols]`` (or one row) ring row ids (plane ids from `ring_table_for`);
+    None derives it from ``comp`` automatically. ``starts`` /
     ``lens``: ``[n]`` device integer tensors, any integer dtype; another dtype than
     `SEGMENT_DTYPE` costs one cast each (`_segment_args`). ``freqs_cis``: the
     FULL compressed-RoPE table ``[P, rd/2]`` complex64, indexed at j * ratio. No
@@ -826,7 +897,7 @@ def compressor_feed(comp, layer_row: int, block_table: torch.Tensor,
     ``sum(len_i // ratio + 2)`` that comes from shapes; each segment takes its
     share in the kernel.
     """
-    if not HAVE_TRITON or not kv.is_cuda:
+    if not HAVE_TRITON or (not kv.is_cuda and os.environ.get("TRITON_INTERPRET") != "1"):
         raise RuntimeError("compressor_feed needs Triton and CUDA tensors")
     W, r = comp.width, comp.ratio
     if kv.dim() != 2 or kv.shape != score.shape:
@@ -846,6 +917,23 @@ def compressor_feed(comp, layer_row: int, block_table: torch.Tensor,
     n = bt.shape[0]
     if n == 0 or T == 0:
         return
+    rbt = ring_table_for(comp, bt) if ring_block_table is None else ring_block_table
+    if rbt.dim() == 1:
+        rbt = rbt.reshape(1, -1)
+    if rbt.shape != bt.shape:
+        raise ValueError(f"ring block table is {tuple(rbt.shape)}, expected {tuple(bt.shape)}")
+    if rbt.dtype != bt.dtype:
+        rbt = rbt.to(bt.dtype)
+    if rbt.stride(1) != 1:
+        rbt = rbt.contiguous()
+    check_fault = (
+        getattr(comp, "plane_of", None) is not None
+        and getattr(comp, "state_faults", None) is not None
+        and bool(comp.overlap)
+    )
+    faults_buf = comp.state_faults if check_fault else starts
+    ring_trash_i = int(comp.ring_trash) if check_fault else 0
+    trash_blk_i = -1 if (not check_fault or getattr(comp, "trash_block", None) is None) else int(comp.trash_block)
     if kv.dtype != score.dtype or kv.dtype not in (torch.float32, torch.bfloat16):
         kv = kv.float(); score = score.float()
     if kv.stride(1) != 1 or score.stride(1) != 1 or kv.stride(0) != score.stride(0):
@@ -873,15 +961,18 @@ def compressor_feed(comp, layer_row: int, block_table: torch.Tensor,
     ent, store_ent = st["ent"], st["STORE_ENT"]
     _compressor_feed_kernel[(T // r + 2 * n,)](
         comp.m, comp.l, comp.acc, ent, comp.keyed_bytes(),
-        kv, score, ape, norm_weight, freqs, starts, lens, bt, bt if ring is None else ring, n,
+        kv, score, ape, norm_weight, freqs, starts, lens, bt, rbt, bt if ring is None else ring, n,
         int(layer_row) * comp.m.stride(0), int(layer_row) * ent.stride(0) if store_ent else 0,
         bt.shape[1], comp.block_size,
         kv.stride(0), ape.stride(0), comp.m.stride(1), comp.m.stride(2),
-        ent.stride(1) if store_ent else 0, ent.stride(2) if store_ent else 0, bt.stride(0),
+        ent.stride(1) if store_ent else 0, ent.stride(2) if store_ent else 0,
+        bt.stride(0), rbt.stride(0),
         RATIO=r, W=W, RD=rd, COFF=comp.coff, EPB=comp.entries_per_block, EPS=eps,
         ROTATE=rotate, FP4_BLOCK=fp4_block, LOG2W=W.bit_length() - 1, HSCALE=W ** -0.5,
         TB=min(r, 16 if W <= 128 else 8), RING=ring is not None,
         **_store_kwargs(st),
+        faults_ptr=faults_buf, ring_trash=ring_trash_i, trash_blk=trash_blk_i,
+        CHECK_FAULT=check_fault,
         num_warps=8,
     )
 
@@ -899,12 +990,14 @@ def _merge(m0, l0, a0, m1, l1, a1):
 def finish_entries_torch(raw: torch.Tensor, js: torch.Tensor, ratio: int,
                          norm_weight: torch.Tensor, eps: float, freqs_cis: torch.Tensor,
                          rd: int, rotate: bool, fp4_block: int = 32,
-                         dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+                         dtype: torch.dtype = torch.bfloat16,
+                         fp8_round: bool = False) -> torch.Tensor:
     """`V4Compressor.finish_entry` for raw entries ``[n, W]`` (fp32 ``acc / l``)
     of entry ids ``js``: round to ``dtype``, RMSNorm with ``norm_weight``, RoPE the
     last ``rd`` dims at position ``j * ratio``, and on a rotating (indexer) lane
-    Hadamard + fp4. Returns ``[n, W]`` in ``dtype``. Same op order as the module,
-    so with the module's own parameters the two are equal."""
+    Hadamard + fp4 (or block-64 fp8 rounding under ``fp8_round``). Returns
+    ``[n, W]`` in ``dtype``. Same op order as the module, so with the module's
+    own parameters the two are equal."""
     from tnd.models.deepseek_v4_attention import apply_rotary_emb
     h = raw.to(dtype).float()
     h = h * torch.rsqrt(h.square().mean(-1, keepdim=True) + eps)
@@ -915,7 +1008,133 @@ def finish_entries_torch(raw: torch.Tensor, js: torch.Tensor, ratio: int,
         from tnd.kernels.v4_rotate import rotate_activation
         from tnd.models.deepseek_v4_quant import fp4_act_quant
         e = fp4_act_quant(rotate_activation(e), fp4_block)
+    elif fp8_round:
+        from tnd.kernels.v4_fp8_linear import fp8_round_trip
+        e = torch.cat([fp8_round_trip(e[..., :-rd], 64), e[..., -rd:]], dim=-1)
     return e.reshape(raw.shape[0], -1)
+
+
+def _pool_range_torch(m, l, a, kv, sc, ape, lo: int, hi: int, col: slice, ratio: int):
+    """Online-softmax pool of tokens [lo, hi) (column slice ``col``) into (m, l, a)."""
+    for t in range(lo, hi):
+        s_t = sc[t, col] + ape[t % ratio, col]
+        k_t = kv[t, col]
+        m_new = torch.maximum(m, s_t)
+        finite = torch.isfinite(m_new)
+        z = torch.zeros_like(m_new)
+        alpha = torch.where(finite, torch.exp(torch.where(finite, m - m_new, m_new)), z)
+        w = torch.where(finite, torch.exp(torch.where(finite, s_t - m_new, m_new)), z)
+        l = l * alpha + w
+        a = a * alpha + k_t * w
+        m = m_new
+    return m, l, a
+
+
+def compressor_prefill_torch(comp, layer_row: int, block_table: torch.Tensor,
+                             kv: torch.Tensor, score: torch.Tensor, ape: torch.Tensor,
+                             norm_weight: torch.Tensor, eps: float, freqs_cis: torch.Tensor,
+                             rd: int, rotate: bool, lengths: torch.Tensor | None,
+                             fp4_block: int = 32, fp8_round: bool = False,
+                             ring_block_table: torch.Tensor | None = None):
+    """Torch twin of `compressor_prefill` (CPU oracle): pools and finishes every
+    complete window, stores each sequence's complete entries at ``block_table``,
+    and seeds interior per-block and open-window accumulators at ``ring_block_table``
+    (or `ring_table_for(comp, block_table)` when None)."""
+    from tnd.kernels.v4_compress import compress_prefill
+    B, S, cw = kv.shape
+    W, ratio, bs, coff = comp.width, comp.ratio, comp.block_size, comp.coff
+    if cw != coff * W:
+        raise ValueError(f"kv is {cw} wide, expected coff({coff}) * width({W})")
+    J = S // ratio
+    dev = kv.device
+    bt = block_table if block_table.dim() == 2 else block_table.unsqueeze(0)
+    if bt.shape[0] != B:
+        raise ValueError(f"block table has {bt.shape[0]} rows for {B} sequences")
+    rbt = ring_table_for(comp, bt) if ring_block_table is None else ring_block_table
+    if rbt.dim() == 1:
+        rbt = rbt.unsqueeze(0)
+    if rbt.shape != bt.shape:
+        raise ValueError(f"ring block table is {tuple(rbt.shape)}, expected {tuple(bt.shape)}")
+    lens = ([S] * B if lengths is None
+            else [int(v) for v in torch.as_tensor(lengths).reshape(-1).tolist()])
+    kv_f, sc_f, ape_f = kv.float(), score.float(), ape.float()
+    packed = getattr(comp, "packed", None)
+    do_fp8 = bool(fp8_round) or (packed is not None and packed.format == "fp8_page")
+    out = None
+    if J > 0:
+        pooled, _, _, _ = compress_prefill(kv_f, sc_f, ape_f, ratio, W)
+        js_all = torch.arange(J, device=dev)
+        out_rows = [
+            finish_entries_torch(pooled[b], js_all, ratio, norm_weight, eps, freqs_cis,
+                                 rd, rotate, fp4_block, dtype=torch.bfloat16,
+                                 fp8_round=do_fp8)
+            for b in range(B)
+        ]
+        out = torch.stack(out_rows, dim=0)
+        cols = bt.shape[1]
+        for b in range(B):
+            n_full = lens[b] // ratio
+            if n_full > 0:
+                jb = torch.arange(n_full, device=dev)
+                blks = bt[b, ((jb * ratio) // bs).clamp(max=cols - 1)].long()
+                comp.entries[layer_row, blks, jb % comp.entries_per_block] = out[b, :n_full].to(
+                    comp.entries.dtype)
+                comp._mark_indexer_keyed(blks)
+    cols = bt.shape[1]
+    ring_of = getattr(comp, "ring_of", None)
+    hi_slice = slice((coff - 1) * W, coff * W)
+    lo_slice = slice(0, W)
+    for b in range(B):
+        L = lens[b]
+        n_full = L // ratio
+        cutoff = n_full * ratio
+        last = max(L - 1, 0)
+        col = min(last // bs, cols - 1)
+        dst = int(ring_of[int(bt[b, col])]) if ring_of is not None else int(rbt[b, col])
+        if coff == 2:
+            # Interior per-block seeds strictly inside the prompt (0 < pos < L, pos % bs == 0)
+            for pos in range(bs, L, bs):
+                j = pos // ratio
+                colp = min(pos // bs - 1, cols - 1)
+                blkp = int(rbt[b, colp])
+                mp = torch.full((W,), _NEG_INF, dtype=torch.float32, device=dev)
+                lp = torch.zeros((W,), dtype=torch.float32, device=dev)
+                ap = torch.zeros((W,), dtype=torch.float32, device=dev)
+                mp, lp, ap = _pool_range_torch(mp, lp, ap, kv_f[b], sc_f[b], ape_f,
+                                               pos - ratio, pos, lo_slice, ratio)
+                comp.m[layer_row, blkp, j % 2] = mp
+                comp.l[layer_row, blkp, j % 2] = lp
+                comp.acc[layer_row, blkp, j % 2] = ap
+            # Open window ring n_full % 2: window n_full-1 first half + tail second half
+            m0 = torch.full((W,), _NEG_INF, dtype=torch.float32, device=dev)
+            l0 = torch.zeros((W,), dtype=torch.float32, device=dev)
+            a0 = torch.zeros((W,), dtype=torch.float32, device=dev)
+            m0, l0, a0 = _pool_range_torch(m0, l0, a0, kv_f[b], sc_f[b], ape_f,
+                                           max(cutoff - ratio, 0), cutoff, lo_slice, ratio)
+            m0, l0, a0 = _pool_range_torch(m0, l0, a0, kv_f[b], sc_f[b], ape_f,
+                                           cutoff, L, hi_slice, ratio)
+            comp.m[layer_row, dst, n_full % 2] = m0
+            comp.l[layer_row, dst, n_full % 2] = l0
+            comp.acc[layer_row, dst, n_full % 2] = a0
+            # Open window ring (n_full + 1) % 2: tail first half
+            m1 = torch.full((W,), _NEG_INF, dtype=torch.float32, device=dev)
+            l1 = torch.zeros((W,), dtype=torch.float32, device=dev)
+            a1 = torch.zeros((W,), dtype=torch.float32, device=dev)
+            m1, l1, a1 = _pool_range_torch(m1, l1, a1, kv_f[b], sc_f[b], ape_f,
+                                           cutoff, L, lo_slice, ratio)
+            comp.m[layer_row, dst, (n_full + 1) % 2] = m1
+            comp.l[layer_row, dst, (n_full + 1) % 2] = l1
+            comp.acc[layer_row, dst, (n_full + 1) % 2] = a1
+        else:
+            m0 = torch.full((W,), _NEG_INF, dtype=torch.float32, device=dev)
+            l0 = torch.zeros((W,), dtype=torch.float32, device=dev)
+            a0 = torch.zeros((W,), dtype=torch.float32, device=dev)
+            m0, l0, a0 = _pool_range_torch(m0, l0, a0, kv_f[b], sc_f[b], ape_f,
+                                           cutoff, L, lo_slice, ratio)
+            comp.m[layer_row, dst, 0] = m0
+            comp.l[layer_row, dst, 0] = l0
+            comp.acc[layer_row, dst, 0] = a0
+    return out
 
 
 def compressor_feed_torch(comp, layer_row: int, block_table: torch.Tensor,
@@ -923,7 +1142,8 @@ def compressor_feed_torch(comp, layer_row: int, block_table: torch.Tensor,
                           ape: torch.Tensor, norm_weight: torch.Tensor, eps: float,
                           freqs_cis: torch.Tensor, rd: int, rotate: bool,
                           fp4_block: int = 32, dtype: torch.dtype = torch.bfloat16,
-                          finish=None) -> None:
+                          finish=None, fp8_round: bool = False,
+                          ring_block_table: torch.Tensor | None = None) -> None:
     """The torch twin of `compressor_feed`: the same state machine (above
     `feed_fused_on`), vectorised over the entries and blocks of each segment, on
     any device. It is the CPU reference: it reads ``starts`` / ``lens`` back to the
@@ -932,17 +1152,27 @@ def compressor_feed_torch(comp, layer_row: int, block_table: torch.Tensor,
     ``finish``: the model's finisher ``finish(raw [n, W], freqs [n, 1, rd/2],
     dtype) -> [n, 1, W]`` (`V4Compressor.finish_entry`); None finishes with
     `finish_entries_torch` from ``norm_weight`` / ``eps`` / ``rd`` / ``rotate``.
+    ``ring_block_table``: optional ``[n, cols]`` (or one row) ring row ids; None
+    maps each block through ``comp._ra``.
     """
     bt, starts, lens = _segment_args(block_table, starts, lens)
+    rbt = None
+    if ring_block_table is not None:
+        rbt = ring_block_table if ring_block_table.dim() == 2 else ring_block_table.reshape(1, -1)
+        if rbt.shape != bt.shape:
+            raise ValueError(f"ring block table is {tuple(rbt.shape)}, expected {tuple(bt.shape)}")
     p_list = [int(v) for v in starts.tolist()]
     s_list = [int(v) for v in lens.tolist()]
     if sum(max(v, 0) for v in s_list) > kv.shape[0]:
         raise ValueError(f"segments hold {sum(s_list)} rows, kv has {kv.shape[0]}")
     r = comp.ratio
     if finish is None:
+        packed = getattr(comp, "packed", None)
+        do_fp8 = bool(fp8_round) or (packed is not None and packed.format == "fp8_page")
+
         def fin(raw, js):
             return finish_entries_torch(raw, js, r, norm_weight, eps, freqs_cis, rd,
-                                        rotate, fp4_block, dtype)
+                                        rotate, fp4_block, dtype, fp8_round=do_fp8)
     else:
         def fin(raw, js):
             return finish(raw, freqs_cis[js * r].unsqueeze(1), dtype).reshape(raw.shape[0], -1)
@@ -954,10 +1184,12 @@ def compressor_feed_torch(comp, layer_row: int, block_table: torch.Tensor,
         kv_s = kv[row0:row0 + s].float()
         sc_s = score[row0:row0 + s].float() + ape_f[(torch.arange(s, device=kv.device) + p) % r]
         row0 += s
-        _feed_segment_torch(comp, layer_row, bt[seg], p, s, kv_s, sc_s, fin)
+        _feed_segment_torch(comp, layer_row, bt[seg], p, s, kv_s, sc_s, fin,
+                            rbt_row=None if rbt is None else rbt[seg])
 
 
-def _feed_segment_torch(comp, layer_row, bt_row, p, s, kv, sc, fin) -> None:
+def _feed_segment_torch(comp, layer_row, bt_row, p, s, kv, sc, fin,
+                        rbt_row: torch.Tensor | None = None) -> None:
     """One segment of `compressor_feed_torch`. ``kv`` / ``sc`` ``[s, coff * W]``
     fp32, ``sc`` with ``ape`` added."""
     r, W, bs, coff = comp.ratio, comp.width, comp.block_size, comp.coff
@@ -973,8 +1205,20 @@ def _feed_segment_torch(comp, layer_row, bt_row, p, s, kv, sc, fin) -> None:
         raise IndexError(f"position {end - 1} needs block index {(end - 1) // bs} but the "
                          f"block table row has {cols} entries")
     # (`_ra`: the ring address of a block -- the block itself, or with a
-    # per-request HCA ring the request's bank, `V4PagedCompressor.ring_bind`)
-    prev = comp._ra(btl[min(max(p - 1, 0) // bs, cols - 1)])
+    # per-request HCA ring the request's bank, or with W6 the block's window plane)
+    colp = min(max(p - 1, 0) // bs, cols - 1)
+    if rbt_row is not None:
+        rbtl = rbt_row.reshape(-1).long()
+        prev = rbtl[colp]
+    else:
+        rbtl = None
+        prev = comp._ra(btl[colp])
+    if (overlap and p > 0 and getattr(comp, "plane_of", None) is not None
+            and getattr(comp, "state_faults", None) is not None):
+        src_blk = int(btl[colp])
+        if (getattr(comp, "trash_block", None) is None or src_blk != int(comp.trash_block)):
+            if int(prev) == int(comp.ring_trash):
+                comp.state_faults.add_(1)
     # THE CARRIED STATE, read before anything is written (the block of token p-1 is
     # the first block written whenever p is not block-aligned).
     seeds = {}
@@ -1029,7 +1273,10 @@ def _feed_segment_torch(comp, layer_row, bt_row, p, s, kv, sc, fin) -> None:
     bi = torch.arange(p // bs, (end - 1) // bs + 1, device=dev)
     es = torch.clamp((bi + 1) * bs, max=end)
     ja = es // r
-    blocks = comp._ra(btl[bi.clamp(max=cols - 1)])
+    if rbtl is not None:
+        blocks = rbtl[bi.clamp(max=cols - 1)]
+    else:
+        blocks = comp._ra(btl[bi.clamp(max=cols - 1)])
     ring = [(ja, ja % coff)] + ([(ja + 1, (ja + 1) % 2)] if overlap else [])
     states = [(slot, until(jj, es)) for jj, slot in ring]
     # A per-request ring is one address for the segment's first and last block,

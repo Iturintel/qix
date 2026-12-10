@@ -44,6 +44,12 @@ TND_SERVER_EXPORT AsyncForwardFns make_python_async_bridge(
     int32_t max_blocks_per_seq, int32_t vocab_size = 0,
     pybind11::object mark_cb = pybind11::none());
 
+// Detached async host-tier restore-ahead callbacks:
+//   poll_cb() -> list[int] of completed req_ids (non-blocking)
+//   enqueue_cb(jobs: list[dict]) -> None (non-blocking)
+TND_SERVER_EXPORT HostRestoreFns make_python_host_restore_bridge(
+    pybind11::object poll_cb, pybind11::object enqueue_cb);
+
 }  // namespace server
 }  // namespace tnd
 

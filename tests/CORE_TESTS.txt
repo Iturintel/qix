@@ -95,3 +95,6 @@ tests/test_served_gc.py
 tests/test_v4_ep_decode_step.py
 tests/test_qix_cli.py
 tests/test_qix_settings.py
+tests/test_host_tier_restore_ahead.py
+tests/test_kv_agnostic_selector.py
+tests/test_v4_w6_s3_and_w5_decode.py

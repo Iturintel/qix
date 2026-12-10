@@ -79,6 +79,20 @@ struct EnginePromSnapshot {
   uint64_t kv_host_hits = 0;        // prefix hits the host tier held (restored + refused)
   uint64_t kv_host_evictions = 0;   // host slots taken from an older content (LRU)
   uint64_t kv_host_dropped = 0;     // evicted blocks lost: every host slot was pinned
+  // Window planes (DeepSeek-V4) on the host tier: tnd::HostTierStats' plane counters.
+  uint64_t kv_host_plane_spilled = 0;           // plane copies GPU -> host listed
+  uint64_t kv_host_plane_spill_present = 0;     // left their block, content already on the host
+  uint64_t kv_host_plane_dropped_gate = 0;      // not copied: the spill gate was closed
+  uint64_t kv_host_plane_dropped_bound = 0;     // not copied: past the per-step plane bound
+  uint64_t kv_host_plane_dropped_no_slot = 0;   // not copied: every host plane slot was pinned
+  uint64_t kv_host_plane_live_kept = 0;         // taken from a running reply: not copied
+  uint64_t kv_host_plane_interior_copied = 0;   // interior planes copied to a reuse-first slot
+  uint64_t kv_host_plane_interior_skipped = 0;  // interior planes not copied: only live slots left
+  uint64_t kv_host_plane_slots_retired = 0;     // host plane slots moved to the reuse-first list
+  uint64_t kv_host_plane_evictions = 0;         // host plane slots overwritten
+  uint64_t kv_host_plane_evictions_reuse_first = 0;  // of those, slots of the reuse-first list
+  uint64_t kv_host_plane_restored = 0;          // plane copies host -> GPU listed
+  uint64_t kv_host_plane_restore_failed = 0;    // a hit's end block got no GPU plane
   uint64_t preemptions = 0;
   uint64_t kv_fit_cap_refusals = 0;
   uint64_t kv_stay_drops = 0;

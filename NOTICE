@@ -27,9 +27,7 @@ vLLM
   https://github.com/vllm-project/vllm
   Files: python/tnd/kernels/fused_moe_triton.py (from v0.10.1.1,
   modified), python/tnd/rotary_embedding.py (adapted; upstream version
-  not named), tests/v1/kv_connector/unit/
-  test_mooncake_store_coordinator_dsv4.py (carries vLLM's SPDX header);
-  csrc/quant/fp8_gemm_cutlass.cu (rewritten after
+  not named); csrc/quant/fp8_gemm_cutlass.cu (rewritten after
   csrc/quantization/cutlass_w8a8/scaled_mm_c2x.cuh, v0.6.3)
   License: Apache-2.0. Copyright contributors to the vLLM project.
 

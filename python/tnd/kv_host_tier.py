@@ -116,6 +116,8 @@ import collections
 import logging
 import mmap
 import os
+import queue
+import re
 import sys
 import threading
 import time
@@ -201,7 +203,9 @@ def diag_mark(phase: str, info: str = "") -> None:
         STALL_WATCHDOG.mark(phase, info)
 # A log line of the copy counters every this many steps that copied anything.
 LOG_EVERY_COPY_STEPS = 256
-# Host block slots per host plane slot when the caller does not say (V4 planes).
+# Host block slots per host plane slot: the floor of `host_plane_slots` (V4
+# planes). One conversation with a long prefix needs a plane about this often
+# (115 blocks for a 14.7k-token prefix); it was the only rule before.
 PLANE_EVERY = 32
 # `--kv-host-tier-gib auto` holds at most this many GPU pools of evicted blocks.
 # A bound, not a measured optimum: pinning is paid at start for every byte, and
@@ -485,6 +489,75 @@ def host_slots_for(nbytes: int, bytes_per_slot: int) -> int:
     if bytes_per_slot <= 0:
         raise ValueError(f"bytes per host slot must be > 0, got {bytes_per_slot}")
     return max(0, int(nbytes) // int(bytes_per_slot))
+
+
+# The values the C++ serve loop takes from TND_PLANE_TAIL_BLOCKS
+# (csrc/server/serve_loop.cpp): `strtol(s, &end, 10)` that reads to the end of
+# the string, so leading C whitespace and one sign are accepted and nothing may
+# follow the digits; the value must lie in [0, 2**20].
+_TAIL_BLOCKS_RE = re.compile(r"[ \t\n\v\f\r]*[+-]?[0-9]+")
+_TAIL_BLOCKS_MAX = 1 << 20
+
+
+def serve_loop_tail_blocks(raw) -> int | None:
+    """The tail count the C++ serve loop sets from ``TND_PLANE_TAIL_BLOCKS``
+    = ``raw``, or None when it ignores the value (unset, empty, or rejected)."""
+    if raw is None or raw == "" or not _TAIL_BLOCKS_RE.fullmatch(str(raw)):
+        return None
+    n = int(str(raw).lstrip(" \t\n\v\f\r"))
+    return n if 0 <= n <= _TAIL_BLOCKS_MAX else None
+
+
+def plane_tail_blocks(env=None) -> tuple[int | None, str]:
+    """``(n, source)``: the tail planes the C++ serve loop's engine keeps per
+    finished request (``BlockManager::set_plane_tail_blocks``):
+    ``TND_PLANE_TAIL_BLOCKS`` when the serve loop accepts it
+    (`serve_loop_tail_blocks`), else the engine's own default, which
+    ``tnd._paged_core`` exports as ``DEFAULT_PLANE_TAIL_BLOCKS``. ``n`` is None
+    when neither is known (a core build without the export). Only the C++
+    serve loop reads the variable: an in-process engine (`tnd.LLM`) does not,
+    so its caller passes the engine's own ``plane_tail_blocks()`` instead."""
+    env = os.environ if env is None else env
+    n = serve_loop_tail_blocks(env.get("TND_PLANE_TAIL_BLOCKS"))
+    if n is not None:
+        return n, "TND_PLANE_TAIL_BLOCKS"
+    try:
+        from tnd import _paged_core
+        return int(_paged_core.DEFAULT_PLANE_TAIL_BLOCKS), "the engine's default"
+    except (ImportError, AttributeError):
+        return None, "unknown: this engine build does not export its default"
+
+
+def host_plane_slots(conversations: int, tail_blocks: int, host_bytes: int,
+                     per_plane: int, per_block: int) -> tuple[int, int, int]:
+    """``(slots, wanted, bound)``: host plane slots for DeepSeek-V4's window planes.
+
+    The planes a finished conversation's next turn ends its hit at live on the
+    host's live list: the end plane on its deepest cached block and up to
+    ``tail_blocks`` tail planes (``BlockManager::host_spill_plane``). So
+    ``wanted = conversations x (1 + tail_blocks)``. Interior planes take only
+    free or reuse-first slots and are not counted.
+
+    The count never falls below the older rule, `plane_slots_per_blocks`: one
+    plane slot per `PLANE_EVERY` block slots. Few conversations with long
+    prefixes need that one; many conversations need ``wanted``. The larger wins.
+
+    The planes are taken first; the block slots get the rest of ``host_bytes``.
+    ``bound = host_bytes // (per_plane + per_block)`` keeps at least one block
+    slot beside each plane slot: a plane is of use only with the blocks before
+    it. ``slots = max(1, min(max(wanted, per blocks), bound))``."""
+    wanted = max(1, int(conversations)) * (1 + max(0, int(tail_blocks)))
+    bound = host_slots_for(int(host_bytes), int(per_plane) + int(per_block))
+    floor = plane_slots_per_blocks(host_bytes, per_plane, per_block)
+    return max(1, min(max(wanted, floor), bound)), wanted, bound
+
+
+def plane_slots_per_blocks(host_bytes: int, per_plane: int, per_block: int) -> int:
+    """Host plane slots by the older rule: one per `PLANE_EVERY` block slots,
+    when ``host_bytes`` is split in that ratio. 0 when the room holds fewer
+    than `PLANE_EVERY` such blocks."""
+    slots = host_slots_for(int(host_bytes), int(per_block) + int(per_plane) / PLANE_EVERY)
+    return slots // PLANE_EVERY
 
 
 def stage_rows(bytes_per_slot: dict[str, int], pool_bytes: int,
@@ -1732,6 +1805,13 @@ class _Space:
     rslot_gpu: torch.Tensor | None = None             # int64 [cap], restore
     map_tried: bool = False
     restored: int = 0                                 # blocks restored into this space
+    # Detached async restore-ahead state: gather_ev recorded on fwd after spill
+    # gather for reused-GPU-block WAR; in_stage_lock serializes rare mixed
+    # sync+async reuse of the pre-allocated in_stage buffer (0 extra GPU VRAM).
+    gather_ev: object = None
+    in_stage_lock: threading.Lock = field(default_factory=threading.Lock)
+    async_idx_gpu: torch.Tensor | None = None
+    async_rslot_gpu: torch.Tensor | None = None
 
     def bytes_per_slot(self) -> int:
         return sum(t.block_bytes() for t in self.tensors)
@@ -1832,7 +1912,24 @@ class KVHostTier:
                          # Bytes behind the block counts, and the host time of
                          # forced copies (part of host_s): the window log.
                          "spill_bytes": 0, "restore_bytes": 0, "conv_bytes": 0,
-                         "forced_bytes": 0, "forced_s": 0.0}
+                         "forced_bytes": 0, "forced_s": 0.0,
+                         # Detached async restore-ahead telemetry.
+                         "restore_ahead_jobs": 0, "restore_ahead_blocks": 0,
+                         "restore_ahead_planes": 0, "restore_ahead_avg_ms": 0.0,
+                         "restore_ahead_in_flight": 0, "steps_waited_on_restore": 0}
+        # Detached async restore-ahead worker state.
+        self._restore_lock = threading.Lock()
+        self._restore_queue: queue.Queue = queue.Queue()
+        self._restore_in_flight: dict[int, list] = {}
+        self._restore_thread: threading.Thread | None = None
+        self._restore_stream = None
+        self._restore_closed = False
+        self._restore_ahead_done_count = 0
+        self._restore_ahead_total_ms = 0.0
+        self._restore_worker_error: BaseException | None = None
+        self._async_idx_pin: list = []
+        self._async_idx_raw: torch.Tensor | None = None
+        self._async_idx_next = 0
         # The window log (`log_window`): the counters at the last line, and the
         # longest single step and pump since.
         self._win = None
@@ -1922,6 +2019,8 @@ class KVHostTier:
         s.idx_gpu = torch.empty(s.cap, dtype=torch.int64, device=dev)
         s.slot_gpu = [torch.empty(s.cap, dtype=torch.int64, device=dev) for _ in range(2)]
         s.rslot_gpu = torch.empty(s.cap, dtype=torch.int64, device=dev)
+        s.async_idx_gpu = torch.empty(s.cap, dtype=torch.int64, device=dev)
+        s.async_rslot_gpu = torch.empty(s.cap, dtype=torch.int64, device=dev)
         s.out_stage_w = [[word_view(st, s.cap) for st in ring] for ring in s.out_stage]
         s.in_stage_w = [word_view(st, s.cap) for st in s.in_stage]
         logger.info("kv host tier [%s]: %d host slots x %.3f MiB = %.2f GiB reserved, %.2f GiB "
@@ -1994,13 +2093,34 @@ class KVHostTier:
                     f"; {stats['failed']} call(s) failed" if stats["failed"] else "")
         return stats
 
+    def stop_restore_worker(self) -> None:
+        """Stop and join the background restore worker thread and synchronize
+        its stream, leaving spaces and counters intact for exit telemetry."""
+        t = None
+        with self._restore_lock:
+            self._restore_closed = True
+            t = self._restore_thread
+            self._restore_thread = None
+        if t is not None:
+            self._restore_queue.put(None)
+            t.join(timeout=30)
+        if self._restore_stream is not None:
+            self._restore_stream.synchronize()
+            self._restore_stream = None
+
     def close(self) -> None:
-        """Unregister and drop the pinned memory. Waits for the copy streams."""
-        if not self.spaces and not self._idx_pin:
+        """Unregister and drop the pinned memory. Waits for the copy streams
+        and joins the background restore worker thread."""
+        self.stop_restore_worker()
+        if not self.spaces and not self._idx_pin and self._async_idx_raw is None:
             return
         self.spill_stream.synchronize()
         self.restore_stream.synchronize()
         cr = self._gpu.cudart()
+        if self._async_idx_raw is not None:
+            cr.cudaHostUnregister(self._async_idx_raw.data_ptr())
+            self._async_idx_raw = None
+            self._async_idx_pin = []
         if self.spaces:
             self.log_window()           # the last, partial window
             logger.info("kv host tier: closing with %.2f GiB pinned of %.2f GiB reserved; "
@@ -2009,11 +2129,15 @@ class KVHostTier:
                         self.counters["pin_waits"], 1e3 * self.counters["pin_wait_s"])
         for s in self.spaces:
             s.host_dev = None          # views of memory about to be unregistered
+            s.async_idx_gpu = None
+            s.async_rslot_gpu = None
+            s.gather_ev = None
             if s.lazy is not None:
                 s.lazy.close()
             s.host.clear()
-        cr.cudaHostUnregister(self._idx_raw.data_ptr())
-        self._idx_pin = []
+        if self._idx_pin:
+            cr.cudaHostUnregister(self._idx_raw.data_ptr())
+            self._idx_pin = []
         self.spaces = []
 
     # -- facts --
@@ -2102,9 +2226,10 @@ class KVHostTier:
             # A mapped copy may name only registered slots: a kernel that reads
             # an unregistered host address faults. After a failed registration
             # the slots past it are pageable, and that step copies by memcpy.
-            if not s.map_tried and s.lazy.pinned > 0:
-                self._map_space(s)
-            mapped[s.name] = s.host_dev is not None and hwm <= s.lazy.pinned
+            with self._restore_lock:
+                if not s.map_tried and s.lazy.pinned > 0:
+                    self._map_space(s)
+                mapped[s.name] = s.host_dev is not None and hwm <= s.lazy.pinned
         self._read_restore_cost()
         self._read_spill_cost()
         dg = self._diag_begin(lists, mapped) if DIAG else None
@@ -2157,7 +2282,8 @@ class KVHostTier:
     def window_counters(self) -> dict:
         """The counters a window line is the difference of: `counters`, and the
         pin threads' bytes and times summed over the spaces. Host values only."""
-        c = dict(self.counters)
+        with self._restore_lock:
+            c = dict(self.counters)
         lz = [s.lazy.counters for s in self.spaces if s.lazy is not None]
         c["pin_bytes"] = sum(x["registered_bytes"] for x in lz)
         c["pin_fault_s"] = sum(x["fault_s"] for x in lz)
@@ -2216,7 +2342,8 @@ class KVHostTier:
         mapped = bool(mapped) and s.host_dev is not None
         for a in range(0, int(blocks.shape[0]), s.cap):
             # Sample the first chunk of the blocks space for the restore cost.
-            timed = a == 0 and s.name == "blocks" and len(self._cost_pending) < 8
+            with self._restore_lock:
+                timed = a == 0 and s.name == "blocks" and len(self._cost_pending) < 8
             self._restore_chunk(s, slots[a:a + s.cap], blocks[a:a + s.cap], timed=timed,
                                 mapped=mapped)
 
@@ -2396,7 +2523,8 @@ class KVHostTier:
         ok = slots >= 0
         s = self._space_or_raise("blocks")
         n = self._conv_force(s, slots[ok], blocks=fl[ok])
-        ev = self._conv_ev
+        with self._restore_lock:
+            ev = self._conv_ev
         if ev is not None and not ev.query():
             # A copy of one of these blocks may be in flight on the spill
             # stream: the step's KV writes wait for it. A GPU event, no host wait.
@@ -2442,25 +2570,28 @@ class KVHostTier:
         if n == 0:
             return
         hwm = int(slots.max()) + 1
-        if s.lazy is not None and not s.map_tried and s.lazy.pinned > 0:
-            self._map_space(s)
-        mapped = s.host_dev is not None and s.lazy is not None and hwm <= s.lazy.pinned
+        with self._restore_lock:
+            if s.lazy is not None and not s.map_tried and s.lazy.pinned > 0:
+                self._map_space(s)
+            mapped = s.host_dev is not None and s.lazy is not None and hwm <= s.lazy.pinned
         if self.check:
             self._check_chunk(s, "spill", blocks, slots, mapped)
         sp = self.spill_stream
         if self._conv_idx_gpu is None:
-            self._conv_idx_gpu = [torch.empty(s.cap, dtype=torch.int64, device=self.device)
-                                  for _ in range(2)]
+            with torch.inference_mode(False):
+                self._conv_idx_gpu = [torch.empty(s.cap, dtype=torch.int64, device=self.device)
+                                      for _ in range(2)]
         r = s.out_ring
         s.out_ring ^= 1
         stage = s.out_stage[r]
         idx = self._upload_idx(self._conv_idx_gpu[r], blocks, sp)
         sidx = self._upload_idx(s.slot_gpu[r], slots, sp) if mapped else None
         # Write-after-read: an earlier restore may still read one of these slots.
-        m = int(s.last_restore[slots].max())
-        if m >= 0:
-            sp.wait_event(s.restore_ev[m % _EV_RING])
-        with self._gpu.stream(sp):
+        with self._restore_lock:
+            m = int(s.last_restore[slots].max())
+            if m >= 0:
+                sp.wait_event(s.restore_ev[m % _EV_RING])
+        with torch.inference_mode(), self._gpu.stream(sp):
             if self.delay_cycles["spill"]:
                 self._gpu._sleep(self.delay_cycles["spill"])
             for t, st in zip(s.tensors, stage):
@@ -2468,21 +2599,24 @@ class KVHostTier:
             if mapped:
                 for hv, stw in zip(s.host_dev, s.out_stage_w[r]):
                     hv.index_copy_(0, sidx, stw[:n])
-                self.counters["mapped_chunks"] += 1
+                with self._restore_lock:
+                    self.counters["mapped_chunks"] += 1
             else:
                 runs = s.lazy.split(copy_runs(slots))
                 for i0, s0, ln in runs:
                     for h, st in zip(s.host, stage):
                         h[s0:s0 + ln].copy_(st[i0:i0 + ln], non_blocking=True)
-                self.counters["run_copies"] += len(runs) * len(stage)
-        if self._conv_ev is None:
-            self._conv_ev = self._gpu.Event()
-        self._conv_ev.record(sp)
-        tick = s.spill_tick
-        s.spill_tick += 1
-        s.spill_ev[tick % _EV_RING].record(sp)
-        s.out_free[r].record(sp)
-        s.last_spill[slots] = tick
+                with self._restore_lock:
+                    self.counters["run_copies"] += len(runs) * len(stage)
+        conv_ev = self._gpu.Event()
+        conv_ev.record(sp)
+        with self._restore_lock:
+            self._conv_ev = conv_ev
+            tick = s.spill_tick
+            s.spill_tick += 1
+            s.spill_ev[tick % _EV_RING].record(sp)
+            s.out_free[r].record(sp)
+            s.last_spill[slots] = tick
         self.counters["conv_chunks"] += 1
 
     def _map_space(self, s: _Space) -> None:
@@ -2500,16 +2634,17 @@ class KVHostTier:
         views = []
         if not why:
             try:
-                for h in s.host:
-                    rb = (h.numel() * h.element_size()) // max(1, s.host_slots)
-                    w = _word_of(rb)
-                    v = torch.as_tensor(_CudaArray(h.data_ptr(), (s.host_slots, rb // w[0]),
-                                                   w[2]), device=torch.device("cuda", dev))
-                    if (v.dtype != w[1] or v.data_ptr() != h.data_ptr()
-                            or v.device.index != dev):
-                        raise RuntimeError(f"view came back as {v.dtype} on {v.device} at "
-                                           f"{v.data_ptr():#x}")
-                    views.append(v)
+                with torch.inference_mode(False):
+                    for h in s.host:
+                        rb = (h.numel() * h.element_size()) // max(1, s.host_slots)
+                        w = _word_of(rb)
+                        v = torch.as_tensor(_CudaArray(h.data_ptr(), (s.host_slots, rb // w[0]),
+                                                       w[2]), device=torch.device("cuda", dev))
+                        if (v.dtype != w[1] or v.data_ptr() != h.data_ptr()
+                                or v.device.index != dev):
+                            raise RuntimeError(f"view came back as {v.dtype} on {v.device} at "
+                                               f"{v.data_ptr():#x}")
+                        views.append(v)
             except Exception as e:  # noqa: BLE001 - fall back to memcpy runs
                 why = f"the CUDA view failed ({e})"
         if why:
@@ -2538,15 +2673,17 @@ class KVHostTier:
         n = int(ids.shape[0])
         ent = self._idx_pin[self._idx_next]
         if ent[2] is not None and not ent[2].query():
-            buf = torch.empty(self.idx_cap, dtype=torch.int64,
-                              pin_memory=self._gpu is torch.cuda)
+            with torch.inference_mode(False):
+                buf = torch.empty(self.idx_cap, dtype=torch.int64,
+                                  pin_memory=self._gpu is torch.cuda)
             ent = [buf.numpy(), buf, None]
             self._idx_pin.insert(self._idx_next, ent)
-            self.counters["idx_grows"] += 1
+            with self._restore_lock:
+                self.counters["idx_grows"] += 1
         self._idx_next = (self._idx_next + 1) % len(self._idx_pin)
         np.copyto(ent[0][:n], ids, casting="unsafe")
         dst = dst_buf[:n]
-        with self._gpu.stream(stream):
+        with torch.inference_mode(), self._gpu.stream(stream):
             dst.copy_(ent[1][:n], non_blocking=True)
         if ent[2] is None:
             ent[2] = self._gpu.Event()
@@ -2570,17 +2707,20 @@ class KVHostTier:
         # gather overwrites it (and, mapped, before its slot list is rewritten).
         fwd.wait_event(s.out_free[r])
         sidx = self._upload_idx(s.slot_gpu[r], slots, fwd) if mapped else None
-        for t, st in zip(s.tensors, stage):
-            torch.index_select(t.blocks_view(), 0, idx, out=st[:n])
+        with torch.inference_mode():
+            for t, st in zip(s.tensors, stage):
+                torch.index_select(t.blocks_view(), 0, idx, out=st[:n])
         gathered = self._gpu.Event()
         gathered.record(fwd)
         sp = self.spill_stream
         sp.wait_event(gathered)
         # Write-after-read: an earlier restore may still read one of these slots.
-        m = int(s.last_restore[slots].max())
-        if m >= 0:
-            sp.wait_event(s.restore_ev[m % _EV_RING])
-        with self._gpu.stream(sp):
+        with self._restore_lock:
+            s.gather_ev = gathered
+            m = int(s.last_restore[slots].max())
+            if m >= 0:
+                sp.wait_event(s.restore_ev[m % _EV_RING])
+        with torch.inference_mode(), self._gpu.stream(sp):
             if self.delay_cycles["spill"]:
                 self._gpu._sleep(self.delay_cycles["spill"])
             if timed:
@@ -2591,22 +2731,25 @@ class KVHostTier:
                 # the host slots, however scattered the slots are.
                 for hv, stw in zip(s.host_dev, s.out_stage_w[r]):
                     hv.index_copy_(0, sidx, stw[:n])
-                self.counters["mapped_chunks"] += 1
+                with self._restore_lock:
+                    self.counters["mapped_chunks"] += 1
             else:
                 runs = s.lazy.split(copy_runs(slots))
                 for i0, s0, ln in runs:
                     for h, st in zip(s.host, stage):
                         h[s0:s0 + ln].copy_(st[i0:i0 + ln], non_blocking=True)
-                self.counters["run_copies"] += len(runs) * len(stage)
+                with self._restore_lock:
+                    self.counters["run_copies"] += len(runs) * len(stage)
             if timed:
                 t_b = self._gpu.Event(enable_timing=True)
                 t_b.record(sp)
                 self._spill_cost_pending.append((t_a, t_b, n))
-        tick = s.spill_tick
-        s.spill_tick += 1
-        s.spill_ev[tick % _EV_RING].record(sp)
-        s.out_free[r].record(sp)
-        s.last_spill[slots] = tick
+        with self._restore_lock:
+            tick = s.spill_tick
+            s.spill_tick += 1
+            s.spill_ev[tick % _EV_RING].record(sp)
+            s.out_free[r].record(sp)
+            s.last_spill[slots] = tick
         self.counters["spilled"] += n
         self.counters["spill_bytes"] += n * s.slot_bytes
         self.counters["spill_chunks"] += 1
@@ -2628,8 +2771,11 @@ class KVHostTier:
     def _read_restore_cost(self) -> None:
         """Fold finished restore samples into `restore_cost_us` (event queries,
         no wait) and push the value to `cost_sink` when it moved."""
-        while self._cost_pending and self._cost_pending[0][1].query():
-            a, b, n, share = self._cost_pending.pop(0)
+        ready = []
+        with self._restore_lock:
+            while self._cost_pending and self._cost_pending[0][1].query():
+                ready.append(self._cost_pending.pop(0))
+        for a, b, n, share in ready:
             us = 1e3 * a.elapsed_time(b) / max(1, n)
             self.restore_cost_samples += 1
             k = min(self.restore_cost_samples, 16)
@@ -2721,50 +2867,301 @@ class KVHostTier:
             self._check_chunk(s, "restore", blocks, slots, mapped)
         fwd = self._gpu.current_stream(self.device)
         rs = self.restore_stream
-        # Read-after-write: a spill into one of these slots may still be in flight.
-        m = int(s.last_spill[slots].max())
-        if m >= 0:
-            rs.wait_event(s.spill_ev[m % _EV_RING])
-        # The forward stream's scatter of the previous chunk reads in_stage.
-        rs.wait_event(s.in_free)
-        with self._gpu.stream(rs):
-            if self.delay_cycles["restore"]:
-                self._gpu._sleep(self.delay_cycles["restore"])
-            sidx = self._upload_idx(s.rslot_gpu, slots, rs) if mapped else None
-            if timed:
-                t_a = self._gpu.Event(enable_timing=True)
-                t_a.record(rs)
-            if mapped:
-                # One gather per pool tensor: the host slots straight into the
-                # GPU staging rows, however scattered the slots are.
-                for hv, stw in zip(s.host_dev, s.in_stage_w):
-                    torch.index_select(hv, 0, sidx, out=stw[:n])
-                self.counters["mapped_chunks"] += 1
-            else:
-                runs = s.lazy.split(copy_runs(slots))
-                for i0, s0, ln in runs:
-                    for h, st in zip(s.host, s.in_stage):
-                        st[i0:i0 + ln].copy_(h[s0:s0 + ln], non_blocking=True)
-                self.counters["run_copies"] += len(runs) * len(s.in_stage)
-            if timed:
-                t_b = self._gpu.Event(enable_timing=True)
-                t_b.record(rs)
-                share = s.lazy.huge_share(slots) if s.lazy is not None else 0.0
-                self._cost_pending.append((t_a, t_b, n, share))
-        tick = s.restore_tick
-        s.restore_tick += 1
-        ev = s.restore_ev[tick % _EV_RING]
-        ev.record(rs)
-        s.last_restore[slots] = tick
-        idx = self._upload_idx(s.idx_gpu, blocks, fwd)
-        fwd.wait_event(ev)
-        for t, st in zip(s.tensors, s.in_stage):
-            t.blocks_view().index_copy_(0, idx, st[:n])
-        s.in_free.record(fwd)
-        s.restored += n
-        self.counters["restored"] += n
-        self.counters["restore_bytes"] += n * s.slot_bytes
-        self.counters["restore_chunks"] += 1
+        with s.in_stage_lock:
+            # Read-after-write: a spill into one of these slots may still be in flight.
+            with self._restore_lock:
+                m = int(s.last_spill[slots].max())
+                if m >= 0:
+                    rs.wait_event(s.spill_ev[m % _EV_RING])
+            # The previous scatter (forward or detached restore) reads in_stage.
+            rs.wait_event(s.in_free)
+            with torch.inference_mode(), self._gpu.stream(rs):
+                if self.delay_cycles["restore"]:
+                    self._gpu._sleep(self.delay_cycles["restore"])
+                sidx = self._upload_idx(s.rslot_gpu, slots, rs) if mapped else None
+                if timed:
+                    t_a = self._gpu.Event(enable_timing=True)
+                    t_a.record(rs)
+                if mapped:
+                    # One gather per pool tensor: the host slots straight into the
+                    # GPU staging rows, however scattered the slots are.
+                    for hv, stw in zip(s.host_dev, s.in_stage_w):
+                        torch.index_select(hv, 0, sidx, out=stw[:n])
+                    with self._restore_lock:
+                        self.counters["mapped_chunks"] += 1
+                else:
+                    runs = s.lazy.split(copy_runs(slots)) if s.lazy is not None else copy_runs(slots)
+                    for i0, s0, ln in runs:
+                        for h, st in zip(s.host, s.in_stage):
+                            st[i0:i0 + ln].copy_(h[s0:s0 + ln], non_blocking=True)
+                    with self._restore_lock:
+                        self.counters["run_copies"] += len(runs) * len(s.in_stage)
+                if timed:
+                    t_b = self._gpu.Event(enable_timing=True)
+                    t_b.record(rs)
+                    share = s.lazy.huge_share(slots) if s.lazy is not None else 0.0
+                    with self._restore_lock:
+                        self._cost_pending.append((t_a, t_b, n, share))
+            with self._restore_lock:
+                tick = s.restore_tick
+                s.restore_tick += 1
+                ev = s.restore_ev[tick % _EV_RING]
+                ev.record(rs)
+                s.last_restore[slots] = tick
+            idx = self._upload_idx(s.idx_gpu, blocks, fwd)
+            fwd.wait_event(ev)
+            with torch.inference_mode():
+                for t, st in zip(s.tensors, s.in_stage):
+                    t.blocks_view().index_copy_(0, idx, st[:n])
+            s.in_free.record(fwd)
+        with self._restore_lock:
+            s.restored += n
+            self.counters["restored"] += n
+            self.counters["restore_bytes"] += n * s.slot_bytes
+            self.counters["restore_chunks"] += 1
+
+    # -- detached async restore-ahead --
+    def start_restore_worker(self) -> None:
+        """Start the background restore worker thread if not already running."""
+        with self._restore_lock:
+            if self._restore_closed or self._restore_thread is not None:
+                return
+            t = threading.Thread(
+                target=self._restore_worker_loop, name="tnd-kv-restore", daemon=True)
+            self._restore_thread = t
+            t.start()
+
+    def enqueue_restore(self, req_id: int, restore_slots, restore_blocks,
+                        restore_plane_slots=(), restore_planes=(),
+                        prereq: dict | None = None) -> None:
+        """Queue one detached host-tier restore job for the background worker
+        and return immediately without waiting on any GPU stream.
+
+        ``prereq`` carries spills emitted in a 0-scheduled-row step; those run
+        first so spill-before-restore ordering holds on reused GPU blocks."""
+        if self._restore_closed:
+            raise RuntimeError("kv host tier is closed")
+        self.start_restore_worker()
+        if prereq:
+            self.run_step(prereq)
+        b_slots = np.array(() if restore_slots is None else restore_slots, dtype=np.int64).reshape(-1)
+        b_blocks = np.array(() if restore_blocks is None else restore_blocks, dtype=np.int64).reshape(-1)
+        p_slots = np.array(() if restore_plane_slots is None else restore_plane_slots, dtype=np.int64).reshape(-1)
+        p_blocks = np.array(() if restore_planes is None else restore_planes, dtype=np.int64).reshape(-1)
+        if b_slots.shape != b_blocks.shape:
+            raise ValueError(f"enqueue_restore: {b_slots.shape[0]} block slots but "
+                             f"{b_blocks.shape[0]} blocks")
+        if p_slots.shape != p_blocks.shape:
+            raise ValueError(f"enqueue_restore: {p_slots.shape[0]} plane slots but "
+                             f"{p_blocks.shape[0]} planes")
+        if b_slots.size > 0 and self._conv_slot_q is not None:
+            self._conv_force(self._space_or_raise("blocks"), b_slots)
+        t0 = time.perf_counter()
+        rid = int(req_id)
+        with self._restore_lock:
+            if self._restore_closed:
+                raise RuntimeError("kv host tier is closed")
+            gather_evs = {s.name: s.gather_ev for s in self.spaces if s.gather_ev is not None}
+            conv_ev = self._conv_ev
+            self._restore_in_flight[rid] = [None, int(b_slots.size), int(p_slots.size), t0]
+            self.counters["restore_ahead_jobs"] += 1
+            self.counters["restore_ahead_in_flight"] = len(self._restore_in_flight)
+        self._restore_queue.put((rid, b_slots, b_blocks, p_slots, p_blocks, gather_evs, conv_ev, t0))
+
+    def poll_completed_restores(self) -> list[int]:
+        """Non-blocking poll of all in-flight detached restores via event.query().
+        Returns completed req_ids and updates restore-ahead telemetry."""
+        done: list[int] = []
+        now = time.perf_counter()
+        with self._restore_lock:
+            if self._restore_worker_error is not None:
+                err, self._restore_worker_error = self._restore_worker_error, None
+                raise err
+            if not self._restore_in_flight:
+                return []
+            for rid, ent in list(self._restore_in_flight.items()):
+                ev = ent[0]
+                if ev is not None and ev.query():
+                    done.append(rid)
+                    self._restore_in_flight.pop(rid, None)
+                    dt_ms = 1e3 * (now - ent[3])
+                    self._restore_ahead_done_count += 1
+                    self._restore_ahead_total_ms += dt_ms
+                    self.counters["restore_ahead_avg_ms"] = (
+                        self._restore_ahead_total_ms / self._restore_ahead_done_count)
+            self.counters["restore_ahead_in_flight"] = len(self._restore_in_flight)
+        if done:
+            self._read_restore_cost()
+        return done
+
+    def _ensure_async_restore_resources(self) -> None:
+        """Lazily initialize the worker thread's CUDA context, dedicated stream,
+        and private pinned index ring (worker thread only; reuses pre-allocated
+        GPU staging buffers so zero GPU VRAM is allocated during serving)."""
+        if self._restore_stream is None:
+            if self._gpu is torch.cuda and self.device.type == "cuda":
+                dev_idx = (self.device.index if self.device.index is not None
+                           else torch.cuda.current_device())
+                torch.cuda.set_device(dev_idx)
+                lib = _cudart_ctypes()
+                if lib is not None:
+                    import ctypes
+                    mode = ctypes.c_int(2)  # cudaStreamCaptureModeRelaxed
+                    lib.cudaThreadExchangeStreamCaptureMode(ctypes.byref(mode))
+            self._restore_stream = self._gpu.Stream(device=self.device)
+        if not self._async_idx_pin:
+            with torch.inference_mode(False):
+                raw = torch.empty(_IDX_RING * self.idx_cap * 8, dtype=torch.uint8)
+            self._gpu.cudart().cudaHostRegister(raw.data_ptr(), raw.numel(), 0)
+            self._async_idx_raw = raw
+            allidx = raw.view(torch.int64).view(_IDX_RING, self.idx_cap)
+            for i in range(_IDX_RING):
+                self._async_idx_pin.append([allidx[i].numpy(), allidx[i], None])
+            self._async_idx_next = 0
+
+    def _upload_async_idx(self, dst_buf: torch.Tensor, ids: np.ndarray, stream) -> torch.Tensor:
+        """Worker-thread private version of `_upload_idx` (no contention with step thread)."""
+        n = int(ids.shape[0])
+        ent = self._async_idx_pin[self._async_idx_next]
+        if ent[2] is not None and not ent[2].query():
+            with torch.inference_mode(False):
+                buf = torch.empty(self.idx_cap, dtype=torch.int64,
+                                  pin_memory=self._gpu is torch.cuda)
+            ent = [buf.numpy(), buf, None]
+            self._async_idx_pin.insert(self._async_idx_next, ent)
+            with self._restore_lock:
+                self.counters["idx_grows"] += 1
+        self._async_idx_next = (self._async_idx_next + 1) % len(self._async_idx_pin)
+        np.copyto(ent[0][:n], ids, casting="unsafe")
+        dst = dst_buf[:n]
+        with torch.inference_mode(), self._gpu.stream(stream):
+            dst.copy_(ent[1][:n], non_blocking=True)
+        if ent[2] is None:
+            ent[2] = self._gpu.Event()
+        ent[2].record(stream)
+        return dst
+
+    def _restore_chunk_async(self, s: _Space, slots: np.ndarray, blocks: np.ndarray,
+                             *, mapped: bool, timed: bool) -> None:
+        """Copy one staging chunk from host slots to reserved GPU blocks/planes
+        entirely on `_restore_stream` without ever waiting on the forward stream."""
+        n = int(blocks.shape[0])
+        if n == 0:
+            return
+        self._check_slots(s, slots)
+        if self.check:
+            self._check_chunk(s, "restore", blocks, slots, mapped)
+        rs = self._restore_stream
+        with s.in_stage_lock:
+            # Read-after-write: wait ONLY for any in-flight spill touching these host slots.
+            with self._restore_lock:
+                m = int(s.last_spill[slots].max())
+                if m >= 0:
+                    rs.wait_event(s.spill_ev[m % _EV_RING])
+            # Wait for any prior scatter reading s.in_stage (no-op when prior user was rs).
+            rs.wait_event(s.in_free)
+            # GPU KV cache tensors are allocated inside torch.inference_mode() on the
+            # main thread, and inference_mode is thread-local: enter inference_mode
+            # here so index_copy_/copy_ on inference tensors succeed on the worker thread.
+            with torch.inference_mode(), self._gpu.stream(rs):
+                if self.delay_cycles["restore"]:
+                    self._gpu._sleep(self.delay_cycles["restore"])
+                sidx = self._upload_async_idx(s.async_rslot_gpu, slots, rs) if mapped else None
+                bidx = self._upload_async_idx(s.async_idx_gpu, blocks, rs)
+                if timed:
+                    t_a = self._gpu.Event(enable_timing=True)
+                    t_a.record(rs)
+                if mapped:
+                    for hv, stw in zip(s.host_dev, s.in_stage_w):
+                        torch.index_select(hv, 0, sidx, out=stw[:n])
+                    with self._restore_lock:
+                        self.counters["mapped_chunks"] += 1
+                else:
+                    runs = s.lazy.split(copy_runs(slots)) if s.lazy is not None else copy_runs(slots)
+                    for i0, s0, ln in runs:
+                        for h, st in zip(s.host, s.in_stage):
+                            st[i0:i0 + ln].copy_(h[s0:s0 + ln], non_blocking=True)
+                    with self._restore_lock:
+                        self.counters["run_copies"] += len(runs) * len(s.in_stage)
+                # Scatter directly into exclusively reserved GPU blocks on _restore_stream.
+                for t, st in zip(s.tensors, s.in_stage):
+                    t.blocks_view().index_copy_(0, bidx, st[:n])
+                if timed:
+                    t_b = self._gpu.Event(enable_timing=True)
+                    t_b.record(rs)
+                    share = s.lazy.huge_share(slots) if s.lazy is not None else 0.0
+                    with self._restore_lock:
+                        self._cost_pending.append((t_a, t_b, n, share))
+            s.in_free.record(rs)
+            with self._restore_lock:
+                tick = s.restore_tick
+                s.restore_tick += 1
+                ev = s.restore_ev[tick % _EV_RING]
+                ev.record(rs)
+                s.last_restore[slots] = tick
+                s.restored += n
+                self.counters["restored"] += n
+                self.counters["restore_bytes"] += n * s.slot_bytes
+                self.counters["restore_chunks"] += 1
+
+    def _restore_worker_loop(self) -> None:
+        while True:
+            item = self._restore_queue.get()
+            if item is None:
+                self._restore_queue.task_done()
+                break
+            rid, b_slots, b_blocks, p_slots, p_blocks, gather_evs, conv_ev, _t0 = item
+            try:
+                self._ensure_async_restore_resources()
+                rs = self._restore_stream
+                for name, slots, blocks in (("blocks", b_slots, b_blocks),
+                                            ("planes", p_slots, p_blocks)):
+                    if slots.size == 0:
+                        continue
+                    s = self._space_or_raise(name)
+                    hwm = int(slots.max()) + 1
+                    if s.lazy is not None:
+                        s.lazy.ensure(hwm)
+                    # Async restore-ahead runs concurrently with active forward compute on
+                    # the GPU's SMs. Prefer hardware Copy Engine DMA (`mapped=False` ->
+                    # cudaMemcpyAsync) over SM-based zero-copy gather (`mapped=True`) so
+                    # background H2D copies do not steal SMs from forward steps. Set
+                    # TND_KV_HOST_RESTORE_AHEAD_CE=0 to force SM-mapped gather for A/B.
+                    use_ce = os.environ.get("TND_KV_HOST_RESTORE_AHEAD_CE", "1").strip().lower() not in (
+                        "0", "off", "false", "no",
+                    )
+                    with self._restore_lock:
+                        if not use_ce and s.lazy is not None and not s.map_tried and s.lazy.pinned > 0:
+                            self._map_space(s)
+                        mapped = (not use_ce and s.host_dev is not None and
+                                  (s.lazy is None or hwm <= s.lazy.pinned))
+                    gev = gather_evs.get(name)
+                    if gev is not None:
+                        rs.wait_event(gev)
+                    # Write-after-read: rotated conversation copies gather on spill_stream.
+                    if name == "blocks" and conv_ev is not None:
+                        rs.wait_event(conv_ev)
+                    for a in range(0, int(slots.shape[0]), s.cap):
+                        with self._restore_lock:
+                            want_time = (a == 0 and name == "blocks" and
+                                         len(self._cost_pending) < 8)
+                        self._restore_chunk_async(
+                            s, slots[a:a + s.cap], blocks[a:a + s.cap],
+                            mapped=mapped, timed=want_time)
+                done_ev = self._gpu.Event()
+                done_ev.record(rs)
+                with self._restore_lock:
+                    ent = self._restore_in_flight.get(rid)
+                    if ent is not None:
+                        ent[0] = done_ev
+                    self.counters["restore_ahead_blocks"] += int(b_slots.size)
+                    self.counters["restore_ahead_planes"] += int(p_slots.size)
+            except BaseException as exc:  # noqa: BLE001 - surface cleanly on poll
+                logger.exception("kv host tier: async restore worker failed for req %d", rid)
+                with self._restore_lock:
+                    self._restore_worker_error = exc
+            finally:
+                self._restore_queue.task_done()
 
     def _check_chunk(self, s: _Space, what: str, blocks: np.ndarray, slots: np.ndarray,
                      mapped: bool) -> None:
@@ -2779,7 +3176,8 @@ class KVHostTier:
             host_slots=s.host_slots, mapped_blocks=live,
             pinned_slots=(s.lazy.pinned if (mapped and s.lazy is not None) else None),
             cap=s.cap)
-        self.counters["checked_chunks"] += 1
+        with self._restore_lock:
+            self.counters["checked_chunks"] += 1
 
     @staticmethod
     def _check_slots(s: _Space, slots: np.ndarray) -> None:
@@ -2965,7 +3363,9 @@ def build_host_tier(kv_cache, *, gib: float | None, max_copy_per_step=None,
                     meminfo: tuple[int, int] | None = None, spec=None,
                     min_pools: float = 0.0, lazy_pin: bool = True,
                     share: int = 1, session_tokens: int | None = None,
-                    pin_policy: str = "start") -> KVHostTier | None:
+                    pin_policy: str = "start", plane_conversations: int | None = None,
+                    plane_conversations_why: str = "",
+                    tail_blocks: int | None = None) -> KVHostTier | None:
     """Size and build the tier for ``kv_cache``, or None when the size is 0.
     ``gib``: `parse_host_tier_gib` output (None = auto). ``min_pools``: None as
     well when the resolved size holds fewer than this many GPU pools of blocks
@@ -2980,7 +3380,16 @@ def build_host_tier(kv_cache, *, gib: float | None, max_copy_per_step=None,
     cannot, so the tier stops growing once those sessions fit and its LRU drops
     dead sessions instead of pinning more RAM. None: no session bound.
     ``pin_policy``: one of `PIN_POLICIES`; "start" (every slot pinned here, before
-    the server reports ready) is the default since 2026-11-24."""
+    the server reports ready) is the default since 2026-11-24.
+
+    Window planes (DeepSeek-V4): ``plane_slots`` given is used as is. Otherwise
+    `host_plane_slots` sizes them from ``plane_conversations`` (the
+    conversations the tier is expected to hold; ``plane_conversations_why``
+    says where the count came from, for the log line) and ``tail_blocks``
+    (None: `plane_tail_blocks`, the C++ serve loop's value; an in-process
+    engine passes its own). With no conversation count, the GPU's window plane
+    count stands in for it. The plane slots come out of the host room first;
+    the block slots get the rest."""
     if gib is not None and gib == 0:
         return None
     total, avail = host_memory(meminfo)
@@ -2989,22 +3398,43 @@ def build_host_tier(kv_cache, *, gib: float | None, max_copy_per_step=None,
     check_against_spec(spaces, spec, int(getattr(kv_cache, "block_size", 0) or 0))
     # The GPU pool as reserved (a growable pool maps fewer blocks at first).
     gpu_blocks = int(spaces["blocks"][0].blocks_view().shape[0])
+    per_plane = sum(t.block_bytes() for t in spaces.get("planes", []))
+    # Window planes: the plane slots the tier wants before the host budget
+    # bounds them (`host_plane_slots`).
+    want_planes, conv, conv_why, tail_why = 0, 0, "", ""
+    if per_plane and plane_slots is not None:
+        want_planes = int(plane_slots)
+    elif per_plane:
+        conv, conv_why = plane_conversations, plane_conversations_why
+        if conv is None or int(conv) <= 0:
+            conv = int(spaces["planes"][0].blocks_view().shape[0])
+            conv_why = "the GPU's window planes; no conversation count was given"
+        conv = max(1, int(conv))
+        tail_why = "given by the caller"
+        if tail_blocks is None:
+            tail_blocks, tail_why = plane_tail_blocks()
+        if tail_blocks is None:
+            tail_blocks, tail_why = 0, tail_why + "; end planes only"
+        want_planes = conv * (1 + int(tail_blocks))
+    # The bytes an auto size aims at: blocks (at most AUTO_POOL_MULTIPLE GPU
+    # pools, fewer when the sessions need fewer) plus the planes it wants. The
+    # auto cap bounds the blocks; the planes come on top of it.
+    block_target = AUTO_POOL_MULTIPLE * gpu_blocks * per_block
+    plane_target = want_planes * per_plane
     nbytes = resolve_host_tier_bytes(gib, mem_total=total, mem_available=avail,
-                                     auto_cap=AUTO_POOL_MULTIPLE * gpu_blocks * per_block,
-                                     share=share)
+                                     auto_cap=block_target + plane_target, share=share)
     if min_pools and nbytes < min_pools * gpu_blocks * per_block:
         logger.info("kv host tier off: %.1f GiB of host room holds under %g GPU pool(s) "
                     "(%.1f GiB each)", nbytes / GIB, min_pools, gpu_blocks * per_block / GIB)
         return None
-    per_plane = sum(t.block_bytes() for t in spaces.get("planes", []))
     if gib is None and session_tokens is not None:
         bs = max(1, int(getattr(kv_cache, "block_size", 0) or 1))
         need_blocks = session_overflow_blocks(session_tokens, gpu_blocks, bs)
-        need = int(need_blocks * (per_block + per_plane / PLANE_EVERY))
-        if need <= 0:
+        if need_blocks <= 0:
             logger.info("kv host tier off: the sessions' %d tokens fit the %d-token GPU pool",
                         int(session_tokens), gpu_blocks * bs)
             return None
+        need = int(need_blocks * per_block + plane_target)
         if need < nbytes:
             logger.info("kv host tier: sized from sessions, not from free RAM: %d session tokens "
                         "- %d GPU pool tokens = %d blocks = %.1f GiB (host room %.1f GiB)",
@@ -3012,11 +3442,22 @@ def build_host_tier(kv_cache, *, gib: float | None, max_copy_per_step=None,
                         nbytes / GIB)
             nbytes = need
     if per_plane and plane_slots is None:
-        # A hit resumes only at a block whose plane came with it (plan §1 rule 4),
-        # so a spilled conversation needs about one plane: 115 blocks for a
-        # 14.7k-token prefix. Budget one plane slot per PLANE_EVERY block slots.
-        slots = host_slots_for(nbytes, per_block + per_plane / PLANE_EVERY)
-        plane_slots = max(1, slots // PLANE_EVERY)
+        # A hit resumes only at a block whose plane is on the GPU or the host.
+        # The engine keeps end and tail planes on the host's live list
+        # (BlockManager::host_spill_plane): one group of 1 + tail planes per
+        # conversation. The planes are taken first, never scaled against the
+        # block aim; the block slots get the rest of the room. The
+        # per-conversation count is UNMEASURED as a host value: no served run
+        # has compared plane slot counts yet.
+        plane_slots, _, bound = host_plane_slots(conv, int(tail_blocks), nbytes, per_plane,
+                                                  per_block)
+        logger.info("kv host tier: %d plane slots = max(1, min(max(%d conversations (%s) x (1 + "
+                    "%d tail planes a conversation, %s) = %d, one per %d block slots = %d), bound "
+                    "%d = %.2f GiB of host room // (%d B a plane + %d B a block))); the block "
+                    "slots get the rest; the per-conversation rule is UNMEASURED",
+                    plane_slots, conv, conv_why, int(tail_blocks), tail_why, want_planes,
+                    PLANE_EVERY, plane_slots_per_blocks(nbytes, per_plane, per_block), bound,
+                    nbytes / GIB, per_plane, per_block)
     plane_bytes = per_plane * int(plane_slots or 0)
     slots = host_slots_for(max(0, nbytes - plane_bytes), per_block)
     if slots <= 0:

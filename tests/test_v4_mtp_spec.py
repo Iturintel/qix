@@ -72,8 +72,7 @@ def mtp_model(planes: bool = False):
     finally:
         os.environ.pop("TND_V4_MTP", None)
     if planes:
-        with mock.patch.object(pw, "fused_ring_writers", lambda: ""), \
-                mock.patch.dict(os.environ, {"TND_V4_STATE_PLANES": "1"}):
+        with mock.patch.dict(os.environ, {"TND_V4_STATE_PLANES": "1"}):
             m.set_window_planes(PLANES, STAGES)
         assert m.state_planes, m._state_planes_why
     return m

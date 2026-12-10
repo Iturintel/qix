@@ -255,7 +255,23 @@ struct RequestState {
     // but >=1 in-flight scheduled step still references its KV blocks. Blocks,
     // req_id map entry, and the slot stay live until the last placeholder drains
     // in update_from_output, then the slot retires to FINISHED. Never scheduled.
-    enum Status : uint8_t { WAITING, RUNNING, PREEMPTED, FINISHED, FINISHING };
+    // RESTORING / RESTORING_ABORTED / RESTORED_READY (async host-tier restore-ahead):
+    //   RESTORING: GPU blocks/planes reserved and host slots async-pinned while
+    //     background H2D DMA copies from host RAM; absent from forward batches.
+    //   RESTORING_ABORTED: aborted while RESTORING; keeps blocks/planes/pins until
+    //     complete_restores confirms DMA completion, then frees with 0 leak/UAF.
+    //   RESTORED_READY: DMA completed and hashes committed; promoted ahead of
+    //     waiting_ on the next schedule() with num_computed_tokens intact.
+    enum Status : uint8_t {
+        WAITING,
+        RUNNING,
+        PREEMPTED,
+        FINISHED,
+        FINISHING,
+        RESTORING,
+        RESTORING_ABORTED,
+        RESTORED_READY
+    };
     Status status;
     // Resume target: prompt + output at the request's last preemption, set by
     // SchedulerCore::preempt_lowest_priority; 0 for a request never preempted.
@@ -1988,7 +2004,50 @@ public:
     const RequestState& get_request(uint64_t req_id) const;
     const RequestState& get_request_by_index(int32_t idx) const { return requests_[idx]; }
     int32_t num_running() const { return static_cast<int32_t>(running_.size()); }
-    int32_t num_waiting() const { return waiting_.size(); }
+    int32_t num_waiting() const {
+        return waiting_.size() + static_cast<int32_t>(restored_ready_.size());
+    }
+
+    // Async detached host-tier restore-ahead.
+    // Opt-in on SchedulerCore (ServeLoop turns it on by default when host tier
+    // and host-restore callbacks are active; TND_KV_HOST_RESTORE_AHEAD=0 keeps
+    // legacy synchronous in-step restores bit-for-bit).
+    void set_host_restore_ahead(bool on) { host_restore_ahead_ = on; }
+    bool host_restore_ahead() const { return host_restore_ahead_; }
+    void set_host_restore_caps(int32_t max_restoring_reqs, int32_t max_restoring_blocks) {
+        max_restoring_reqs_ = max_restoring_reqs;
+        max_restoring_blocks_ = max_restoring_blocks;
+    }
+    int32_t max_restoring_reqs() const {
+        return max_restoring_reqs_ > 0 ? max_restoring_reqs_
+                                       : std::max(1, std::min(max_num_seqs_, 8));
+    }
+    int32_t max_restoring_blocks() const {
+        return max_restoring_blocks_ > 0
+                   ? max_restoring_blocks_
+                   : std::max(1, block_mgr_.num_total_blocks() / 4);
+    }
+    // Notify the scheduler that background H2D restores for `req_ids` finished.
+    // Live RESTORING requests commit hashes and move to RESTORED_READY;
+    // RESTORING_ABORTED requests unpin host slots and free all reserved blocks.
+    void complete_restores(const std::vector<int64_t>& req_ids);
+    // Drain newly emitted async restore jobs for the background worker.
+    std::vector<PendingRestoreJob> take_pending_restores() {
+        std::vector<PendingRestoreJob> out;
+        out.swap(pending_restores_);
+        return out;
+    }
+    bool has_pending_restores() const { return !pending_restores_.empty(); }
+    int32_t num_restoring() const {
+        return static_cast<int32_t>(restoring_jobs_.size()) - num_restoring_aborted_;
+    }
+    int32_t num_restoring_inflight() const {
+        return static_cast<int32_t>(restoring_jobs_.size());
+    }
+    int32_t num_restored_ready() const {
+        return static_cast<int32_t>(restored_ready_.size());
+    }
+    int32_t restoring_blocks() const { return restoring_blocks_; }
     // Request priority: preemptions an arriving request of a
     // smaller priority value caused (arrival_preempt_); 0 while every request
     // carries the default priority.
@@ -2084,7 +2143,8 @@ private:
     // with request slots on, a slot is free (schedule()'s can_admit, and
     // waiting_head_admissible).
     bool can_admit_waiting_() const {
-        return !waiting_.empty() && !(request_slots_ && free_slots_.empty());
+        return (!waiting_.empty() || !restored_ready_.empty()) &&
+               !(request_slots_ && free_slots_.empty());
     }
     // The fit cap's refusal: blocks already promised (`others`) plus this
     // request's need overflow the pool. Nothing promised admits anything: a
@@ -2555,6 +2615,25 @@ private:
     int64_t num_owed_after_waits_ = 0;
     // See num_eos_floor_waits().
     int64_t num_eos_floor_waits_ = 0;
+
+    // Async detached host-tier restore-ahead state.
+    struct RestoringEntry {
+        int32_t req_idx = -1;
+        int32_t reserved_blocks = 0;
+        PendingRestoreJob job;
+    };
+    struct RestoredReadyEntry {
+        int32_t req_idx = -1;
+        int32_t reserved_blocks = 0;
+    };
+    bool host_restore_ahead_ = false;
+    int32_t max_restoring_reqs_ = 0;
+    int32_t max_restoring_blocks_ = 0;
+    int32_t restoring_blocks_ = 0;
+    int32_t num_restoring_aborted_ = 0;
+    std::unordered_map<uint64_t, RestoringEntry> restoring_jobs_;
+    std::deque<RestoredReadyEntry> restored_ready_;
+    std::vector<PendingRestoreJob> pending_restores_;
 };
 
 } // namespace tnd

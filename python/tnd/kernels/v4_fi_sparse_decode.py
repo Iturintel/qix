@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import os
 
 import torch
 
@@ -37,8 +38,11 @@ from tnd.kernels import pdl as _pdl
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["supported", "index_table", "decode", "calibrate", "use_fi",
-           "capture_family", "PREFILL_SIDE"]
+__all__ = ["supported", "index_table", "decode", "decode_fp8_page", "calibrate",
+           "calibrate_fp8_page", "use_fi", "use_fi_page", "fi_decode_fp8_page_allowed",
+           "unpack_fp8_page_selected", "_unpack_fp8_page_selected_torch",
+           "reserve_page_scratch", "capture_family", "PREFILL_SIDE",
+           "FI_DECODE_FP8_PAGE_ENV"]
 
 try:
     import triton
@@ -54,9 +58,19 @@ _WS_BYTES = 128 << 20           # vLLM's size for the same workspace
 #: Largest row count FlashInfer is used for, per head count, set by `calibrate`.
 #: Absent: not measured, so not used. Never above the largest size `calibrate` timed.
 _FI_MAX_ROWS: dict[int, int] = {}
+#: Largest row count FlashInfer's selected-entry FP8-page bridge is used for, per head
+#: count, set by `calibrate_fp8_page` (or `calibrate(..., fp8_page=True)`).
+_FI_PAGE_MAX_ROWS: dict[int, int] = {}
+#: Top-k entry count used by `calibrate_fp8_page` per head count (derives family scratch size).
+_FI_PAGE_TOPK: dict[int, int] = {}
+#: A/B override: ``TND_V4_FI_DECODE_FP8_PAGE=0`` keeps `sparse_attn_2src` on FP8-page
+#: decode attention even when `calibrate_fp8_page` measured FlashInfer faster.
+FI_DECODE_FP8_PAGE_ENV = "TND_V4_FI_DECODE_FP8_PAGE"
+_PAGE_TOPK_DEFAULT = 512
 CALIBRATE_ROWS = (1, 16, 64, 128, 256, 512, 1024, 2048)
 _ws: dict = {}                  # (device, stream key) -> (workspace, counter); see `_buffers`
-_retired: list = []             # outgrown counters: a captured graph may still hold one
+_page_scratch: dict = {}        # (device, stream/family key) -> bf16 [rows, 1, D] scratch
+_retired: list = []             # outgrown counters/scratch: a captured graph may still hold one
 #: The graph families that replay on the PREFILL side of a mixed step (the side
 #: stream of `model_runner._forward_overlap`) while the decode side's graphs replay
 #: on the main stream: the prefill graphs under MTP (their MTP block runs this
@@ -92,6 +106,80 @@ def supported(q: torch.Tensor, window, window_size: int = WINDOW) -> bool:
 def use_fi(B: int, H: int) -> bool:
     """FlashInfer for ``B`` rows of ``H`` heads: only up to the measured row count."""
     return 0 < B <= _FI_MAX_ROWS.get(H, 0)
+
+
+def fi_decode_fp8_page_allowed(env=None) -> bool:
+    """``TND_V4_FI_DECODE_FP8_PAGE=0`` keeps `sparse_attn_2src` for FP8-page decode
+    attention; unset or any other value lets `calibrate_fp8_page` decide per row count."""
+    env = os.environ if env is None else env
+    return env.get(FI_DECODE_FP8_PAGE_ENV, "1") != "0"
+
+
+def use_fi_page(B: int, H: int, K: int | None = None, *, device=None, env=None) -> bool:
+    """FlashInfer selected-entry FP8-page decode (`decode_fp8_page`) for ``B`` rows
+    of ``H`` heads: enabled only when `fi_decode_fp8_page_allowed` is True, ``B`` is
+    within the measured winning row count `_FI_PAGE_MAX_ROWS[H]`, and (when ``K`` is
+    given) ``B * K`` fits the calibrated/reserved scratch capacity so eager warm-ups
+    and CUDA-graph captures take the exact same branch."""
+    if not fi_decode_fp8_page_allowed(env):
+        return False
+    max_rows = _FI_PAGE_MAX_ROWS.get(H, 0)
+    if not (0 < B <= max_rows):
+        return False
+    if K is not None and int(K) > 0:
+        need = int(B) * int(K)
+        cap = max_rows * _FI_PAGE_TOPK.get(H, _PAGE_TOPK_DEFAULT)
+        if device is not None:
+            dev = device if isinstance(device, torch.device) else torch.device(device)
+            if dev.type == "cuda" and torch.cuda.is_available():
+                buf = _page_scratch.get(_set_key(dev, True, _FAMILY[0], None))
+                if torch.cuda.is_current_stream_capturing():
+                    if buf is None or buf.shape[0] < need:
+                        return False
+                    return True
+                if buf is not None:
+                    cap = max(cap, int(buf.shape[0]))
+        if need > cap:
+            return False
+    return True
+
+
+def _page_scratch_buf(device, need_rows: int, D: int = 512,
+                      graph: bool | None = None) -> torch.Tensor:
+    """Pre-allocated ``[>= need_rows, 1, D]`` bf16 scratch buffer for
+    `decode_fp8_page`, keyed identically to `_buffers`: one per stream for eager
+    calls and one per graph family for captured calls (`capture_family`). Raises
+    if a CUDA-graph capture needs more rows than were reserved before capture."""
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    on_cuda = dev.type == "cuda" and torch.cuda.is_available()
+    capturing = on_cuda and torch.cuda.is_current_stream_capturing()
+    if graph is None:
+        graph = capturing
+    stream = None if (graph or not on_cuda) else torch.cuda.current_stream(dev).cuda_stream
+    key = _set_key(dev, graph, _FAMILY[0], stream)
+    buf = _page_scratch.get(key)
+    need = max(int(need_rows), 1)
+    if buf is None or buf.shape[0] < need or buf.shape[-1] != int(D):
+        if capturing:
+            raise RuntimeError(
+                f"FlashInfer FP8-page decode scratch ({need} x {D}) must exist before "
+                f"a CUDA graph capture (reserve via calibrate_fp8_page or reserve_page_scratch)")
+        if buf is not None:
+            _retired.append(buf)
+        buf = torch.empty((need, 1, int(D)), dtype=torch.bfloat16, device=dev)
+        _page_scratch[key] = buf
+    return buf
+
+
+def reserve_page_scratch(device, max_entries: int, D: int = 512, family=None) -> torch.Tensor:
+    """Pre-allocate the captured FP8-page scratch buffer for ``family`` (None: shared
+    decode family) on ``device`` to hold at least ``max_entries`` rows of width ``D``."""
+    prev = _FAMILY[0]
+    _FAMILY[0] = family
+    try:
+        return _page_scratch_buf(device, max_entries, D=D, graph=True)
+    finally:
+        _FAMILY[0] = prev
 
 
 def _set_key(device, graph: bool, family=None, stream=None):
@@ -171,16 +259,21 @@ def capture_family(family, device=None):
 def _reserve(family, device=None) -> None:
     """``family``'s captured set, for every head count the kernel is used for, sized
     as `calibrate` sizes the shared one. Logs its size once."""
-    heads = [h for h, n in _FI_MAX_ROWS.items() if n > 0]
+    heads = sorted({h for h, n in _FI_MAX_ROWS.items() if n > 0}
+                   | {h for h, n in _FI_PAGE_MAX_ROWS.items() if n > 0})
     if not heads or not torch.cuda.is_available():
         return
     dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
     fresh = _set_key(dev, True, family) not in _ws
+    page_need = max((n * _FI_PAGE_TOPK.get(h, _PAGE_TOPK_DEFAULT)
+                     for h, n in _FI_PAGE_MAX_ROWS.items() if n > 0), default=0)
     prev = _FAMILY[0]
     _FAMILY[0] = family
     try:
         for h in heads:
             _buffers(dev, max(CALIBRATE_ROWS), h, graph=True)
+        if page_need > 0:
+            _page_scratch_buf(dev, page_need, 512, graph=True)
     finally:
         _FAMILY[0] = prev
     if fresh:
@@ -201,11 +294,14 @@ if _HAS_TRITON:
     @triton.jit(do_not_specialize=["K2", "stride_e", "stride_t"])
     def _table_kernel(w_ptr, e_ptr, tab_ptr, lens_ptr, sl_ptr, K2,
                       stride_w, stride_e, stride_t,
-                      W: tl.constexpr, HAS2: tl.constexpr, BLOCK2: tl.constexpr, PDL: tl.constexpr = False):
+                      W: tl.constexpr, HAS2: tl.constexpr, BLOCK2: tl.constexpr,
+                      PDL: tl.constexpr = False, REMAP: tl.constexpr = False):
         """One program per row: the window list (left-packed, -1 tail) to columns
         0..W-1 with -1 replaced by row 0, its count to ``seq_lens`` (at least 1:
         the kernel needs one window row); the compressed ids left-packed after it,
-        the tail filled with row 0, and ``W + count`` to ``lens``."""
+        the tail filled with row 0, and ``W + count`` to ``lens``. With ``REMAP``
+        True, valid entry column ``j`` of row ``b`` stores compact id ``b * K2 + j``
+        matching `unpack_fp8_page_selected`'s ``[B * K2, 1, D]`` scratch layout."""
         if PDL:            # before any load or store (`tnd.kernels.pdl`)
             gdc_wait()
         b = tl.program_id(0)
@@ -221,15 +317,192 @@ if _HAS_TRITON:
             n2 = tl.sum(v.to(tl.int32), axis=0)
             dst = tl.cumsum(v.to(tl.int32), axis=0) - 1
             tl.store(tab_ptr + b * stride_t + W + j, 0, mask=(j >= n2) & (j < K2))
-            tl.store(tab_ptr + b * stride_t + W + dst, e, mask=v)
+            val = (b * K2 + j).to(tl.int32) if REMAP else e
+            tl.store(tab_ptr + b * stride_t + W + dst, val, mask=v)
         tl.store(lens_ptr + b, W + n2)
 
+    # Selected-entry FP8-page unpack into contiguous bf16 scratch [B * K, 1, D].
+    # Every step- or layer-varying argument (`pages_ptr` for 584-byte single-row HCA
+    # pages whose odd layers are 8-byte aligned, `ids_ptr`, `out_ptr`, `B`, `K`,
+    # `N_ENT`, `stride_p`, `stride_ib`) is unspecialised so served steps compile zero
+    # new variants.
+    @triton.jit(do_not_specialize=["pages_ptr", "ids_ptr", "out_ptr", "B", "K", "N_ENT",
+                                   "stride_p", "stride_ib"])
+    def _unpack_fp8_page_selected_kernel(
+        pages_ptr, ids_ptr, out_ptr,
+        B, K, N_ENT, stride_p, stride_ib,
+        P: tl.constexpr, D: tl.constexpr, RD: tl.constexpr, SB: tl.constexpr,
+        ROWB: tl.constexpr, SROW: tl.constexpr,
+        ROWS: tl.constexpr = 4, PDL: tl.constexpr = False,
+    ):
+        """``ROWS`` selected entries per program (``rr = pid * ROWS + [0..ROWS)``):
+        dequantise row ``idx % P`` of page ``idx // P`` into ``out_ptr[rr, :]`` in
+        bf16, matching `tnd.kv_storage.fp8_page_unpack_rows` bit for bit (including
+        -0.0 sign and subnormal E8M0 scale byte 0). Invalid ids (``< 0`` or
+        ``>= N_ENT``) write a zero row.
 
-def index_table(widx: torch.Tensor, eidx: torch.Tensor | None):
+        Loads one scale byte per ``SB``-lane group (8 bytes/row at D=512, SB=64)
+        and broadcasts in registers rather than per-lane ``offs // SB`` loads,
+        cutting B300 SM103 unpack latency at B=128, K=512 from 45.4 us (2.32 TB/s)
+        to 18.5 us (5.70 TB/s) with ``ROWS=4, num_warps=2``."""
+        if PDL:
+            gdc_wait()
+        pid = tl.program_id(0).to(tl.int64)
+        total = B * K
+        rr = pid * ROWS + tl.arange(0, ROWS)
+        in_rng = rr < total
+        b = rr // K
+        k = rr % K
+        src = tl.load(ids_ptr + b * stride_ib + k, mask=in_rng, other=-1).to(tl.int64)
+        ok = in_rng & (src >= 0) & (src < N_ENT)
+        safe = tl.where(ok, src, 0)
+        pbase = pages_ptr + (safe // P) * stride_p
+        r = safe % P
+        prow = pbase + r * ROWB
+        offs = tl.arange(0, D)
+        is_pay = offs < (D - RD)
+        pv = tl.load(prow[:, None] + offs[None, :],
+                     mask=ok[:, None] & is_pay[None, :], other=0)
+        pv = pv.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        if (SB & (SB - 1)) == 0 and D % SB == 0:
+            g = tl.arange(0, D // SB)
+            se = tl.load(pbase[:, None] + P * ROWB + r[:, None] * SROW + g[None, :],
+                         mask=ok[:, None] & (g < (D - RD) // SB)[None, :], other=127)
+            se_i = se.to(tl.int32)
+            sc = tl.where(se_i == 0, 1 << 22, se_i << 23).to(tl.float32, bitcast=True)
+            sc = tl.reshape(tl.broadcast_to(sc[:, :, None], (ROWS, D // SB, SB)), (ROWS, D))
+        else:
+            se = tl.load(pbase[:, None] + P * ROWB + r[:, None] * SROW + (offs // SB)[None, :],
+                         mask=ok[:, None] & is_pay[None, :], other=127)
+            se_i = se.to(tl.int32)
+            sc = tl.where(se_i == 0, 1 << 22, se_i << 23).to(tl.float32, bitcast=True)
+        pay_v = (pv * sc).to(tl.bfloat16)
+        rpp = (prow + (D - RD)).to(tl.pointer_type(tl.bfloat16))
+        rv = tl.load(rpp[:, None] + (offs - (D - RD))[None, :],
+                     mask=ok[:, None] & (offs >= (D - RD))[None, :], other=0.0)
+        v = tl.where(ok[:, None], tl.where(is_pay[None, :], pay_v, rv), 0.0)
+        tl.store(out_ptr + rr[:, None] * D + offs[None, :],
+                 v.to(tl.bfloat16), mask=in_rng[:, None])
+
+
+def _unpack_fp8_page_selected_torch(pages: torch.Tensor, ids: torch.Tensor, P: int,
+                                    D: int = 512, rope: int = 64,
+                                    out: torch.Tensor | None = None) -> torch.Tensor:
+    """CPU / torch twin of `unpack_fp8_page_selected`: unpacks ONLY the ``B * K``
+    selected rows of ``pages [num_pages, page_bytes]`` into ``[B * K, 1, D]`` bf16
+    (using ``out`` in place when provided). Invalid ids (``< 0`` or out of range)
+    write exact zeros; valid payloads preserve -0.0 sign."""
+    from tnd.kv_storage import fp8_page_row_bytes, fp8_page_unpack_rows
+    B, K = int(ids.shape[0]), int(ids.shape[1])
+    total = B * K
+    dev = pages.device
+    if out is None:
+        buf = torch.empty((total, 1, int(D)), dtype=torch.bfloat16, device=dev)
+    else:
+        if out.shape[0] < total or out.shape[-1] != int(D) or out.dtype != torch.bfloat16:
+            raise ValueError(
+                f"unpack_fp8_page_selected: scratch {tuple(out.shape)} {out.dtype} "
+                f"cannot hold ({total}, 1, {D}) bfloat16")
+        buf = out[:total].view(total, 1, int(D))
+    if total == 0:
+        return buf
+    rowb, srow = fp8_page_row_bytes(int(D), int(rope))
+    flat = ids.reshape(-1).long()
+    n_ent = int(pages.shape[0]) * int(P)
+    ok = (flat >= 0) & (flat < n_ent)
+    safe = torch.where(ok, flat, torch.zeros_like(flat))
+    b, r = safe // int(P), safe % int(P)
+    data = pages[b.unsqueeze(1), (r * rowb).unsqueeze(1) + torch.arange(rowb, device=dev)]
+    sc = pages[b.unsqueeze(1),
+               (int(P) * rowb + r * srow).unsqueeze(1) + torch.arange(srow, device=dev)]
+    rows = fp8_page_unpack_rows(data, sc, int(D), int(rope), torch.bfloat16)
+    rows = torch.where(ok.unsqueeze(-1), rows, torch.zeros_like(rows))
+    buf.view(total, int(D)).copy_(rows)
+    return buf
+
+
+def unpack_fp8_page_selected(pages: torch.Tensor, ids: torch.Tensor, P: int,
+                             D: int = 512, rope: int = 64,
+                             out: torch.Tensor | None = None) -> torch.Tensor:
+    """Unpack ONLY the ``B * K`` entries named by ``ids [B, K]`` from FP8 ``pages
+    [num_pages, page_bytes]`` uint8 into contiguous ``[B * K, 1, D]`` bf16 (writing
+    into pre-allocated ``out`` when given: zero allocation inside CUDA-graph capture,
+    zero host sync). Invalid ids (``-1`` or out of range) become zero rows."""
+    B, K = int(ids.shape[0]), int(ids.shape[1])
+    total = B * K
+    interp = os.environ.get("TRITON_INTERPRET") == "1"
+    if not (_HAS_TRITON and (pages.is_cuda or interp)) or (int(D) & (int(D) - 1)):
+        return _unpack_fp8_page_selected_torch(pages, ids, P, D=D, rope=rope, out=out)
+    if out is None:
+        buf = torch.empty((total, 1, int(D)), dtype=torch.bfloat16, device=pages.device)
+    else:
+        if out.shape[0] < total or out.shape[-1] != int(D) or out.dtype != torch.bfloat16:
+            raise ValueError(
+                f"unpack_fp8_page_selected: scratch {tuple(out.shape)} {out.dtype} "
+                f"cannot hold ({total}, 1, {D}) bfloat16")
+        buf = out[:total].view(total, 1, int(D))
+    if total == 0:
+        return buf
+    from tnd.kv_spec import fp8_page_row_bytes
+    rowb, srow = fp8_page_row_bytes(int(D), int(rope))
+    pay = int(D) - int(rope)
+    sb = pay if pay < 64 else 64
+    p_c = pages if pages.stride(-1) == 1 else pages.contiguous()
+    i_c = (ids if (ids.dtype == torch.int32 and ids.stride(-1) == 1)
+           else ids.to(torch.int32).contiguous())
+    pdl_kw = _pdl.kw(pages.device) if pages.is_cuda else {"PDL": False}
+    rows_per_cta = 4
+    _unpack_fp8_page_selected_kernel[(triton.cdiv(total, rows_per_cta),)](
+        p_c, i_c, buf, B, K, int(p_c.shape[0]) * int(P),
+        p_c.stride(0), i_c.stride(0),
+        P=int(P), D=int(D), RD=int(rope), SB=sb, ROWB=rowb, SROW=srow,
+        ROWS=rows_per_cta, num_warps=2, **pdl_kw)
+    return buf
+
+
+def _index_table_torch(widx: torch.Tensor, eidx: torch.Tensor | None,
+                       remap: bool = False):
+    """CPU / torch twin of `index_table` (zero host sync, exact left-packing)."""
+    B = int(widx.shape[0])
+    K2 = int(eidx.shape[-1]) if eidx is not None else 0
+    K4 = -(-K2 // 4) * 4
+    dev = widx.device
+    tab = torch.zeros((B, WINDOW + K4), dtype=torch.int32, device=dev)
+    lens = torch.empty(B, dtype=torch.int32, device=dev)
+    sl = torch.empty(B, dtype=torch.int32, device=dev)
+    if B == 0:
+        return tab, lens, sl
+    w = widx.to(torch.int32)
+    tab[:, :WINDOW] = w.clamp(min=0)
+    sl.copy_((w >= 0).sum(dim=-1).clamp(min=1).to(torch.int32))
+    if K2 > 0:
+        e = eidx.to(torch.int32)
+        v = e >= 0
+        n2 = v.sum(dim=-1).to(torch.int32)
+        vals = (torch.arange(B * K2, dtype=torch.int32, device=dev).view(B, K2)
+                if remap else e)
+        dst = torch.where(v, v.long().cumsum(dim=-1) - 1,
+                          torch.full_like(e, K2, dtype=torch.long))
+        tmp = torch.zeros((B, K2 + 1), dtype=torch.int32, device=dev)
+        tmp.scatter_(1, dst, torch.where(v, vals, torch.zeros_like(vals)))
+        tab[:, WINDOW:WINDOW + K2] = tmp[:, :K2]
+        lens.copy_(WINDOW + n2)
+    else:
+        lens.fill_(WINDOW)
+    return tab, lens, sl
+
+
+def index_table(widx: torch.Tensor, eidx: torch.Tensor | None, *, remap: bool = False):
     """``widx [B, 128]`` (left-packed window slots, -1 tail) and ``eidx [B, K]``
     (entry flat ids, -1 anywhere) -> ``(table [B, 128 + K4], lens [B], seq_lens [B])``
     int32 in the kernel's ABI (module docstring). ``K4`` is ``K`` rounded up to 4:
-    the kernel loads ids 16 bytes at a time."""
+    the kernel loads ids 16 bytes at a time.
+
+    ``remap=True``: replace each valid entry id at ``(b, k)`` with compact scratch row
+    ``b * K + k`` matching `unpack_fp8_page_selected`, left-packed with ``-1`` skipped."""
+    interp = os.environ.get("TRITON_INTERPRET") == "1"
+    if not (_HAS_TRITON and (widx.is_cuda or interp)):
+        return _index_table_torch(widx, eidx, remap=remap)
     B = widx.shape[0]
     K2 = eidx.shape[-1] if eidx is not None else 0
     K4 = -(-K2 // 4) * 4
@@ -244,9 +517,10 @@ def index_table(widx: torch.Tensor, eidx: torch.Tensor | None):
     w = widx if widx.dtype == torch.int32 and widx.stride(-1) == 1 else widx.to(torch.int32).contiguous()
     e = (eidx if eidx.dtype == torch.int32 and eidx.stride(-1) == 1
          else eidx.to(torch.int32).contiguous()) if K2 else w
+    pdl_kw = _pdl.kw(dev) if widx.is_cuda else {"PDL": False}
     _table_kernel[(B,)](w, e, tab, lens, sl, K2, w.stride(0), e.stride(0), tab.stride(0),
-                        W=WINDOW, HAS2=K2 > 0, BLOCK2=table_block(K2),
-                        **_pdl.kw(dev))
+                        W=WINDOW, HAS2=K2 > 0, BLOCK2=table_block(K2), REMAP=bool(remap),
+                        **pdl_kw)
     return tab, lens, sl
 
 
@@ -267,6 +541,30 @@ def decode(q: torch.Tensor, win: torch.Tensor, tab2: torch.Tensor | None,
     return out
 
 
+def decode_fp8_page(q: torch.Tensor, win: torch.Tensor, pages: torch.Tensor,
+                    widx: torch.Tensor, eidx: torch.Tensor | None, P: int, rope: int,
+                    sink: torch.Tensor, scale: float, *,
+                    table=None, scratch: torch.Tensor | None = None) -> torch.Tensor:
+    """Decode attention over bf16 ``win [rows, 512]`` and FP8-page entries
+    ``pages [num_pages, page_bytes]`` uint8 through FlashInfer: unpack ONLY the
+    ``B * K`` selected entries named by ``eidx [B, K]`` into a pre-allocated bf16
+    scratch buffer (owned per ``(device, graph_family)`` alongside `_buffers`),
+    build compact remapped indices ``[0 .. B * K - 1]`` (or reuse ``table``), and
+    run `decode`. Zero host sync; CUDA-graph capturable."""
+    B, _, H, D = q.shape
+    if B == 0:
+        return torch.empty((0, 1, H, D), dtype=torch.bfloat16, device=q.device)
+    K = 0 if eidx is None else int(eidx.shape[-1])
+    if table is None:
+        table = index_table(widx, eidx, remap=(K > 0))
+    if K == 0:
+        return decode(q, win, None, table, sink, scale)
+    if scratch is None:
+        scratch = _page_scratch_buf(q.device, B * K, D=D)
+    ent_buf = unpack_fp8_page_selected(pages, eidx, P, D=D, rope=rope, out=scratch)
+    return decode(q, win, ent_buf, table, sink, scale)
+
+
 def _time_us(fn, reps: int = 20) -> float:
     """Device us per call: ``reps`` calls captured in one CUDA graph, replayed."""
     for _ in range(2):
@@ -283,18 +581,20 @@ def _time_us(fn, reps: int = 20) -> float:
     return gpu_ms(g.replay, 5, warm=False).ms * 1e3 / reps
 
 
-def calibrate(H: int, device, rows=CALIBRATE_ROWS, topk: int = 512) -> dict:
+def calibrate(H: int, device, rows=CALIBRATE_ROWS, topk: int = 512, *,
+              fp8_page: bool = False, P: int = 32, rope: int = 64) -> dict:
     """Time one CSA-shaped decode attention (128 window rows + ``topk`` entries per
     row, synthetic arenas that do not fit in L2) with FlashInfer (table build
     included) and with `sparse_attn_2src`, at each of ``rows``, and set
-    `_FI_MAX_ROWS[H]`: the largest measured size up to which FlashInfer won at every
-    measured size. Larger batches keep `sparse_attn_2src`: FlashInfer is neither
-    timed nor checked there. Allocates the captured calls' buffers. Returns
-    ``{rows: (tri_us, fi_us)}``.
+    `_FI_MAX_ROWS[H]` (or `_FI_PAGE_MAX_ROWS[H]` when ``fp8_page=True``): the
+    largest measured size up to which FlashInfer won at every measured size. Larger
+    batches keep `sparse_attn_2src`: FlashInfer is neither timed nor checked there.
+    Allocates the captured calls' buffers. Returns ``{rows: (tri_us, fi_us)}``.
 
-    Kept in the startup cache (`tnd.startup_cache`): a hit sets
-    `_FI_MAX_ROWS[H]` from the entry and allocates the captured calls' buffers at the largest
-    row count, as the measurement did."""
+    Kept in the startup cache (`tnd.startup_cache`): a hit sets the threshold from
+    the entry and allocates the captured calls' buffers, as the measurement did."""
+    if fp8_page:
+        return calibrate_fp8_page(H, device, rows=rows, topk=topk, P=P, rope=rope)
     from tnd import startup_cache as sc
     if _op() is None:
         raise RuntimeError("flashinfer has no trtllm_paged_attention_decode_sparse_mla_dsv4")
@@ -311,6 +611,38 @@ def calibrate(H: int, device, rows=CALIBRATE_ROWS, topk: int = 512) -> dict:
                             "upto": _FI_MAX_ROWS.get(H, 0)},
         decode=decode, on_hit=lambda _: _buffers(device, max(rows), H, graph=True),
         device=device, describe=f"H={H}")
+
+
+def calibrate_fp8_page(H: int, device, rows=CALIBRATE_ROWS, topk: int = 512,
+                       P: int = 32, rope: int = 64) -> dict:
+    """Benchmark `decode_fp8_page` (selected-entry unpack into pre-allocated bf16
+    scratch + FlashInfer) against smem-tuned `sparse_attn_2src(t2_page=P)` at each
+    of ``rows``, setting `_FI_PAGE_MAX_ROWS[H]` to the largest measured size up to
+    which FlashInfer wins. Reserves the captured scratch buffer for the winning size."""
+    from tnd import startup_cache as sc
+    if _op() is None:
+        raise RuntimeError("flashinfer has no trtllm_paged_attention_decode_sparse_mla_dsv4")
+
+    def decode_cached(js):
+        _FI_PAGE_MAX_ROWS[H] = int(js["upto"])
+        _FI_PAGE_TOPK[H] = int(topk)
+        return {int(b): (float(v[0]), float(v[1])) for b, v in js["out"].items()}
+
+    def on_hit(_):
+        _buffers(device, max(rows), H, graph=True)
+        upto = _FI_PAGE_MAX_ROWS.get(H, 0)
+        if upto > 0:
+            _page_scratch_buf(device, upto * int(topk), 512, graph=True)
+
+    return sc.measured(
+        "v4_fi_sparse_decode_fp8_page",
+        {"H": int(H), "rows": [int(b) for b in rows], "topk": int(topk),
+         "window": WINDOW, "P": int(P), "rope": int(rope)},
+        lambda: _measure_fp8_page(H, device, rows, topk, P, rope),
+        code=(__file__, "tnd.kernels.v4_sparse_attn_split", "tnd.kernels.pdl", "tnd.kv_storage"),
+        encode=lambda out: {"out": {str(b): [float(v[0]), float(v[1])] for b, v in out.items()},
+                            "upto": _FI_PAGE_MAX_ROWS.get(H, 0)},
+        decode=decode_cached, on_hit=on_hit, device=device, describe=f"H={H},fp8_page")
 
 
 def _measure(H: int, device, rows=CALIBRATE_ROWS, topk: int = 512) -> dict:
@@ -341,3 +673,72 @@ def _measure(H: int, device, rows=CALIBRATE_ROWS, topk: int = 512) -> dict:
     _FI_MAX_ROWS[H] = frm
     del win, ent
     return out
+
+
+def _measure_fp8_page(H: int, device, rows=CALIBRATE_ROWS, topk: int = 512,
+                      P: int = 32, rope: int = 64) -> dict:
+    """`calibrate_fp8_page`'s measurement."""
+    from tnd.kernels.v4_sparse_attn_split import sparse_attn_2src
+    from tnd.kv_spec import fp8_page_bytes
+    if _op() is None:
+        raise RuntimeError("flashinfer has no trtllm_paged_attention_decode_sparse_mla_dsv4")
+    D = 512
+    g = torch.Generator(device=device).manual_seed(0)
+    n_win, n_ent = 1 << 17, 1 << 16
+    n_pages = max(1, n_ent // int(P))
+    n_ent = n_pages * int(P)
+    win = (torch.randn(n_win, D, device=device, generator=g) * 0.5).bfloat16()
+    pages = torch.zeros(n_pages, fp8_page_bytes(int(P), D, int(rope)),
+                        dtype=torch.uint8, device=device)
+    sink = torch.randn(H, device=device, generator=g)
+    out, frm = {}, 0
+    for B in rows:
+        _buffers(device, B, H, graph=True)
+        # Local per-size scratch inside the timing loop so larger calibration sizes
+        # (up to 2,048 rows) never bloat `_page_scratch` or pin obsolete buffers in `_retired`.
+        scratch = torch.empty((B * int(topk), 1, D), dtype=torch.bfloat16, device=device)
+        q = torch.randn(B, 1, H, D, device=device, generator=g).bfloat16()
+        base = torch.randint(0, n_win - WINDOW, (B, 1), device=device, generator=g)
+        widx = (base + torch.arange(WINDOW, device=device)).int()
+        eidx = torch.randint(0, n_ent, (B, int(topk)), device=device, generator=g).int()
+        tri = _time_us(lambda: sparse_attn_2src(q[:, 0], win, widx, pages, eidx, sink, D ** -0.5,
+                                                t2_page=int(P), page_rope=int(rope)))
+        fi = _time_us(lambda: decode_fp8_page(q, win, pages, widx, eidx, int(P), int(rope),
+                                              sink, D ** -0.5, scratch=scratch))
+        del scratch
+        out[B] = (tri, fi)
+    for B in sorted(out):
+        if out[B][1] >= out[B][0]:
+            break
+        frm = B
+    _FI_PAGE_MAX_ROWS[H] = frm
+    _FI_PAGE_TOPK[H] = int(topk)
+    if frm > 0:
+        _page_scratch_buf(device, frm * int(topk), D=D, graph=True)
+    del win, pages
+    return out
+
+
+# ---- in-place/selected-entry reader registration (tnd.kv_spec) ----------------
+
+def _fi_page_reader_reason(device) -> str:
+    """Why the FlashInfer FP8-page decode reader (`decode_fp8_page`) does not run on
+    ``device``; "" when it does."""
+    if not _HAS_TRITON:
+        return "Triton is not importable"
+    if device is None or device.type != "cuda":
+        return f"device {device} is not CUDA"
+    cc = torch.cuda.get_device_capability(device)
+    if cc not in ((10, 0), (10, 3)):
+        return f"sm_{cc[0]}{cc[1]}: requires SM100/SM103"
+    if _op() is None:
+        return "FlashInfer sparse MLA decode op is not available"
+    return ""
+
+
+def _register_readers() -> None:
+    from tnd.kv_spec import FP8_PAGE, register_lane_reader
+    register_lane_reader("fi_sparse_decode", FP8_PAGE, _fi_page_reader_reason)
+
+
+_register_readers()

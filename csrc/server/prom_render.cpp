@@ -276,6 +276,62 @@ std::string render_engine_prometheus(const EnginePromSnapshot &e, const std::str
          "Evicted blocks lost because every host slot was pinned that step. Since process start.");
   sample(o, "tnd_kv_host_dropped_total", m, e.kv_host_dropped);
 
+  // Window planes (DeepSeek-V4): one sliding window of KV per block, kept on the
+  // host so a returning conversation's hit can end at its block. 0 on a model
+  // without window planes.
+  family(o, "tnd_kv_host_plane_spilled_total", "counter",
+         "Window planes listed for a copy to the host tier. Since process start.");
+  sample(o, "tnd_kv_host_plane_spilled_total", m, e.kv_host_plane_spilled);
+
+  family(o, "tnd_kv_host_plane_spill_present_total", "counter",
+         "Window planes that left their block while the host tier already held their content: no copy. "
+         "Since process start.");
+  sample(o, "tnd_kv_host_plane_spill_present_total", m, e.kv_host_plane_spill_present);
+
+  family(o, "tnd_kv_host_plane_dropped_total", "counter",
+         "Window planes the host tier did not copy, by reason: the spill gate was closed, past the "
+         "per-step plane bound, or every host plane slot was pinned. Since process start.");
+  sample(o, "tnd_kv_host_plane_dropped_total", "reason=\"gate\"," + m, e.kv_host_plane_dropped_gate);
+  sample(o, "tnd_kv_host_plane_dropped_total", "reason=\"bound\"," + m, e.kv_host_plane_dropped_bound);
+  sample(o, "tnd_kv_host_plane_dropped_total", "reason=\"no_slot\"," + m,
+         e.kv_host_plane_dropped_no_slot);
+
+  family(o, "tnd_kv_host_plane_live_kept_total", "counter",
+         "Window planes taken from the reply blocks of a request still running: not copied, no hit "
+         "can end there while it runs. Since process start.");
+  sample(o, "tnd_kv_host_plane_live_kept_total", m, e.kv_host_plane_live_kept);
+
+  family(o, "tnd_kv_host_plane_interior_total", "counter",
+         "Interior window planes that left their block, by outcome: copied (into a free or "
+         "reuse-first host slot, where a new conversation's hit on a shared prefix can end) or "
+         "skipped (only slots of the live list were left). Since process start.");
+  sample(o, "tnd_kv_host_plane_interior_total", "outcome=\"copied\"," + m,
+         e.kv_host_plane_interior_copied);
+  sample(o, "tnd_kv_host_plane_interior_total", "outcome=\"skipped\"," + m,
+         e.kv_host_plane_interior_skipped);
+
+  family(o, "tnd_kv_host_plane_slots_retired_total", "counter",
+         "Host plane slots moved to the reuse-first list because their conversation's next turn was "
+         "admitted past them. Since process start.");
+  sample(o, "tnd_kv_host_plane_slots_retired_total", m, e.kv_host_plane_slots_retired);
+
+  family(o, "tnd_kv_host_plane_evictions_total", "counter",
+         "Host plane slots overwritten with another plane, by the list the slot was taken from: "
+         "reuse_first (interior copies and retired conversations' copies) or live. Since process start.");
+  sample(o, "tnd_kv_host_plane_evictions_total", "slot=\"reuse_first\"," + m,
+         e.kv_host_plane_evictions_reuse_first);
+  sample(o, "tnd_kv_host_plane_evictions_total", "slot=\"live\"," + m,
+         e.kv_host_plane_evictions - e.kv_host_plane_evictions_reuse_first);
+
+  family(o, "tnd_kv_host_plane_restored_total", "counter",
+         "Window planes listed for a copy back from the host tier to the GPU. Since process start.");
+  sample(o, "tnd_kv_host_plane_restored_total", m, e.kv_host_plane_restored);
+
+  family(o, "tnd_kv_host_plane_restore_failed_total", "counter",
+         "Window planes a prefix hit found on the host but could not restore: no GPU plane was free. "
+         "Since process start.");
+  sample(o, "tnd_kv_host_plane_restore_failed_total", m, e.kv_host_plane_restore_failed);
+
   family(o, "tnd_preemptions_total", "counter",
          "Requests preempted by the step loop. Since process start.");
   sample(o, "tnd_preemptions_total", m, e.preemptions);

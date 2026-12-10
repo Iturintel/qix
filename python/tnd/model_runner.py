@@ -2901,7 +2901,10 @@ class GenerationModelRunner(BaseModelRunner):
 
     def enable_kv_host_tier(self, gib, max_copy_per_step=None,
                             min_pools: float = 0.0, share: int = 1,
-                            session_tokens: int | None = None, pin_policy: str = "start"):
+                            session_tokens: int | None = None, pin_policy: str = "start",
+                            plane_conversations: int | None = None,
+                            plane_conversations_why: str = "",
+                            tail_blocks: int | None = None):
         """Build the host-RAM tier over this runner's KV pool
         (`tnd.kv_host_tier.build_host_tier`). ``gib``: host GiB, None = auto from
         free RAM, 0 = off. ``min_pools``: build nothing when the size holds fewer
@@ -2909,7 +2912,12 @@ class GenerationModelRunner(BaseModelRunner):
         processes of one server share this node's RAM (EP ranks on one node);
         each takes at most 1/share of the free room. ``session_tokens``: bounds
         an auto size to the sessions the pool cannot hold
-        (`tnd.kv_host_tier.session_host_tokens`). Returns the tier or
+        (`tnd.kv_host_tier.session_host_tokens`). ``plane_conversations``: the
+        conversations the tier's window-plane slots are sized for
+        (`tnd.kv_host_tier.host_plane_slots`); None = this runner's rows
+        (``max_batch_size``). ``tail_blocks``: the engine's tail planes per
+        request; None = the C++ serve loop's value
+        (`tnd.kv_host_tier.plane_tail_blocks`). Returns the tier or
         None. Call after the pool exists and before the first step; give the
         engine the tier's slot count with `tnd.kv_host_tier.enable_on_engine`."""
         from tnd.kv_host_tier import build_host_tier
@@ -2917,11 +2925,39 @@ class GenerationModelRunner(BaseModelRunner):
             self.kv_host_tier.close()
             self.kv_host_tier = None
         cap = max_copy_per_step   # None: staging sized from the pool (stage_rows)
+        if plane_conversations is None and getattr(self, "max_batch_size", None):
+            plane_conversations = int(self.max_batch_size)
+            plane_conversations_why = f"the runner's {plane_conversations} rows"
         self.kv_host_tier = build_host_tier(
             self.kv_cache, gib=gib, max_copy_per_step=cap, model=self.model,
             device=self.device, spec=getattr(self, "kv_spec", None), min_pools=min_pools,
-            share=share, session_tokens=session_tokens, pin_policy=pin_policy)
+            share=share, session_tokens=session_tokens, pin_policy=pin_policy,
+            plane_conversations=plane_conversations,
+            plane_conversations_why=plane_conversations_why, tail_blocks=tail_blocks)
         return self.kv_host_tier
+
+    def enqueue_host_restores(self, jobs) -> None:
+        """Hand newly emitted detached host-tier restore jobs to the background
+        restore worker without blocking the step thread."""
+        tier = self.kv_host_tier
+        if tier is None or not jobs:
+            return
+        for job in jobs:
+            tier.enqueue_restore(
+                job["req_id"],
+                job["restore_slots"],
+                job["restore_blocks"],
+                job.get("restore_plane_slots", ()),
+                job.get("restore_planes", ()),
+                prereq=job.get("prereq"),
+            )
+
+    def poll_completed_restores(self) -> list[int]:
+        """Non-blocking poll of finished background host-tier restores."""
+        tier = self.kv_host_tier
+        if tier is None:
+            return []
+        return tier.poll_completed_restores()
 
     def _decide_kv_lanes(self, fill, bind) -> list:
         """Decide each lane's storage format at load (`tnd.kv_spec.decide_lane_storage`)
@@ -2952,7 +2988,10 @@ class GenerationModelRunner(BaseModelRunner):
                 logger.warning("KV lane probe: no values (%s: %s); every candidate lane "
                                "stays native", type(e).__name__, e)
                 samples = {}
-        new, decisions = decide_lane_storage(spec, samples, self.device)
+        new, decisions = decide_lane_storage(
+            spec, samples, self.device,
+            block_size=getattr(getattr(self, "_kvb", None), "block_size", 128),
+        )
         # Under expert parallelism the ranks decide alike: a rank whose lane
         # changes format rebuilds its probe pool and runs one more forward
         # (``bind``), and that forward's MoE layers exchange with the peers.

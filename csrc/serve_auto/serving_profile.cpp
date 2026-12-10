@@ -366,7 +366,7 @@ ServingProfile ServingProfile::from_json(const json &j, const std::string &origi
         rule.args.emplace_back(it.key(), scalar_text(it.value(), where + ".args." + it.key()));
         // `--mtp-speculative` (tnd.serve `MTP_CHOICES`). The server's own `auto` turns MTP on
         // only on a measured case (`tnd.serve.MTP_AUTO_MEASURED`: B300 as replicas, B300
-        // under ep with 2 ranks per group) and falls back to off where it cannot run
+        // under ep, at every rank count) and falls back to off where it cannot run
         // (`tnd.serve._mtp_auto_blocker`). A profile row may still not force `on` under ep: a
         // row is a measured default, a forced `on` stops the start where MTP cannot run,
         // and the plain-against-MTP matrix under EP (E5) has
