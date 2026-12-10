@@ -58,12 +58,13 @@ More runs, and the two scripts to measure your own server: [benchmarks/](https:/
 You need:
 - Linux on x86_64;
 - an NVIDIA GPU and its driver;
-- a C compiler and the Python headers (`apt-get install gcc python3-dev` on Debian and Ubuntu), because Triton
-  builds a small launcher with them at first use;
+- a C and C++ compiler and the Python headers (`apt-get install g++ python3-dev` on Debian and Ubuntu; `g++`
+  brings `gcc` with it). Triton builds a small C launcher with them at first use, and FlashInfer compiles C++: with
+  `gcc` alone it stops with a `cc1plus` error;
 - a CUDA toolkit with `nvcc`, or FlashInfer's prebuilt kernels (see installation.md). Without one of them a model that
   uses FlashInfer refuses to start, because FlashInfer would have to compile its attention kernels. With only the driver, install the prebuilt
   kernels: [docs/user/installation.md](docs/user/installation.md#serving-with-the-driver-only);
-- Python 3.10, 3.11, 3.12 or 3.13.
+- Python 3.10 or 3.12, the versions PyPI has wheels for. Wheels for 3.11 and 3.13 come with the next release.
 
 ```bash
 uv venv --python 3.12 && source .venv/bin/activate
@@ -77,8 +78,12 @@ the wheel and its dependencies into a cached environment, then runs the server:
 uvx --python 3.12 --from iturai-qix qix-serve --model Qwen/Qwen2.5-7B-Instruct
 ```
 
-That line works once the wheel is on PyPI; until then use `--find-links` as in
-[docs/user/installation.md](docs/user/installation.md#install-the-wheel). Any of 3.10 to 3.13 works after `--python`.
+`--python` takes 3.10 or 3.12.
+
+On Linux x86_64, one command installs qix with its own `uv` and Python 3.12, and can add a systemd service:
+`curl -fsSL https://raw.githubusercontent.com/Iturintel/qix/main/deploy/install/install.sh | sh`
+([docs/user/install-script.md](https://github.com/Iturintel/qix/blob/main/docs/user/install-script.md)). The container image and the Linux packages are not
+published yet.
 
 The wheel installs `qix-serve` and pulls the exact `torch` release it was built against. To build from source
 instead, see [docs/user/build-from-source.md](https://github.com/Iturintel/qix/blob/main/docs/user/build-from-source.md). The full install guide, with a
