@@ -351,7 +351,10 @@ class V4PagedCompressor:
             # rows of a step whose carry source has no plane (`plan`): added on the
             # device by a graph-safe plan, read by the caller like `select_faults`.
             # Allocated here, before any capture, so a graph adds into a fixed address.
-            self.state_faults = torch.zeros((), dtype=torch.long, device=device)
+            # Allocated outside inference_mode so .zero_() outside inference_mode
+            # (e.g. teardown/reset after a warm step) is always valid.
+            with torch.inference_mode(False):
+                self.state_faults = torch.zeros((), dtype=torch.long, device=device)
         elif ring_slots:
             if self.overlap:
                 raise ValueError(
@@ -474,7 +477,8 @@ class V4PagedCompressor:
         # [unkeyed blocks scored, rows past the static width], accumulated by
         # captured selecting steps (`note_select_faults`). Allocated here, before
         # any capture, so a graph adds into a fixed address.
-        self.select_faults = torch.zeros(2, dtype=torch.int64, device=self.device)
+        with torch.inference_mode(False):
+            self.select_faults = torch.zeros(2, dtype=torch.int64, device=self.device)
 
     def require_indexer_lane(self, width: int) -> "V4PagedCompressor":
         """The indexer lane, for the write path. See ``__init__``.

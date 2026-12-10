@@ -228,6 +228,14 @@ LAYOUT_ENV_RULES: dict[str, tuple[EnvRule, ...]] = {
                 layouts=("replicas", "single")),
         EnvRule("start", "the tier is not served under tensor parallelism", layouts=("tp",)),
     ),
+    # Detached async host-tier restore-ahead (`ServeLoop` reads it when host tier is on).
+    "TND_KV_HOST_RESTORE_AHEAD": (
+        EnvRule("1", "host-tier restores run asynchronously on a dedicated background stream so "
+                     "returning requests hitting host RAM do not stall resident decode steps or "
+                     "expert-parallel convoy collectives",
+                layouts=("ep", "replicas", "single")),
+        EnvRule("0", "the host tier is not served under tensor parallelism", layouts=("tp",)),
+    ),
     # F3.2's KV admission cluster under EP: present and off (each read by the "KV admission"
     # block of `ServeLoop`, csrc/server/serve_loop.cpp); F8.3's `tnd_ep_kvadm` arm flips them on.
     "TND_LPM_SCHEDULING": (

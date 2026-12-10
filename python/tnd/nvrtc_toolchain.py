@@ -31,7 +31,8 @@ The rule, the same shape as ``triton_toolchain.py``'s ptxas rule:
    the arch is taken as able to compile it, as the bundled ptxas is.
 4. Nothing is selected at run time. torch has already mapped its NVRTC when this
    runs, and no environment variable redirects a loaded library. The fix is
-   applied at setup time: ``tnd-cuda-env --ensure-nvrtc`` installs a newer
+   applied at setup time: ``tnd-cuda-env --ensure-nvrtc`` (DEB) or
+   ``qix-doctor --fix`` (pip install) installs a newer
    ``nvidia-cuda-nvrtc-cu12`` into the venv when this module says "needed and
    not usable".
 5. No model refuses on this verdict. TND's own V4 CUDA path builds its powers of
@@ -56,6 +57,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 from typing import Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
@@ -69,10 +71,51 @@ MAPS, SYS_PATH, SONAME = "maps", "sys.path", "soname"
 _PROBE_SRC = (b'extern "C" __global__ void tnd_nvrtc_probe(float* o, const float* a, int n)'
               b'{int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) o[i] = exp2f(a[i]);}')
 
-FIX_HINT = ("install an NVRTC that knows this GPU into this environment: "
-            "`tnd-cuda-env --ensure-nvrtc` (torch built for CUDA 12: it installs "
-            "nvidia-cuda-nvrtc-cu12 >= 12.9 with --no-deps), or move to a torch whose "
-            "wheel pins an NVRTC that targets this GPU (torch 2.8.0+cu129 pins 12.9.86)")
+# The fix the warning names depends on how qix was installed. The DEB ships
+# `tnd-cuda-env`; a pip install does not, so there the warning names
+# `qix-doctor --fix` and the install it runs. torch 2.8.0 pins
+# nvidia-cuda-nvrtc-cu12==12.8.93 exactly, so the newer NVRTC cannot be a
+# requirement of the wheel and the install needs --no-deps.
+NVRTC_REQ_CU12 = "nvidia-cuda-nvrtc-cu12>=12.9,<13"
+FIX_HINT_DEB = ("install an NVRTC that knows this GPU into this environment: "
+                "`tnd-cuda-env --ensure-nvrtc` (torch built for CUDA 12: it installs "
+                f"{NVRTC_REQ_CU12} with --no-deps), then start the server again")
+FIX_HINT_PIP = ("install an NVRTC that knows this GPU into this environment: run "
+                f"`qix-doctor --fix`, or `pip install \"{NVRTC_REQ_CU12}\" --no-deps` "
+                "(with uv: `uv pip install ...`; --no-deps because torch pins 12.8.93), "
+                "then start the server again")
+FIX_HINT_OTHER = ("install a torch whose NVRTC targets this GPU "
+                  "(torch 2.8.0+cu129 pins NVRTC 12.9.86)")
+
+
+def _pip_distributions() -> List[str]:
+    """The pip distributions that installed the ``tnd`` package: ["iturai-qix"] for the wheel.
+
+    The DEB copies ``tnd`` into dist-packages with no metadata, so it gives []."""
+    try:
+        import importlib.metadata as md  # noqa: PLC0415
+        return list(md.packages_distributions().get("tnd") or [])
+    except Exception:  # noqa: BLE001 -- a broken metadata tree must not stop the warning
+        return []
+
+
+def fix_hint(major: Optional[int] = None,
+             which: Optional[Callable[[str], Optional[str]]] = None,
+             pip_dists: Optional[Sequence[str]] = None) -> str:
+    """The fix to print for an NVRTC of CUDA ``major`` (None: unknown).
+
+    A newer ``nvidia-cuda-nvrtc-cu12`` helps only a CUDA 12 NVRTC. The DEB's
+    command is named only when ``tnd`` did not come from pip and
+    ``tnd-cuda-env`` is on PATH. A machine can have both: a B300 image with the
+    DEB in /usr/bin and qix installed with pip into a venv (2026-12-09)."""
+    if major is not None and major != 12:
+        return FIX_HINT_OTHER
+    pip_dists = _pip_distributions() if pip_dists is None else pip_dists
+    if pip_dists:
+        return FIX_HINT_PIP
+    which = which or shutil.which
+    return FIX_HINT_DEB if which("tnd-cuda-env") else FIX_HINT_PIP
+
 
 # A soname such as libnvrtc.so.12 or libnvrtc.so.12.8.93. Not libnvrtc-builtins
 # and not libnvrtc.alt (a second build of the same API torch does not load).
@@ -263,7 +306,7 @@ def decide(cap: Tuple[int, int], lib: Optional[NvrtcLib], path: Optional[str],
         return Decision(path=path, version=None, arch=arch, needed=True, usable=False,
                         found_by=found_by,
                         reason=f"no libnvrtc could be loaded ({path or 'none found'}); "
-                               f"torch's run-time compiled ops cannot run. Fix: {FIX_HINT}")
+                               f"torch's run-time compiled ops cannot run. Fix: {fix_hint()}")
     ma, mi = lib.version()
     version = f"{ma}.{mi}"
     archs = lib.supported_archs()
@@ -280,7 +323,7 @@ def decide(cap: Tuple[int, int], lib: Optional[NvrtcLib], path: Optional[str],
                     found_by=found_by,
                     reason=f"NVRTC {version} does not list {arch} and a probe compile for it "
                            f"failed ({msg}); torch ops built at run time (exp2, erfc, lgamma, "
-                           f"prod, special.*) raise on this GPU. Fix: {FIX_HINT}")
+                           f"prod, special.*) raise on this GPU. Fix: {fix_hint(ma)}")
 
 
 _PROCESS: Dict[str, Optional[Decision]] = {}

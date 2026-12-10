@@ -10,7 +10,8 @@
 //     a new owner.
 //   * SchedulerCore: the fast-forward counts host blocks, the clamp when the
 //     restore has no room, copies of an empty step ride with the next.
-//   * Window planes: plane spill and restore, a hit ends only at a plane.
+//   * Window planes: plane spill and restore, a hit ends only at a plane;
+//     only end and tail planes spill, a retired group's host slots go first.
 //   * Off mode: the same allocations as the base commit (fingerprints).
 //   * Random traffic with a shadow store: 20,000 steps per configuration; the
 //     shadow applies each step's copy lists in the runner's order and every
@@ -76,6 +77,39 @@ TEST(HostSlotPool, PinnedSlotIsNeverEvicted) {
     EXPECT_EQ(p.used(), 0);
     p.unpin_all();
     EXPECT_EQ(p.num_free(), 2);
+    EXPECT_EQ(p.debug_check(), "");
+}
+
+// A reuse-first slot (demote) is reused before every slot of the main list,
+// oldest first; a pinned slot keeps the mark until unpin_all; touch clears it.
+// acquire_reuse_first never takes a main-list slot, and its slot stays on the
+// reuse-first list.
+TEST(HostSlotPool, ReuseFirstSlotsAreReusedFirst) {
+    HostSlotPool p;
+    p.reset(4);
+    bool ev = false, rf = false;
+    for (uint64_t k = 0; k < 4; ++k) p.acquire(10 + k, 1, &ev);
+    p.unpin_all();  // main LRU: 0, 1, 2, 3
+    p.demote(3);
+    p.pin(2);
+    p.demote(2);    // pinned: marked, goes to the reuse-first list at unpin_all
+    p.unpin_all();  // reuse-first: 3, 2; main: 0, 1
+    p.demote(1);
+    p.touch(1);     // wanted again: back on the main list
+    EXPECT_EQ(p.debug_check(), "");
+    EXPECT_EQ(p.acquire_reuse_first(20, 1, &ev), 3);  // an interior copy: reuse-first again
+    EXPECT_TRUE(ev);
+    EXPECT_TRUE(p.is_reuse_first(3));
+    EXPECT_EQ(p.acquire(21, 1, &ev, &rf), 2);
+    EXPECT_TRUE(ev && rf);
+    EXPECT_EQ(p.acquire_reuse_first(22, 1, &ev), -1) << "only main-list (and pinned) slots are left";
+    EXPECT_EQ(p.acquire(22, 1, &ev, &rf), 0);
+    EXPECT_FALSE(rf);
+    p.unpin_all();  // reuse-first: 3; main: 1, 2, 0
+    EXPECT_TRUE(p.is_reuse_first(3));
+    EXPECT_FALSE(p.is_reuse_first(2));
+    EXPECT_EQ(p.debug_check(), "");
+    EXPECT_EQ(p.acquire_reuse_first(23, 1, &ev), 3) << "the interior copy is the first to go";
     EXPECT_EQ(p.debug_check(), "");
 }
 
@@ -825,8 +859,9 @@ TEST(KvHostTierScheduler, KvReassignIsEmptyAfterAStepWithNoForward) {
 // The plane LRU takes A's chain-end plane while A's blocks stay on the GPU:
 // the plane alone spills, and A's next hit restores just the plane. Run with
 // plane classes off (one LRU for every cached plane): with them on, the two
-// sessions take interior planes and A's end plane never leaves the GPU
-// (checked at the end).
+// sessions take interior planes, which are copied only into free or
+// reuse-first host slots, and A's end plane never leaves the GPU (checked at
+// the end).
 TEST(KvHostTierPlanes, APlaneTakenByThePlaneLruSpillsAlone) {
   for (const bool classes : {false, true}) {
     SCOPED_TRACE(classes ? "plane classes on" : "plane classes off");
@@ -844,7 +879,15 @@ TEST(KvHostTierPlanes, APlaneTakenByThePlaneLruSpillsAlone) {
         s.run_until_done();
     }
     EXPECT_EQ(s.bm.host_tier_stats().spilled, 0u);
-    EXPECT_GT(s.bm.host_tier_stats().plane_spilled, 0u);
+    if (classes) {
+        const auto& st = s.bm.host_tier_stats();
+        EXPECT_GT(st.plane_spilled, 0u);
+        EXPECT_EQ(st.plane_spilled, st.plane_interior_copied) << "only interior planes were taken";
+        EXPECT_EQ(st.plane_interior_skipped, 0u) << "free host slots were left";
+    } else {
+        EXPECT_GT(s.bm.host_tier_stats().plane_spilled, 0u);
+        EXPECT_EQ(s.bm.host_tier_stats().plane_interior_skipped, 0u) << "classes off: every plane spills";
+    }
     std::map<uint64_t, int32_t> first;
     s.sched.add_request(3, a.data(), 165, 1);
     s.run_until_done(&first);
@@ -1020,6 +1063,185 @@ TEST(KvHostTierLivePlanes, ThePromptsLastFullBlockSpillsTheFirstReplyBlockDoesNo
     EXPECT_GT(s.bm.host_tier_stats().plane_live_kept, 0u);
     EXPECT_EQ(s.bm.window_plane_stats().coverage_misses, 0u);
     s.run_until_done();
+}
+
+// ---------------------------------------------------------------------------
+// Plane classes on the host
+//
+// Only end-class planes (an end plane, a tail plane) are copied to the host; a
+// retired end group's host copies are reused before a live group's. A
+// V4-architecture test checkpoint (2026-12-06, pool 384 blocks, 64 conversations, 81 host plane slots): ~800
+// planes of every class went into the 81 slots, and ~40 of 64 turns from turn
+// 3 on hit only the shared prefix although their blocks were on the host.
+// ---------------------------------------------------------------------------
+
+// 1. A runs (37-token prompt, prefilled one block a step, 47 replies) and
+// finishes: block 0's plane is interior (a prefill chunk moved past it), block
+// 1 is the prompt's last full block and blocks 2-3 are reply blocks (tail
+// planes), block 4 is its deepest cached block (end plane). A filler evicts
+// every block: the tail and end planes go to the host's live list, the
+// interior one to the reuse-first list (free slots were left).
+TEST(KvHostTierPlaneClasses, EndAndTailPlanesGoLiveInteriorPlanesGoReuseFirst) {
+    Sched s(12, 256, /*planes=*/16);
+    s.sched.set_prefill_step_budget(kBs);
+    s.bm.enable_host_tier(64, 64, 64);
+    const int32_t prompt_len = 2 * kBs + 5;
+    const auto p = seq_tokens(100, prompt_len);
+    const int32_t out = 3 * kBs;
+    s.sched.add_request(1, p.data(), prompt_len, out);
+    s.run_until_done();
+    const Req a = sequence_of(p, out - 1);
+    ASSERT_EQ(a.nblocks(), 5);
+    const auto f = seq_tokens(50000, 11 * kBs + 5);
+    s.sched.add_request(2, f.data(), static_cast<int32_t>(f.size()), 1);
+    s.run_until_done();
+    for (int32_t j = 0; j < a.nblocks(); ++j)
+        ASSERT_FALSE(s.bm.gpu_cached(a.lo[j], a.hi[j])) << "block " << j << " left the GPU";
+    const HostSlotPool& hp = s.bm.host_plane_slots();
+    ASSERT_TRUE(plane_on_host(s.bm, a, 0)) << "an interior plane takes a free slot";
+    EXPECT_TRUE(hp.is_reuse_first(hp.find(a.lo[0], a.hi[0]))) << "and is reused first";
+    for (int32_t j = 1; j < a.nblocks(); ++j) {
+        ASSERT_TRUE(plane_on_host(s.bm, a, j)) << "tail or end plane of block " << j;
+        EXPECT_FALSE(hp.is_reuse_first(hp.find(a.lo[j], a.hi[j]))) << "live: block " << j;
+    }
+    EXPECT_GT(s.bm.host_tier_stats().plane_interior_copied, 0u);
+    EXPECT_EQ(s.bm.host_tier_stats().plane_interior_skipped, 0u);
+    EXPECT_EQ(hp.debug_check(), "");
+}
+
+// 2. Three host plane slots. X and L finish turn 1; a filler F evicts both, so
+// their end planes go to the host (slots X1, L1), and F's end plane follows
+// when X's turn 2 restores X1's blocks (slot F). X's turn-2 admission retires
+// X's turn-1 group, so the X1 copy is superseded. When a second filler evicts
+// X's turn 2, its end plane needs a slot: the superseded X1 slot is reused,
+// not L1, the oldest live copy, which a plain LRU takes (the base did). L's
+// turn 2 still resumes at its end block.
+TEST(KvHostTierPlaneClasses, ASupersededGroupsHostSlotGoesBeforeALiveOne) {
+    Sched s(12, 256, /*planes=*/8);
+    s.sched.set_prefill_step_budget(256);
+    s.bm.enable_host_tier(64, 64, /*num_host_planes=*/3);
+    const int32_t turn1 = 3 * kBs + 5;  // 3 full blocks; the end plane is on block 2
+    const auto px = seq_tokens(100, turn1), pl = seq_tokens(3000, turn1);
+    auto next_turn = [&](const std::vector<int32_t>& prev, int32_t base) {
+        std::vector<int32_t> t = prev;
+        t.push_back(7000);
+        t.push_back(7001);
+        for (int32_t k = 0; k < 28; ++k) t.push_back(base + k);
+        return t;  // 83 tokens: the first 3 blocks are turn 1's
+    };
+    const auto filler = [&](uint64_t id, int32_t base) {
+        const auto f = seq_tokens(base, 11 * kBs + 5);  // every block of the pool
+        s.sched.add_request(id, f.data(), static_cast<int32_t>(f.size()), 1);
+        s.run_until_done();
+    };
+    s.sched.add_request(1, px.data(), turn1, 2);
+    s.run_until_done();
+    s.sched.add_request(2, pl.data(), turn1, 2);
+    s.run_until_done();
+    filler(3, 50000);
+    const Req x1 = make_req(-1, px), l1 = make_req(-1, pl);
+    ASSERT_TRUE(plane_on_host(s.bm, x1, 2));
+    ASSERT_TRUE(plane_on_host(s.bm, l1, 2));
+
+    const auto x2 = next_turn(px, 60000);
+    std::map<uint64_t, int32_t> first;
+    s.sched.add_request(4, x2.data(), static_cast<int32_t>(x2.size()), 2);
+    s.run_until_done(&first);
+    ASSERT_EQ(first[4], 3 * kBs) << "X's turn 2 resumed at X1's end block, restored from the host";
+    EXPECT_GE(s.bm.host_tier_stats().plane_slots_retired, 1u) << "X's turn-1 group was retired";
+    const int32_t x1_slot = s.bm.host_plane_slots().find(x1.lo[2], x1.hi[2]);
+    ASSERT_GE(x1_slot, 0);
+    EXPECT_TRUE(s.bm.host_plane_slots().is_reuse_first(x1_slot));
+
+    filler(5, 80000);
+    EXPECT_FALSE(plane_on_host(s.bm, x1, 2)) << "the superseded slot was reused";
+    EXPECT_TRUE(plane_on_host(s.bm, l1, 2)) << "L's live end plane stayed on the host";
+    EXPECT_GE(s.bm.host_tier_stats().plane_host_evictions_reuse_first, 1u);
+
+    const auto l2 = next_turn(pl, 70000);
+    Req l2r = make_req(-1, l2);
+    const int32_t hit = s.bm.prefix_hit_blocks(l2r.lo.data(), l2r.hi.data(), l2r.nblocks()) * kBs;
+    EXPECT_EQ(s.bm.resume_advance(l2r.lo.data(), l2r.hi.data(), l2r.nblocks(), hit), 3 * kBs)
+        << "L's hit ends at its end block";
+    s.sched.add_request(6, l2.data(), static_cast<int32_t>(l2.size()), 2);
+    s.run_until_done(&first);
+    EXPECT_EQ(first[6], 3 * kBs);
+    EXPECT_EQ(s.bm.window_plane_stats().coverage_misses, 0u);
+    EXPECT_EQ(s.bm.host_plane_slots().debug_check(), "");
+}
+
+// 3. A shared prefix P (3 blocks). A = P + 3 blocks finishes, so the plane on
+// P's last block is interior. A filler evicts every block. A NEW conversation
+// B = P + other tokens can end its hit only at P's last block: its interior
+// plane must be on the host (a reuse-first copy), or B recomputes from 0.
+// With interior planes skipped outright, B's first computed token is 0.
+TEST(KvHostTierPlaneClasses, ASharedPrefixsInteriorPlaneServesANewConversation) {
+  for (const bool classes : {true, false}) {
+    SCOPED_TRACE(classes ? "plane classes on" : "plane classes off");
+    Sched s(12, 256, /*planes=*/16);
+    s.bm.set_plane_classes(classes);
+    s.sched.set_prefill_step_budget(kBs);
+    s.bm.enable_host_tier(64, 64, 64);
+    const auto prefix = seq_tokens(100, 3 * kBs);
+    auto a = prefix;
+    for (int32_t k = 0; k < 3 * kBs + 5; ++k) a.push_back(5000 + k);
+    s.sched.add_request(1, a.data(), static_cast<int32_t>(a.size()), 2);
+    s.run_until_done();
+    const auto f = seq_tokens(50000, 11 * kBs + 5);
+    s.sched.add_request(2, f.data(), static_cast<int32_t>(f.size()), 1);
+    s.run_until_done();
+    const Req p = make_req(-1, prefix);
+    ASSERT_FALSE(s.bm.gpu_cached(p.lo[2], p.hi[2])) << "the filler evicted P's last block";
+    ASSERT_TRUE(plane_on_host(s.bm, p, 2)) << "P's last block's interior plane is on the host";
+    if (classes) {
+        EXPECT_GT(s.bm.host_tier_stats().plane_interior_copied, 0u);
+        const int32_t slot = s.bm.host_plane_slots().find(p.lo[2], p.hi[2]);
+        EXPECT_TRUE(s.bm.host_plane_slots().is_reuse_first(slot)) << "an interior copy goes first";
+    }
+    auto b = prefix;
+    for (int32_t k = 0; k < 3 * kBs + 5; ++k) b.push_back(9000 + k);
+    std::map<uint64_t, int32_t> first;
+    s.sched.add_request(3, b.data(), static_cast<int32_t>(b.size()), 1);
+    s.run_until_done(&first);
+    EXPECT_EQ(first[3], 3 * kBs) << "B resumes at the end of the shared prefix";
+    EXPECT_EQ(s.bm.window_plane_stats().coverage_misses, 0u);
+    EXPECT_EQ(s.bm.host_plane_slots().debug_check(), "");
+  }
+}
+
+// 4. The prompt's last full block holds a tail plane, which the plane LRU may
+// take (and spill) while the request still runs: no end group exists yet.
+// free_request tags that host copy with the request's new group, so the
+// conversation's next turn retires it to the reuse-first list. Without the
+// tag the copy stays on the live list for good.
+TEST(KvHostTierPlaneClasses, ARunningRequestsSpilledTailPlaneJoinsItsGroup) {
+    Sched s(10, 256, /*planes=*/6);
+    s.sched.set_prefill_step_budget(kBs);
+    s.bm.enable_host_tier(64, 64, 64);
+    const int32_t plen = 3 * kBs + 5;  // block 2 is the prompt's last full block
+    const auto pa = seq_tokens(100, plen);
+    const int32_t out = 4 * kBs;
+    s.sched.add_request(1, pa.data(), plen, out);
+    const auto o = seq_tokens(20000, 3 * kBs + 5);  // churns the 6 planes while A runs
+    s.sched.add_request(2, o.data(), static_cast<int32_t>(o.size()), out);
+    s.run_until_done();
+    const Req a = make_req(-1, pa);
+    const int32_t slot = s.bm.host_plane_slots().find(a.lo[2], a.hi[2]);
+    ASSERT_GE(slot, 0) << "the tail plane was taken and spilled while A ran";
+    ASSERT_FALSE(s.bm.host_plane_slots().is_reuse_first(slot));
+    // A's next turn: its admission passes block 2 and retires A's group.
+    std::vector<int32_t> next = pa;
+    for (int32_t k = 0; k < out; ++k) next.push_back(7000 + k);
+    for (int32_t k = 0; k < 7; ++k) next.push_back(60000 + k);
+    const uint64_t retired = s.bm.host_tier_stats().plane_slots_retired;
+    s.sched.add_request(3, next.data(), static_cast<int32_t>(next.size()), 1);
+    s.step();
+    EXPECT_GT(s.bm.host_tier_stats().plane_slots_retired, retired);
+    EXPECT_EQ(s.bm.host_plane_slots().find(a.lo[2], a.hi[2]), slot);
+    EXPECT_TRUE(s.bm.host_plane_slots().is_reuse_first(slot)) << "retired with A's group";
+    s.run_until_done();
+    EXPECT_EQ(s.bm.window_plane_stats().coverage_misses, 0u);
+    EXPECT_EQ(s.bm.host_plane_slots().debug_check(), "");
 }
 
 // The demand-armed tier: off, with no
@@ -1701,8 +1923,8 @@ TEST(KvHostTierRandom, LrfuTrimProtectPlanesTinyHost) {
 }
 
 // Fewer host plane slots than host block slots, as `build_host_tier` sizes a
-// DeepSeek-V4 tier (one plane slot per PLANE_EVERY = 32 block slots):
-// plane ids and plane slots stay inside the
+// DeepSeek-V4 tier (`host_plane_slots`: one end group per conversation, far
+// fewer than the block slots): plane ids and plane slots stay inside the
 // plane space, and every resumed row still finds its plane's content.
 TEST(KvHostTierRandom, LruPlanesFewerPlaneSlots) {
     RandomCase rc = random_case("lru planes, 4 plane slots", 24, false, 128, 6);
@@ -1750,6 +1972,425 @@ TEST(KvHostTierRandom, LruPlanesNoPlaneSpills) {
 // until that fix is decided for the off path.
 TEST(KvHostTierRandom, DISABLED_TierOffStaleFastForward) {
     run_random(random_case("tier off", 0, false, 0, 1));
+}
+
+// ---------------------------------------------------------------------------
+// Async detached host-tier restore-ahead
+// ---------------------------------------------------------------------------
+
+TEST(HostSlotPool, AsyncPinRefCountsSurviveStepUnpinAndClearMap) {
+    HostSlotPool p;
+    p.reset(3);
+    bool ev = false;
+    ASSERT_EQ(p.acquire(10, 1, &ev), 0);
+    ASSERT_EQ(p.acquire(11, 1, &ev), 1);
+    p.unpin_all();
+    // Two concurrent async restores pin slot 0; per-step unpin_all must not release it.
+    p.pin_async(0);
+    p.pin_async(0);
+    EXPECT_EQ(p.async_pin_count(0), 2);
+    EXPECT_TRUE(p.is_pinned(0));
+    p.unpin_all();
+    EXPECT_TRUE(p.is_pinned(0));
+    EXPECT_EQ(p.debug_check(), "");
+    // Spills take free slot 2, then evict unpinned slot 1, never async-pinned slot 0.
+    EXPECT_EQ(p.acquire(12, 1, &ev), 2);
+    EXPECT_FALSE(ev);
+    EXPECT_EQ(p.acquire(13, 1, &ev), 1);
+    EXPECT_TRUE(ev);
+    EXPECT_EQ(p.acquire(14, 1, &ev), -1);
+    EXPECT_EQ(p.find(10, 1), 0);
+    EXPECT_EQ(p.debug_check(), "");
+    // First unpin_async leaves slot 0 pinned (refcount 1).
+    p.unpin_all();
+    p.unpin_async(0);
+    EXPECT_EQ(p.async_pin_count(0), 1);
+    EXPECT_TRUE(p.is_pinned(0));
+    EXPECT_EQ(p.debug_check(), "");
+    // reset_prefix_cache (clear_map) keeps async-pinned slot 0 out of free_ until final unpin.
+    p.clear_map();
+    EXPECT_TRUE(p.is_pinned(0));
+    EXPECT_EQ(p.num_free(), 2);
+    EXPECT_EQ(p.debug_check(), "");
+    p.unpin_async(0);
+    EXPECT_EQ(p.async_pin_count(0), 0);
+    EXPECT_FALSE(p.is_pinned(0));
+    EXPECT_EQ(p.num_free(), 3);
+    EXPECT_EQ(p.debug_check(), "");
+}
+
+// 1. Waiting request hitting host tier enters RESTORING, reserves GPU blocks,
+//    is absent from the current step's forward batch while resident decode rows
+//    run with 0 restore ops.
+// 2. complete_restores() promotes it into running_ on the very next step with
+//    num_computed_tokens intact, 0 re-prefill, and 0 restore ops.
+TEST(KvHostTierRestoreAhead, WaitingHostHitEntersRestoringWhileResidentDecodesRunWithZeroRestoreOps) {
+    Sched s(12, 256);
+    s.bm.enable_host_tier(32, 64);
+    s.sched.set_host_restore_ahead(true);
+    s.sched.set_host_restore_caps(4, 12);
+
+    // A (4 full blocks + 5 tokens = 69 tokens) runs and caches its blocks.
+    const auto a = seq_tokens(100, 4 * kBs + 5);
+    s.sched.add_request(1, a.data(), static_cast<int32_t>(a.size()), 1);
+    s.run_until_done();
+    ASSERT_TRUE(s.sched.take_pending_restores().empty());
+
+    // B evicts all 4 of A's cached blocks to host RAM and finishes.
+    const auto b = seq_tokens(9000, 12 * kBs);
+    s.sched.add_request(2, b.data(), static_cast<int32_t>(b.size()), 1);
+    s.run_until_done();
+    ASSERT_GE(s.bm.host_tier_stats().spilled, 4u);
+
+    // Resident decode request D starts and enters decode phase.
+    const auto d = seq_tokens(20000, kBs);
+    s.sched.add_request(3, d.data(), static_cast<int32_t>(d.size()), 6);
+    s.step();  // prefill D (1 block + output)
+    ASSERT_EQ(s.sched.num_running(), 1);
+    ASSERT_TRUE(s.sched.take_pending_restores().empty());
+
+    // A's returning turn arrives while D is decoding.
+    s.sched.add_request(4, a.data(), static_cast<int32_t>(a.size()), 2);
+    const ScheduleResult& r1 = s.sched.schedule();
+    // Current forward batch contains ONLY D (resident decode), with 0 restore ops.
+    ASSERT_EQ(r1.num_scheduled, 1);
+    EXPECT_EQ(r1.req_ids[0], 3u);
+    EXPECT_TRUE(r1.host_copies.restore_blocks.empty());
+    EXPECT_TRUE(r1.host_copies.restore_slots.empty());
+    EXPECT_EQ(s.sched.num_restoring(), 1);
+    EXPECT_EQ(s.sched.num_running(), 1);
+
+    const auto jobs = s.sched.take_pending_restores();
+    ASSERT_EQ(jobs.size(), 1u);
+    EXPECT_EQ(jobs[0].req_id, 4u);
+    EXPECT_EQ(jobs[0].restore_blocks.size(), 4u);
+    EXPECT_EQ(jobs[0].restore_slots.size(), 4u);
+    for (int32_t slot : jobs[0].restore_slots) {
+        EXPECT_GT(s.bm.host_slots().async_pin_count(slot), 0);
+    }
+    EXPECT_EQ(s.bm.host_slots().debug_check(), "");
+
+    // Restoring GPU blocks are NOT yet registered in hash_map_ while DMA is in flight.
+    const Req a_req = make_req(-1, a);
+    EXPECT_FALSE(s.bm.gpu_cached(a_req.lo[0], a_req.hi[0]));
+
+    // Fold D's output and run another decode step while A is still RESTORING:
+    // D continues with 0 restore ops and A stays parked in RESTORING.
+    int32_t tok = 7001;
+    bool fin = false;
+    uint64_t did = r1.req_ids[0];
+    int32_t dridx = r1.req_indices[0];
+    s.sched.update_from_output(ModelOutput{1, &did, &dridx, &tok, &fin});
+    const ScheduleResult& r2 = s.sched.schedule();
+    ASSERT_EQ(r2.num_scheduled, 1);
+    EXPECT_EQ(r2.req_ids[0], 3u);
+    EXPECT_TRUE(r2.host_copies.restore_blocks.empty());
+    EXPECT_EQ(s.sched.num_restoring(), 1);
+    did = r2.req_ids[0];
+    dridx = r2.req_indices[0];
+    s.sched.update_from_output(ModelOutput{1, &did, &dridx, &tok, &fin});
+
+    // Background DMA finishes: complete_restores promotes A to RESTORED_READY.
+    s.sched.complete_restores({4});
+    EXPECT_EQ(s.sched.num_restoring(), 0);
+    EXPECT_EQ(s.sched.num_restored_ready(), 1);
+    for (int32_t slot : jobs[0].restore_slots) {
+        EXPECT_EQ(s.bm.host_slots().async_pin_count(slot), 0);
+    }
+    EXPECT_TRUE(s.bm.gpu_cached(a_req.lo[0], a_req.hi[0]));
+    EXPECT_EQ(s.bm.host_slots().debug_check(), "");
+
+    // Next step promotes A into running_ with num_computed intact (64), 0 re-prefill, 0 restore ops.
+    const ScheduleResult& r3 = s.sched.schedule();
+    ASSERT_EQ(r3.num_scheduled, 2);
+    EXPECT_TRUE(r3.host_copies.restore_blocks.empty());
+    bool found_a = false;
+    for (int32_t i = 0; i < r3.num_scheduled; ++i) {
+        if (r3.req_ids[i] == 4u) {
+            found_a = true;
+            EXPECT_EQ(r3.num_computed_tokens[i], 4 * kBs);
+            EXPECT_EQ(r3.num_scheduled_tokens[i], 5);
+        }
+    }
+    EXPECT_TRUE(found_a);
+    EXPECT_EQ(s.sched.num_restored_ready(), 0);
+    EXPECT_EQ(s.sched.restoring_blocks(), 0);
+    EXPECT_EQ(s.bm.host_tier_stats().restore_ahead_jobs, 1u);
+    EXPECT_EQ(s.bm.host_tier_stats().restore_ahead_completed, 1u);
+}
+
+// Window planes on: host-tier blocks and window planes both travel on
+// PendingRestoreJob, stay held while RESTORING, and resume with 0 coverage misses.
+TEST(KvHostTierRestoreAhead, WindowPlanesRestoredAheadWithoutCoverageMisses) {
+    Sched s(16, 64 + 8, 16);
+    s.sched.set_prefill_step_budget(64);
+    s.bm.enable_host_tier(64, 64, 64);
+    s.sched.set_host_restore_ahead(true);
+    s.sched.set_host_restore_caps(4, 16);
+
+    const auto a = seq_tokens(100, 165);
+    s.sched.add_request(1, a.data(), 165, 2);
+    s.run_until_done();
+    const auto b = seq_tokens(9000, 14 * kBs);
+    s.sched.add_request(2, b.data(), static_cast<int32_t>(b.size()), 1);
+    s.run_until_done();
+    ASSERT_GT(s.bm.host_tier_stats().spilled, 0u);
+    ASSERT_GT(s.bm.host_tier_stats().plane_spilled, 0u);
+
+    s.sched.add_request(3, a.data(), 165, 1);
+    const ScheduleResult& r1 = s.sched.schedule();
+    EXPECT_EQ(r1.num_scheduled, 0);
+    EXPECT_EQ(s.sched.num_restoring(), 1);
+    const auto jobs = s.sched.take_pending_restores();
+    ASSERT_EQ(jobs.size(), 1u);
+    EXPECT_EQ(jobs[0].req_id, 3u);
+    EXPECT_FALSE(jobs[0].restore_blocks.empty());
+    EXPECT_FALSE(jobs[0].restore_planes.empty());
+    for (int32_t ps : jobs[0].restore_plane_slots) {
+        EXPECT_GT(s.bm.host_plane_slots().async_pin_count(ps), 0);
+    }
+
+    s.sched.complete_restores({3});
+    for (int32_t ps : jobs[0].restore_plane_slots) {
+        EXPECT_EQ(s.bm.host_plane_slots().async_pin_count(ps), 0);
+    }
+    EXPECT_EQ(s.bm.host_plane_slots().debug_check(), "");
+
+    std::map<uint64_t, int32_t> first;
+    s.run_until_done(&first);
+    EXPECT_EQ(first[3], 160);
+    EXPECT_EQ(s.bm.window_plane_stats().coverage_misses, 0u);
+    EXPECT_EQ(s.bm.host_tier_stats().plane_restore_failed, 0u);
+    EXPECT_GT(s.bm.host_tier_stats().restore_ahead_planes, 0u);
+}
+
+// Aborting a RESTORING request holds its GPU blocks, planes, and async host pins
+// until complete_restores confirms DMA completion, then frees every block with 0 leak.
+TEST(KvHostTierRestoreAhead, AbortingRestoringHoldsBlocksUntilCompleteThenFreesWithZeroLeak) {
+    Sched s(16, 64 + 8, 16);
+    s.sched.set_prefill_step_budget(64);
+    s.bm.enable_host_tier(64, 64, 64);
+    s.sched.set_host_restore_ahead(true);
+    s.sched.set_host_restore_caps(4, 16);
+
+    const auto a = seq_tokens(100, 165);
+    s.sched.add_request(1, a.data(), 165, 1);
+    s.run_until_done();
+    const auto b = seq_tokens(9000, 14 * kBs);
+    s.sched.add_request(2, b.data(), static_cast<int32_t>(b.size()), 1);
+    s.run_until_done();
+    const int32_t free_before_restore = s.bm.num_free_blocks();
+    const int32_t held_planes_before = s.bm.window_plane_stats().held;
+    EXPECT_EQ(held_planes_before, 0);
+
+    s.sched.add_request(3, a.data(), 165, 1);
+    s.sched.schedule();
+    ASSERT_EQ(s.sched.num_restoring(), 1);
+    const auto jobs = s.sched.take_pending_restores();
+    ASSERT_EQ(jobs.size(), 1u);
+    const int32_t free_while_restoring = s.bm.num_free_blocks();
+    EXPECT_LT(free_while_restoring, free_before_restore);
+    EXPECT_GT(s.bm.window_plane_stats().held, 0);
+
+    // Abort while DMA is still in flight: GPU blocks, planes, and host pins stay held!
+    s.sched.abort_request(3);
+    s.sched.abort_request(3);  // idempotent
+    EXPECT_EQ(s.sched.num_restoring(), 0);
+    EXPECT_EQ(s.sched.num_restoring_inflight(), 1);
+    EXPECT_EQ(s.bm.num_free_blocks(), free_while_restoring)
+        << "abort must not free GPU blocks while DMA is in flight";
+    EXPECT_GT(s.bm.window_plane_stats().held, 0)
+        << "abort must not free held GPU planes while DMA is in flight";
+    for (int32_t slot : jobs[0].restore_slots) {
+        EXPECT_GT(s.bm.host_slots().async_pin_count(slot), 0);
+    }
+
+    // DMA completes: every GPU block, plane, and async host pin is released (0 leak).
+    s.sched.complete_restores({3});
+    EXPECT_EQ(s.sched.num_restoring_inflight(), 0);
+    EXPECT_EQ(s.sched.restoring_blocks(), 0);
+    EXPECT_EQ(s.bm.num_free_blocks(), free_before_restore);
+    EXPECT_EQ(s.bm.window_plane_stats().held, 0);
+    EXPECT_EQ(s.bm.host_tier_stats().restore_ahead_aborted, 1u);
+    EXPECT_EQ(s.bm.host_slots().debug_check(), "");
+    EXPECT_EQ(s.bm.host_plane_slots().debug_check(), "");
+}
+
+// In-flight caps bound concurrent restoring requests/blocks without deadlocking a
+// single large request, and host_restore_ahead=false preserves legacy synchronous
+// in-step restores bit-for-bit.
+TEST(KvHostTierRestoreAhead, InFlightCapsBoundConcurrentRestoresAndOffModeMatchesLegacyBitForBit) {
+    // Part 1: max_restoring_reqs=1 caps concurrent restores to 1.
+    {
+        Sched s(24, 256);
+        s.bm.enable_host_tier(64, 64);
+        s.sched.set_host_restore_ahead(true);
+        s.sched.set_host_restore_caps(/*max_restoring_reqs=*/1, /*max_restoring_blocks=*/3);
+
+        const auto a1 = seq_tokens(100, 4 * kBs + 4);
+        const auto a2 = seq_tokens(500, 4 * kBs + 4);
+        s.sched.add_request(1, a1.data(), static_cast<int32_t>(a1.size()), 1);
+        s.sched.add_request(2, a2.data(), static_cast<int32_t>(a2.size()), 1);
+        s.run_until_done();
+        const auto evict = seq_tokens(9000, 20 * kBs);
+        s.sched.add_request(3, evict.data(), static_cast<int32_t>(evict.size()), 1);
+        s.run_until_done();
+
+        // Both a1 and a2 return: a1 (4 blocks > max_blocks=3!) is still admitted
+        // because restoring_blocks==0 (liveness guarantee), while a2 is held back
+        // by both max_restoring_reqs=1 and max_restoring_blocks=3.
+        s.sched.add_request(4, a1.data(), static_cast<int32_t>(a1.size()), 1);
+        s.sched.add_request(5, a2.data(), static_cast<int32_t>(a2.size()), 1);
+        s.sched.schedule();
+        EXPECT_EQ(s.sched.num_restoring(), 1);
+        EXPECT_EQ(s.sched.num_waiting(), 1);
+        EXPECT_GT(s.bm.host_tier_stats().restore_ahead_cap_waits, 0u);
+        const auto jobs1 = s.sched.take_pending_restores();
+        ASSERT_EQ(jobs1.size(), 1u);
+        EXPECT_EQ(jobs1[0].req_id, 4u);
+
+        // Complete req 4 and let it promote & finish; req 5 then enters RESTORING.
+        s.sched.complete_restores({4});
+        s.step();  // req 4 enters running_ and finishes; req 5 starts restoring
+        const auto jobs2 = s.sched.take_pending_restores();
+        ASSERT_EQ(jobs2.size(), 1u);
+        EXPECT_EQ(jobs2[0].req_id, 5u);
+        s.sched.complete_restores({5});
+        s.run_until_done();
+    }
+
+    // Part 2: host_restore_ahead=false runs legacy synchronous in-step restores bit-for-bit.
+    {
+        Sched s(12, 256);
+        s.bm.enable_host_tier(32, 64);
+        s.sched.set_host_restore_ahead(false);
+
+        const auto a = seq_tokens(100, 4 * kBs + 5);
+        s.sched.add_request(1, a.data(), static_cast<int32_t>(a.size()), 1);
+        s.run_until_done();
+        const auto b = seq_tokens(9000, 12 * kBs);
+        s.sched.add_request(2, b.data(), static_cast<int32_t>(b.size()), 1);
+        s.run_until_done();
+
+        s.sched.add_request(3, a.data(), static_cast<int32_t>(a.size()), 1);
+        const ScheduleResult& r = s.sched.schedule();
+        ASSERT_EQ(r.num_scheduled, 1);
+        EXPECT_EQ(r.req_ids[0], 3u);
+        EXPECT_EQ(r.num_computed_tokens[0], 4 * kBs);
+        EXPECT_EQ(r.host_copies.restore_blocks.size(), 4u);
+        EXPECT_TRUE(s.sched.take_pending_restores().empty());
+        EXPECT_EQ(s.sched.num_restoring(), 0);
+    }
+}
+
+// When a 0-scheduled-row step pops cached GPU blocks for an async restore job,
+// the resulting spills attach to the job as prerequisite spills so the host tier
+// flushes them before writing the reused GPU blocks.
+TEST(KvHostTierRestoreAhead, PrereqSpillsAttachedWhenZeroRowsScheduled) {
+    Sched s(8, 256);
+    s.bm.enable_host_tier(32, 64);
+    s.sched.set_host_restore_ahead(true);
+    s.sched.set_host_restore_caps(4, 8);
+
+    const auto a = seq_tokens(100, 4 * kBs + 4);
+    s.sched.add_request(1, a.data(), static_cast<int32_t>(a.size()), 1);
+    s.run_until_done();
+    // B fills all 8 GPU blocks (evicting A to host) and caches all 8 blocks on GPU.
+    const auto b = seq_tokens(9000, 8 * kBs);
+    s.sched.add_request(2, b.data(), static_cast<int32_t>(b.size()), 1);
+    s.run_until_done();
+
+    // Idle engine: A returns alone -> pops 4 of B's cached GPU blocks (spills!)
+    // while scheduling 0 forward rows.
+    s.sched.add_request(3, a.data(), static_cast<int32_t>(a.size()), 1);
+    const ScheduleResult& r = s.sched.schedule();
+    EXPECT_EQ(r.num_scheduled, 0);
+    EXPECT_TRUE(s.bm.pending_host_copies().empty())
+        << "prerequisite spills must be drained onto the PendingRestoreJob";
+    const auto jobs = s.sched.take_pending_restores();
+    ASSERT_EQ(jobs.size(), 1u);
+    EXPECT_TRUE(jobs[0].has_prereq_spills());
+    EXPECT_EQ(jobs[0].prereq_spill_blocks.size(), 4u);
+    EXPECT_EQ(jobs[0].restore_blocks.size(), 4u);
+    s.sched.complete_restores({3});
+    s.run_until_done();
+}
+
+// Destination window planes stay unlinked from plane_of_[b] while DMA is in
+// flight so a concurrent request sharing GPU-cached block b cannot bypass
+// restore-ahead and read an uninitialized plane; committing two concurrent
+// restores for the same block's plane deduplicates without leaking a plane.
+TEST(KvHostTierRestoreAhead, UnlinkedWindowPlanesStayHiddenUntilCommitAndDedupeConcurrentRestores) {
+    // 32 GPU blocks (plenty so A's 4 blocks stay GPU-cached), but only 4 GPU
+    // window planes (window=16) so B's chunks exhaust free_planes_ and evict
+    // A's cached plane to host RAM while A's blocks remain on GPU.
+    Sched s(32, 64 + 8, 4);
+    s.sched.set_prefill_step_budget(64);
+    s.bm.enable_host_tier(64, 64, 64);
+    s.sched.set_host_restore_ahead(true);
+    s.sched.set_host_restore_caps(4, 32);
+
+    const auto a = seq_tokens(100, 4 * kBs + 5);  // 4 full blocks + 5 tokens
+    s.sched.add_request(1, a.data(), static_cast<int32_t>(a.size()), 1);
+    s.run_until_done();
+
+    // 4 distinct 4-block requests (total 21 < 32 GPU blocks so A's 4 blocks
+    // stay GPU-cached) each leave an end plane, filling all 4 planes and
+    // evicting A's cached plane to host RAM.
+    for (int k = 0; k < 4; ++k) {
+        const auto b = seq_tokens(9000 + k * 500, 4 * kBs + 1);
+        s.sched.add_request(static_cast<uint64_t>(10 + k), b.data(),
+                            static_cast<int32_t>(b.size()), 1);
+        s.run_until_done();
+    }
+
+    const Req a_req = make_req(-1, a);
+    ASSERT_TRUE(s.bm.gpu_cached(a_req.lo[3], a_req.hi[3]))
+        << "A's last prefix block should remain cached on GPU";
+    const int32_t gpu_blk3 = s.bm.find_longest_cache_hit(a_req.lo.data(), a_req.hi.data(), 4, nullptr) == 4
+                                 ? [&]() {
+                                       std::vector<int32_t> ids(4, -1);
+                                       s.bm.find_longest_cache_hit(a_req.lo.data(), a_req.hi.data(), 4, ids.data());
+                                       return ids[3];
+                                   }()
+                                 : -1;
+    ASSERT_GE(gpu_blk3, 0);
+    ASSERT_EQ(s.bm.plane_of(gpu_blk3), -1)
+        << "A's window plane should have been evicted to host RAM";
+    ASSERT_GT(s.bm.host_tier_stats().plane_spilled, 0u);
+
+    // Two concurrent returning requests hit A's GPU blocks + host-resident plane.
+    s.sched.add_request(3, a.data(), static_cast<int32_t>(a.size()), 1);
+    s.sched.add_request(4, a.data(), static_cast<int32_t>(a.size()), 1);
+    const ScheduleResult& r1 = s.sched.schedule();
+    EXPECT_EQ(r1.num_scheduled, 0)
+        << "neither request may run before the host-resident plane finishes restoring";
+    EXPECT_EQ(s.sched.num_restoring(), 2)
+        << "second concurrent request must also enter RESTORING rather than reading an unlinked plane";
+    EXPECT_EQ(s.bm.plane_of(gpu_blk3), -1)
+        << "plane_of_[b] must stay -1 until commit_async_restore";
+
+    const auto jobs = s.sched.take_pending_restores();
+    ASSERT_EQ(jobs.size(), 2u);
+    EXPECT_FALSE(jobs[0].restore_planes.empty());
+    EXPECT_FALSE(jobs[1].restore_planes.empty());
+
+    // First completes: links plane onto gpu_blk3. Second completes: deduplicates
+    // its redundant reserved plane back to free_planes_ with zero leak.
+    s.sched.complete_restores({3});
+    EXPECT_GE(s.bm.plane_of(gpu_blk3), 0);
+    s.sched.complete_restores({4});
+    EXPECT_EQ(s.sched.num_restoring_inflight(), 0);
+    EXPECT_EQ(s.sched.num_restored_ready(), 2);
+
+    std::map<uint64_t, int32_t> first;
+    s.run_until_done(&first);
+    EXPECT_EQ(first[3], 4 * kBs);
+    EXPECT_EQ(first[4], 4 * kBs);
+    EXPECT_EQ(s.bm.window_plane_stats().coverage_misses, 0u);
+    EXPECT_EQ(s.bm.window_plane_stats().held, 0)
+        << "all held/deduplicated window planes must be released when both requests finish";
+    EXPECT_EQ(s.bm.host_plane_slots().debug_check(), "");
 }
 
 }  // namespace

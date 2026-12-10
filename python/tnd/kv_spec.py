@@ -28,6 +28,7 @@ server's auto-config can use it before a model exists.
 from __future__ import annotations
 
 import math
+import numbers
 import os
 from dataclasses import dataclass, field
 
@@ -35,6 +36,7 @@ import torch
 
 __all__ = [
     "LaneSpec", "CacheSpec", "FORMATS",
+    "RETENTION_FOR_SPACE", "SPACE_FOR_RETENTION", "RETENTIONS",
     "NATIVE", "ENGINE_FP8", "FP32", "INT64", "MXFP4", "FP8_PAGE", "FP8_SPLIT", "FP8_B32",
     "FP4_E4M3",
     "KV_STORAGE_MODES", "AWAITING_PROBE", "register_lane_reader", "reader_reason",
@@ -43,7 +45,8 @@ __all__ = [
     "KV_STORAGE_DEFAULT", "kv_storage_mode", "kv_storage_lanes", "MODEL_LANES", "fp8_page_row_bytes", "fp8_page_bytes",
     "format_entry_bytes", "dense_cache_spec", "mla_cache_spec", "v4_cache_spec",
     "dense_cache_spec_from_config", "mla_cache_spec_from_config", "declared_spec",
-    "family_default_spec", "WindowRingLayout", "window_ring_layout", "window_ring_cache_spec",
+    "family_default_spec", "cache_spec_from_config", "resolve_config_block_size",
+    "WindowRingLayout", "window_ring_layout", "window_ring_cache_spec",
     "WINDOW_RING_SWITCH", "window_ring_switched_off",
 ]
 
@@ -183,6 +186,16 @@ def format_entry_bytes(fmt: str, width: int, *, dtype=None, rope: int = 0) -> fl
 
 # ---- lanes and the spec -------------------------------------------------------
 
+#: Bijection between a lane's index space and its lifecycle retention class.
+RETENTION_FOR_SPACE = {
+    "blocks": "prefix_persistent",
+    "planes": "boundary_resume",
+    "requests": "active_ephemeral",
+}
+SPACE_FOR_RETENTION = {v: k for k, v in RETENTION_FOR_SPACE.items()}
+RETENTIONS = tuple(RETENTION_FOR_SPACE.values())
+
+
 @dataclass(frozen=True)
 class LaneSpec:
     """One lane of a model's KV cache.
@@ -202,7 +215,16 @@ class LaneSpec:
     ``readers``: the names of every code path that reads this lane (e.g.
     ``index_score``). `decide_lane_storage` stores the lane in ``declared`` only
     when each of them has an in-place reader for that format
-    (`register_lane_reader`) and is measured safe (`MEASURED_SAFE`)."""
+    (`register_lane_reader`) and is cleared either by `MEASURED_SAFE` or by the
+    load-time analytical selector (`tnd.kv_selector`).
+
+    ``overlap_tokens``: number of sequence tokens overlapping between consecutive
+    windows along this lane (e.g. ``4`` for CSA ratio-4 overlapping windows,
+    ``0`` for dense, MLA, and HCA lanes).
+    ``retention``: lifecycle retention class bijective with ``space``
+    (``prefix_persistent`` <-> ``blocks``, ``boundary_resume`` <-> ``planes``,
+    ``active_ephemeral`` <-> ``requests``); auto-derived from ``space`` when
+    omitted, validated for consistency when supplied."""
     name: str
     layers: int
     width: int
@@ -216,16 +238,47 @@ class LaneSpec:
     note: str = ""
     declared: str = ""
     readers: tuple = ()
+    overlap_tokens: int = 0
+    retention: str = ""
 
     def __post_init__(self):
         if self.format not in FORMATS:
             raise ValueError(f"lane {self.name}: unknown format {self.format!r}")
         if self.declared and self.declared not in FORMATS:
             raise ValueError(f"lane {self.name}: unknown declared format {self.declared!r}")
-        if self.space not in ("blocks", "planes", "requests"):
+        if self.space not in RETENTION_FOR_SPACE:
             raise ValueError(f"lane {self.name}: unknown index space {self.space!r}")
         if self.format == NATIVE and self.dtype is None:
             raise ValueError(f"lane {self.name}: a native lane needs its dtype")
+        if int(self.ratio) < 0:
+            raise ValueError(f"lane {self.name}: ratio must be non-negative, got {self.ratio!r}")
+        if int(self.overlap_tokens) < 0:
+            raise ValueError(
+                f"lane {self.name}: overlap_tokens must be non-negative, got {self.overlap_tokens!r}"
+            )
+        expected_retention = RETENTION_FOR_SPACE[self.space]
+        if not self.retention:
+            object.__setattr__(self, "retention", expected_retention)
+        else:
+            if self.retention not in SPACE_FOR_RETENTION:
+                raise ValueError(
+                    f"lane {self.name}: unknown retention {self.retention!r}; "
+                    f"expected one of {RETENTIONS}"
+                )
+            expected_space = SPACE_FOR_RETENTION[self.retention]
+            if expected_space != self.space:
+                raise ValueError(
+                    f"lane {self.name}: retention {self.retention!r} requires "
+                    f"space={expected_space!r}, got space={self.space!r}"
+                )
+
+    @property
+    def stride_tokens(self) -> int:
+        """Sequence stride in tokens per entry: ``ratio`` when ``ratio > 0``,
+        ``1`` for a block-indexed fixed-entry lane, else ``0``."""
+        if self.ratio > 0:
+            return int(self.ratio)
+        return 1 if self.space == "blocks" else 0
 
     def entries_per_block(self, block_size: int) -> int:
         if self.ratio == 0:
@@ -288,9 +341,51 @@ class CacheSpec:
         return (f"KV cache spec ({self.family}, block_size {block_size}): {lanes}; "
                 f"{self.bytes_per_block(block_size)} B/block")
 
+    def min_block_size(self, kernel_page_align: int = 16) -> int:
+        """Smallest legal block size (tokens per block) for this spec: the least
+        common multiple of ``kernel_page_align`` and every positive
+        ``stride_tokens`` across all lanes."""
+        align = int(kernel_page_align)
+        if align <= 0:
+            raise ValueError(f"kernel_page_align must be positive, got {kernel_page_align!r}")
+        bs = align
+        for ln in self.lanes:
+            s = ln.stride_tokens
+            if s > 0:
+                bs = math.lcm(bs, s)
+        return bs
+
+    def resolve_block_size(self, requested: int | None, *, default_block_size: int = 16,
+                           kernel_page_align: int = 16) -> int:
+        """Resolve ``requested`` against `min_block_size`.
+
+        When ``requested`` is ``None``, returns ``max(default_block_size, min_bs)``
+        aligned up to a multiple of ``min_bs``. When ``requested`` is explicit and
+        not a positive multiple of ``min_bs``, raises ``ValueError`` naming the
+        required multiple."""
+        min_bs = self.min_block_size(kernel_page_align=kernel_page_align)
+        if requested is None:
+            default = int(default_block_size)
+            if default <= 0:
+                raise ValueError(
+                    f"default_block_size must be positive, got {default_block_size!r}"
+                )
+            if default <= min_bs:
+                return min_bs
+            return math.ceil(default / min_bs) * min_bs
+        req = int(requested)
+        if req <= 0 or req % min_bs != 0:
+            raise ValueError(
+                f"block_size={req} is incompatible with {self.family} cache spec: "
+                f"must be a positive multiple of {min_bs}"
+            )
+        return req
+
     def with_lane(self, name: str, **changes) -> "CacheSpec":
         """A copy with lane ``name`` changed (`dataclasses.replace` on it)."""
         from dataclasses import replace
+        if "space" in changes and "retention" not in changes:
+            changes = {**changes, "retention": ""}
         return replace(self, lanes=tuple(replace(ln, **changes) if ln.name == name else ln
                                          for ln in self.lanes))
 
@@ -321,7 +416,7 @@ _READERS: dict = {}
 #: Kernel modules that register readers when imported. A module that fails to
 #: import registers nothing, so its readers count as absent.
 READER_MODULES = ("tnd.kernels.v4_index_score", "tnd.kernels.v4_sparse_attn_split",
-                  "tnd.kernels.v4_flashmla_prefill")
+                  "tnd.kernels.v4_flashmla_prefill", "tnd.kernels.v4_fi_sparse_decode")
 
 
 def register_lane_reader(path: str, fmt: str, available) -> None:
@@ -448,10 +543,18 @@ class LaneDecision:
     detected: str = ""
     samples: int = 0
     bytes_per_entry: int = 0
+    verdict: object = None
 
     def line(self) -> str:
         det = f", detected {self.detected} from {self.samples} entries" if self.detected else ""
         if self.format != NATIVE:
+            if self.verdict is not None:
+                return (
+                    f"KV lane {self.lane}: stored {self.format} ({self.bytes_per_entry} B/entry): "
+                    f"declared {self.declared}{det}, readers in place, "
+                    f"analytical selector [{self.verdict.mode}] "
+                    f"({self.verdict.step_delta_pct * 100.0:+.2f}% step)"
+                )
             return (f"KV lane {self.lane}: stored {self.format} ({self.bytes_per_entry} B/entry): "
                     f"declared {self.declared}{det}, readers in place, measured safe")
         return (f"KV lane {self.lane}: stored native ({self.bytes_per_entry} B/entry): {self.why}"
@@ -469,19 +572,56 @@ def _declared_reason(lane: LaneSpec, env) -> str:
     return ""
 
 
-def _reader_reason(lane: LaneSpec, device) -> str:
-    """Checks (c) and (d): known before any forward."""
+def _reader_avail_reason(lane: LaneSpec, device) -> str:
+    """Check (c): every read path has an available reader on ``device``."""
     if not lane.readers:
         return "(c) the model names no read path for this lane"
     for p in lane.readers:
         why = reader_reason(p, lane.declared, device)
         if why:
             return f"(c) {why}"
+    return ""
+
+
+def _safety_decision(lane: LaneSpec, device, *, env=None, probes=None,
+                     block_size: int = 128, cache_only: bool = False) -> tuple[str, object]:
+    """Check (d): ``MEASURED_UNSAFE`` / ``MEASURED_SAFE``, else the load-time
+    analytical selector (`tnd.kv_selector`) when enabled."""
+    for p in lane.readers:
+        if (p, lane.declared) in MEASURED_UNSAFE:
+            return f"(d) {safe_reason(p, lane.declared, device)}", None
+    first_safe_why = ""
     for p in lane.readers:
         why = safe_reason(p, lane.declared, device)
         if why:
-            return f"(d) {why}"
-    return ""
+            first_safe_why = why
+            break
+    if not first_safe_why:
+        return "", None
+
+    from tnd.kv_selector import analytical_select_enabled, select_lane_format
+    if not analytical_select_enabled(env):
+        return f"(d) {first_safe_why}", None
+
+    verdict = select_lane_format(
+        lane, lane.declared, device, exact=True, probes=probes,
+        block_size=block_size, env=env, cache_only=cache_only,
+    )
+    if verdict.accept:
+        return "", verdict
+    if verdict.mode == "unprobed":
+        return f"(d) {first_safe_why}", verdict
+    return f"(d) analytical selector rejected [{verdict.mode}]: {verdict.reason}", verdict
+
+
+def _reader_reason(lane: LaneSpec, device, *, env=None, probes=None,
+                   block_size: int = 128) -> str:
+    """Checks (c) and (d): known before any forward."""
+    why = _reader_avail_reason(lane, device)
+    if why:
+        return why
+    why, _ = _safety_decision(lane, device, env=env, probes=probes, block_size=block_size)
+    return why
 
 
 def _candidate(lane: LaneSpec) -> bool:
@@ -491,13 +631,16 @@ def _candidate(lane: LaneSpec) -> bool:
 
 
 def decide_lane_storage(spec: CacheSpec, samples: dict | None, device, *, env=None,
-                        assume_exact: bool = False) -> tuple[CacheSpec, list]:
+                        assume_exact: bool = False, probes=None,
+                        block_size: int = 128) -> tuple[CacheSpec, list]:
     """The load-time decision of every lane's format (checks (a)-(d) above).
 
     ``samples``: ``{lane name: (values [N, W], rope)}`` the model's writers stored
     on a pool where the candidate lanes were native (the model's
     ``kv_lane_samples``). ``assume_exact``: skip (b) (auto-config's estimate before
     the load, which has no values yet; the built pool still runs (b)).
+    ``probes``: optional per-phase timing probes forwarded to `tnd.kv_selector`
+    when ``MEASURED_SAFE`` has no entry for a lane's readers.
 
     Returns the spec with each candidate lane's ``format`` and ``reason`` set, and
     one `LaneDecision` per candidate lane. Under ``native`` and ``model`` the
@@ -507,6 +650,7 @@ def decide_lane_storage(spec: CacheSpec, samples: dict | None, device, *, env=No
     mode = kv_storage_mode(env)
     out: dict[str, tuple[str, str]] = {}
     info: dict[str, tuple[str, int]] = {}
+    verdicts: dict[str, object] = {}
     for ln in spec.lanes:
         if not _candidate(ln):
             continue
@@ -530,7 +674,14 @@ def decide_lane_storage(spec: CacheSpec, samples: dict | None, device, *, env=No
                     why = (f"(b) the values are not on the {ln.declared} grid "
                            f"(the probe found {det})")
         if not why:
-            why = _reader_reason(ln, device)
+            why = _reader_avail_reason(ln, device)
+        if not why:
+            why, verdict = _safety_decision(
+                ln, device, env=env, probes=probes, block_size=block_size,
+                cache_only=assume_exact and probes is None,
+            )
+            if verdict is not None:
+                verdicts[ln.name] = verdict
         out[ln.name] = (ln.declared, "") if not why else (NATIVE, why)
     # one storage class per kind
     for name, (fmt, _) in list(out.items()):
@@ -549,7 +700,8 @@ def decide_lane_storage(spec: CacheSpec, samples: dict | None, device, *, env=No
         spec = spec.with_lane(ln.name, format=fmt, reason="" if fmt != NATIVE else why)
         det, n = info.get(ln.name, ("", 0))
         decisions.append(LaneDecision(ln.name, ln.declared, fmt, why, det, n,
-                                      int(spec.lane(ln.name).bytes_per_entry)))
+                                      int(spec.lane(ln.name).bytes_per_entry),
+                                      verdict=verdicts.get(ln.name)))
     return spec, decisions
 
 
@@ -572,9 +724,10 @@ def dense_cache_spec(*, num_layers: int, num_kv_heads: int, head_dim: int, dtype
     `ENGINE_FP8`, recorded as the engine's choice."""
     width = int(num_kv_heads) * int(head_dim)
     fp8 = kv_dtype is not None and kv_dtype != dtype and _elem(kv_dtype) == 1
-    kw = dict(format=ENGINE_FP8, dtype=dtype,
+    kw = dict(format=ENGINE_FP8, dtype=dtype, overlap_tokens=0, retention="prefix_persistent",
               reason="engine choice: --kv-cache-dtype fp8_e4m3fn, lossy") if fp8 else dict(
-                  format=NATIVE, dtype=kv_dtype if kv_dtype is not None else dtype)
+                  format=NATIVE, dtype=kv_dtype if kv_dtype is not None else dtype,
+                  overlap_tokens=0, retention="prefix_persistent")
     return CacheSpec("dense", (LaneSpec("keys", int(num_layers), width, **kw),
                                LaneSpec("values", int(num_layers), width, **kw)))
 
@@ -585,7 +738,8 @@ def mla_cache_spec(*, num_layers: int, kv_lora_rank: int, qk_rope_head_dim: int,
     ``kv_lora_rank + qk_rope_head_dim`` values, in the model dtype."""
     return CacheSpec("mla", (LaneSpec("latent", int(num_layers),
                                       int(kv_lora_rank) + int(qk_rope_head_dim),
-                                      dtype=dtype),))
+                                      dtype=dtype, overlap_tokens=0,
+                                      retention="prefix_persistent"),))
 
 
 def v4_cache_spec(*, n_window_rows: int, head_dim: int, rope_dim: int, ratio_counts: dict,
@@ -633,31 +787,41 @@ def v4_cache_spec(*, n_window_rows: int, head_dim: int, rope_dim: int, ratio_cou
                          "state_space='planes' needs window_space='planes'")
     lanes = [LaneSpec("window", int(n_window_rows), int(head_dim), format=window_format,
                       space=window_space, rope=int(rope_dim), dtype=dtype,
-                      reason=window_reason)]
+                      reason=window_reason, overlap_tokens=0,
+                      retention=RETENTION_FOR_SPACE[window_space])]
     for r, layers in sorted(ratio_counts.items()):
         if not r or not layers:
             continue
         coff = coff_for_ratio(r)
+        overlap = int(r) if is_overlap_ratio(r) else 0
         lanes.append(LaneSpec(f"entries_r{r}", int(layers), int(head_dim), ratio=int(r),
                               format=entries_format, reason=entries_reason,
                               rope=int(rope_dim), dtype=dtype,
+                              overlap_tokens=overlap, retention="prefix_persistent",
                               note="reference: fp8 e4m3, block-64 UE8M0 scales, RoPE bf16"))
         if is_overlap_ratio(r):
             r_space = state_space
         else:
             r_space = "blocks" if hca_state_in_blocks else "requests"
         lanes.append(LaneSpec(f"state_r{r}", int(layers), int(head_dim), format=FP32,
-                              space=r_space, ratio=0, fixed_entries=3 * coff))
+                              space=r_space, ratio=0, fixed_entries=3 * coff,
+                              overlap_tokens=overlap,
+                              retention=RETENTION_FOR_SPACE[r_space]))
         idx = index_head_dims.get(r)
         if idx:
+            idx_state_space = r_space if is_overlap_ratio(r) else "blocks"
             lanes.append(LaneSpec("index_keys", int(layers), int(idx), format=index_format,
-                                  ratio=int(r), dtype=dtype, reason=index_reason))
+                                  ratio=int(r), dtype=dtype, reason=index_reason,
+                                  overlap_tokens=overlap, retention="prefix_persistent"))
             lanes.append(LaneSpec("index_state", int(layers), int(idx), format=FP32,
-                                  space=r_space if is_overlap_ratio(r) else "blocks",
-                                  ratio=0, fixed_entries=3 * coff))
+                                  space=idx_state_space,
+                                  ratio=0, fixed_entries=3 * coff,
+                                  overlap_tokens=overlap,
+                                  retention=RETENTION_FOR_SPACE[idx_state_space]))
             if index_mx4_copy and index_format != MXFP4:
                 lanes.append(LaneSpec("index_keys_mx4", int(layers), int(idx), format=MXFP4,
-                                      ratio=int(r),
+                                      ratio=int(r), overlap_tokens=overlap,
+                                      retention="prefix_persistent",
                                       reason="copy for DeepGEMM beside native keys"))
     declared, readers = declared or {}, readers or {}
     lanes = [_replace(ln, declared=declared.get(lane_kind(ln.name), ""),
@@ -712,6 +876,141 @@ def declared_spec(model, config, *, block_size: int, num_layers: int, num_kv_hea
         return v4_cache_spec_from_config(config, block_size)
     return family_default_spec(config, num_layers=num_layers, num_kv_heads=num_kv_heads,
                                head_dim=head_dim, dtype=dtype, kv_dtype=kv_dtype)
+
+
+def _int_attr(obj, name: str, default: int = 0) -> int:
+    val = getattr(obj, name, None)
+    if isinstance(val, bool) or not isinstance(val, numbers.Integral):
+        return default
+    return int(val)
+
+
+def cache_spec_from_config(config, *, dtype=torch.bfloat16, kv_dtype=None) -> CacheSpec:
+    """Derive a `CacheSpec` from an HF config before weights are loaded.
+
+    Handles DeepSeek-V4.1, DeepSeek-V4 (via ``compress_ratios``), MLA
+    (``kv_lora_rank``), gpt-oss window ring, dense configs, and minimal stub
+    configs used in unit tests."""
+    v41_cfg = getattr(config, "v41", None)
+    if (v41_cfg is not None and type(v41_cfg).__name__ == "V41Config"
+            and _int_attr(v41_cfg, "head_dim") > 0):
+        from tnd.models.deepseek_v41_budget import v41_cache_spec
+        return v41_cache_spec(v41_cfg)
+
+    mt = getattr(config, "model_type", None)
+    arch = getattr(config, "architectures", None)
+    mt_str = mt if isinstance(mt, str) else None
+    arch_seq = arch if isinstance(arch, (list, tuple)) and all(isinstance(a, str) for a in arch) else None
+    if mt_str is not None or arch_seq is not None:
+        from tnd.models.deepseek_v41 import is_deepseek_v41
+        if is_deepseek_v41(mt_str, arch_seq):
+            return CacheSpec("v41", (), model_owned=True)
+
+    try:
+        from tnd.kv_cache import v4_ratios_sliced
+        ratios = v4_ratios_sliced(config)
+    except Exception:  # noqa: BLE001
+        ratios = None
+    if (isinstance(ratios, (list, tuple)) and ratios
+            and all(isinstance(r, numbers.Integral) and not isinstance(r, bool) for r in ratios)):
+        if _int_attr(config, "head_dim") > 0:
+            from tnd.models.deepseek_v4_runner import v4_cache_spec_from_config
+            spec = v4_cache_spec_from_config(config, 128)
+            if spec is not None:
+                return spec
+        # Config declares compress_ratios without full dims: derive stride lanes directly
+        counts: dict[int, int] = {}
+        for r in ratios:
+            ri = int(r)
+            if ri > 0:
+                counts[ri] = counts.get(ri, 0) + 1
+        if counts:
+            lanes = tuple(
+                LaneSpec(f"entries_r{r}", n, 1, ratio=r, dtype=dtype,
+                         overlap_tokens=r if r == 4 else 0, retention="prefix_persistent")
+                for r, n in sorted(counts.items())
+            )
+            return CacheSpec("v4", lanes, model_owned=True)
+
+    if mt_str is not None or arch_seq is not None:
+        from tnd.models.deepseek_v41 import is_deepseek_v4
+        if is_deepseek_v4(mt_str, arch_seq):
+            return CacheSpec(
+                "v4",
+                (LaneSpec("entries_r128", 1, 1, ratio=128, dtype=dtype,
+                          overlap_tokens=0, retention="prefix_persistent"),),
+                model_owned=True,
+            )
+
+    kv_lora_rank = _int_attr(config, "kv_lora_rank")
+    if kv_lora_rank > 0:
+        return mla_cache_spec(
+            num_layers=max(1, _int_attr(config, "num_hidden_layers", 1)),
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=_int_attr(config, "qk_rope_head_dim", 0),
+            dtype=dtype,
+        )
+
+    n_layers = _int_attr(config, "num_hidden_layers")
+    n_heads = _int_attr(config, "num_attention_heads")
+    head_dim = _int_attr(config, "head_dim")
+    hidden_size = _int_attr(config, "hidden_size")
+    if head_dim <= 0 and n_heads > 0 and hidden_size > 0:
+        head_dim = hidden_size // n_heads
+    n_kv_heads = _int_attr(config, "num_key_value_heads") or n_heads
+    if n_layers > 0 and n_kv_heads > 0 and head_dim > 0:
+        ring = window_ring_layout(config) if _int_attr(config, "sliding_window") > 0 else None
+        if ring is not None:
+            return window_ring_cache_spec(
+                ring, num_kv_heads=n_kv_heads, head_dim=head_dim,
+                dtype=dtype, kv_dtype=kv_dtype,
+            )
+        return dense_cache_spec(
+            num_layers=n_layers, num_kv_heads=n_kv_heads, head_dim=head_dim,
+            dtype=dtype, kv_dtype=kv_dtype,
+        )
+
+    return CacheSpec("dense", ())
+
+
+def resolve_config_block_size(
+    config,
+    requested: int | None = None,
+    *,
+    default_block_size: int = 16,
+    kernel_page_align: int = 16,
+    model=None,
+    dtype=torch.bfloat16,
+    kv_dtype=None,
+) -> tuple[int, CacheSpec]:
+    """Resolve ``requested`` block size from a model or HF config's `CacheSpec`.
+
+    Returns ``(block_size, spec)``. Uses ``model``'s declared spec when available
+    and falls back to `cache_spec_from_config`. DeepSeek-V4.1 defaults its block
+    size to its sliding window (128 tokens) when ``requested`` is ``None``."""
+    spec = None
+    if model is not None and callable(getattr(model, "kv_cache_spec", None)):
+        probe_bs = (int(requested) if (requested is not None and int(requested) > 0)
+                    else max(int(default_block_size), 128))
+        n_layers = max(1, _int_attr(config, "num_hidden_layers", 1))
+        n_heads = max(1, _int_attr(config, "num_attention_heads", 1))
+        n_kv = _int_attr(config, "num_key_value_heads") or n_heads
+        hd = _int_attr(config, "head_dim") or max(1, _int_attr(config, "hidden_size", n_heads) // n_heads)
+        spec = declared_spec(
+            model, config, block_size=probe_bs, num_layers=n_layers,
+            num_kv_heads=n_kv, head_dim=hd, dtype=dtype, kv_dtype=kv_dtype,
+        )
+    if spec is None:
+        spec = cache_spec_from_config(config, dtype=dtype, kv_dtype=kv_dtype)
+    default_bs = int(default_block_size)
+    if spec.family == "v41":
+        v41_obj = getattr(config, "v41", None)
+        win = _int_attr(v41_obj, "window_size") or _int_attr(config, "sliding_window") or 128
+        default_bs = max(default_bs, win)
+    bs = spec.resolve_block_size(
+        requested, default_block_size=default_bs, kernel_page_align=kernel_page_align,
+    )
+    return bs, spec
 
 
 def family_default_spec(config, *, num_layers: int, num_kv_heads: int, head_dim: int,
@@ -885,6 +1184,7 @@ def window_ring_cache_spec(layout: WindowRingLayout, *, num_kv_heads: int, head_
                             head_dim=head_dim, dtype=dtype, kv_dtype=kv_dtype)
     width = int(num_kv_heads) * int(head_dim)
     kw = dict(format=base.lanes[0].format, dtype=base.lanes[0].dtype,
+              overlap_tokens=0, retention="active_ephemeral",
               reason=f"window ring: the last {layout.window} tokens, R blocks per request")
     ring = (LaneSpec("window_keys", len(layout.window_layers), width, space="requests", **kw),
             LaneSpec("window_values", len(layout.window_layers), width, space="requests", **kw))

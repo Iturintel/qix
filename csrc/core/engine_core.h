@@ -725,7 +725,7 @@ public:
     struct MetricsSnapshot {
         int64_t pool_tokens;
         KvDemand::Stats kv_demand;
-        int32_t num_running, num_waiting, num_total_blocks, num_free_blocks;
+        int32_t num_running, num_waiting, num_restoring, num_total_blocks, num_free_blocks;
         int32_t host_num_slots, host_slots_used;
         bool host_tier_enabled;
         int64_t fit_cap_refusals, draft_reserve_estimate_tokens;
@@ -742,6 +742,7 @@ public:
         const auto host = block_mgr_.host_tier_stats();
         return {scheduler_.kv_pool_tokens(), scheduler_.kv_demand_stats(),
                 scheduler_.num_running(), scheduler_.num_waiting(),
+                scheduler_.num_restoring(),
                 block_mgr_.num_total_blocks(), block_mgr_.num_free_blocks(),
                 host.num_slots, host.slots_used, block_mgr_.host_tier_enabled(),
                 scheduler_.fit_cap_refusals(), scheduler_.draft_reserve_estimate_tokens(),
@@ -805,6 +806,55 @@ public:
     int32_t num_waiting() const {
         std::lock_guard<std::mutex> lk(engine_mu_);
         return scheduler_.num_waiting();
+    }
+    // Async detached host-tier restore-ahead.
+    void set_host_restore_ahead(bool on) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.set_host_restore_ahead(on);
+    }
+    bool host_restore_ahead() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.host_restore_ahead();
+    }
+    void set_host_restore_caps(int32_t max_restoring_reqs, int32_t max_restoring_blocks) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.set_host_restore_caps(max_restoring_reqs, max_restoring_blocks);
+    }
+    int32_t max_restoring_reqs() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.max_restoring_reqs();
+    }
+    int32_t max_restoring_blocks() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.max_restoring_blocks();
+    }
+    void complete_restores(const std::vector<int64_t>& req_ids) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.complete_restores(req_ids);
+    }
+    std::vector<PendingRestoreJob> take_pending_restores() {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.take_pending_restores();
+    }
+    bool has_pending_restores() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.has_pending_restores();
+    }
+    int32_t num_restoring() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.num_restoring();
+    }
+    int32_t num_restoring_inflight() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.num_restoring_inflight();
+    }
+    int32_t num_restored_ready() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.num_restored_ready();
+    }
+    int32_t restoring_blocks() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.restoring_blocks();
     }
     // A3.1/A3.2 overlap-lifecycle observability (storm-test assertions).
     int32_t num_finishing() const {

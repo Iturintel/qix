@@ -208,7 +208,7 @@ def _plan_prof_record(
 
 
 def _engage(name: str) -> None:
-    """Say ONCE that a FlashInfer path actually executed.
+    """Say ONCE per process that a FlashInfer path actually executed.
 
     SAME CONVENTION AS THE C++ CORE -- `[TND-ENGAGE][core] <thing> LIVE - first
     invocation`, csrc/attention/paged_attention_tma.cu -- because the benchmark
@@ -227,8 +227,18 @@ def _engage(name: str) -> None:
     `flashinfer_available()` proves the IMPORT resolved. Only this proves the
     KERNEL RAN -- which is the claim a published number actually rests on.
     """
+    if name in _ENGAGED:
+        return
+    _ENGAGED.add(name)
     print(f"[TND-ENGAGE][py] {name} LIVE - first invocation",
           file=sys.stderr, flush=True)
+
+
+# Names already printed by this process. The callers guard per wrapper object, and graph capture
+# builds one wrapper per bucket: a default start of Qwen2.5-7B on 2x B200 printed the line 762
+# times (528 prefill, 234 decode; qix 0.1.3, 2026-12-10). One line per name per process is the
+# proof the benchmarks grep.
+_ENGAGED: set[str] = set()
 
 
 _flashinfer_available = False

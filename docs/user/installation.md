@@ -183,7 +183,7 @@ Other run-time compilers on the serving path:
   It needs no toolkit. The NVRTC that `torch` 2.8.0 installs is from CUDA 12.8 and does not know the B300
   (`sm_103`), and `torch` pins it exactly, so the wheel cannot require a newer one. On a B300, a model that
   calls one of these ops (`exp2`, `erfc`, `lgamma`, `prod`, `special.*`) stops. `qix-doctor` warns
-  about it (the `NVRTC` row), and this installs one that knows the B300:
+  about it (the `NVRTC` row), and `qix-doctor --fix` installs one that knows the B300. By hand:
   `pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps`.
 
 Not verified: no GPU machine without a CUDA toolkit has served from the wheel yet. The kernel list
@@ -337,5 +337,5 @@ finds. `qix-doctor --model <id>` also says whether the checkpoint fits the GPUs.
 | A second server on the same host stops at start on a port bind | both servers count their internal ports from the same `MASTER_PORT` ([trusted-network.md](trusted-network.md)) | give each server its own `--port` and its own `MASTER_PORT` |
 | The server stops with an out-of-memory error while it loads | the weights and the KV pool do not fit this GPU | use a GPU with more memory, or more GPUs; `qix-serve --dry-run` prints the plan first |
 | On a B300 the server stops at start-up with `ptxas fatal : Value 'sm_103a' is not defined for option 'gpu-name'` | release 0.1.0 does not install an assembler that knows the B300 | upgrade to 0.1.2 or newer (`pip install -U iturai-qix`), or add the package by hand: `pip install "nvidia-cuda-nvcc-cu12==12.9.*"` |
-| On a B300 the server stops with an NVRTC error (`NVRTC_ERROR_INVALID_OPTION`, `invalid value for --gpu-architecture`), or `qix-doctor` warns on its `NVRTC` row | `torch` 2.8.0 installs NVRTC 12.8, which does not know the B300 | `pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps`, then start the server again |
+| On a B300 the server stops with an NVRTC error (`NVRTC_ERROR_INVALID_OPTION`, `invalid value for --gpu-architecture`), or `qix-doctor` warns on its `NVRTC` row | `torch` 2.8.0 installs NVRTC 12.8, which does not know the B300 | `qix-doctor --fix`, or `pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps`; then start the server again |
 | The first start takes minutes | the server loads the weights and records CUDA graphs before it listens | wait for the `TND server listening` line ([quickstart.md](quickstart.md)) |

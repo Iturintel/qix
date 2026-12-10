@@ -737,5 +737,45 @@ AsyncForwardFns make_python_async_bridge(py::object launch_cb,
     return fns;
 }
 
+HostRestoreFns make_python_host_restore_bridge(py::object poll_cb,
+                                               py::object enqueue_cb) {
+    HostRestoreFns fns;
+    if (poll_cb.is_none() || enqueue_cb.is_none()) return fns;
+    fns.poll_completed = [poll_cb]() -> std::vector<int64_t> {
+        py::gil_scoped_acquire gil;
+        try {
+            py::object res = poll_cb();
+            if (res.is_none()) return {};
+            std::vector<int64_t> out;
+            py::sequence seq = res.cast<py::sequence>();
+            out.reserve(static_cast<size_t>(py::len(seq)));
+            for (py::handle h : seq) {
+                out.push_back(h.cast<int64_t>());
+            }
+            return out;
+        } catch (py::error_already_set& e) {
+            std::string msg = e.what();
+            e.discard_as_unraisable("tnd host restore poll");
+            throw std::runtime_error("python host restore poll failed: " + msg);
+        }
+    };
+    fns.enqueue = [enqueue_cb](const std::vector<tnd::PendingRestoreJob>& jobs) {
+        if (jobs.empty()) return;
+        py::gil_scoped_acquire gil;
+        try {
+            py::list py_jobs;
+            for (const auto& job : jobs) {
+                py_jobs.append(tnd::pending_restore_job_to_dict(job));
+            }
+            enqueue_cb(py_jobs);
+        } catch (py::error_already_set& e) {
+            std::string msg = e.what();
+            e.discard_as_unraisable("tnd host restore enqueue");
+            throw std::runtime_error("python host restore enqueue failed: " + msg);
+        }
+    };
+    return fns;
+}
+
 }  // namespace server
 }  // namespace tnd

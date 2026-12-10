@@ -186,16 +186,18 @@ def test_require_kernels_raises_before_the_model_loads(monkeypatch):
         ft.require_kernels()
 
 
-def test_the_hint_keeps_the_wheels_flashinfer_inside_its_pin():
+def test_the_hint_keeps_the_wheels_flashinfer_where_it_meets_the_gpus_floor():
     # 0.6.17 is what the wheel installs (`flashinfer-python<0.6.18`). Its jit-cache is
-    # published, so the hint keeps it: no downgrade to 0.6.13 on a Hopper, no 0.6.18 on a
-    # B300 (outside the wheel's pin). The B300 takes the cu129 build, which has sm_103.
+    # published, so on a Hopper the hint keeps it: no downgrade to 0.6.13. A B300's floor
+    # is 0.6.18 (`_FLOORS`), so there the hint upgrades it, as tnd-setup's `release` does
+    # ( review;, amendment 2026-12-07: outside the wheel's pin).
+    # The B300 takes the cu129 build, which has sm_103.
     cmds = ft.prebuilt_commands("python3", "0.6.17", 128, [(9, 0)])
     assert '"flashinfer-python==0.6.17"' in cmds[0]
     assert "/whl/cu128/" in cmds[1] and '"flashinfer-jit-cache==0.6.17"' in cmds[1]
     cmds = ft.prebuilt_commands("python3", "0.6.17", 128, [(10, 3)])
-    assert '"flashinfer-python==0.6.17"' in cmds[0]
-    assert "/whl/cu129/" in cmds[1] and '"flashinfer-jit-cache==0.6.17"' in cmds[1]
+    assert '"flashinfer-python==0.6.18"' in cmds[0]
+    assert "/whl/cu129/" in cmds[1] and '"flashinfer-jit-cache==0.6.18"' in cmds[1]
 
 
 def test_the_hint_pairs_a_cubin_only_when_flashinfer_will_import_it():

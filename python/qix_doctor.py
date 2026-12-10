@@ -18,6 +18,7 @@ The checks:
   FlashInfer kernels  FAIL when the server would refuse to start: no prebuilt kernels and no nvcc
                     (asks tnd.flashinfer_toolchain.startup_check; skipped when this build has none)
   NVRTC             torch's run-time compiler can target every GPU (WARN only: asks tnd.nvrtc_toolchain.check;
+                    `--fix` installs nvidia-cuda-nvrtc-cu12>=12.9 with --no-deps and checks again;
                     the NVRTC 12.8 that torch 2.8.0 installs does not know the B300; skipped with no GPU)
   C toolchain       a C compiler and Python.h (WARN only: Triton builds its launcher with them)
   /dev/shm          1 GiB or more when there is more than one GPU
@@ -81,6 +82,9 @@ MIN_PYTHON = (3, 10)
 FLASHINFER_FLOOR = "0.6.13"
 FLASHINFER_CEILING = "0.6.18"
 FLASHINFER_UNSUPPORTED = "0.7"
+# The hint when the engine's own choice cannot be asked (no tnd/flashinfer_toolchain.py, or torch's CUDA unknown).
+# Otherwise the hint names the release `tnd.flashinfer_toolchain.install_release` picks for this GPU and this
+# torch, the same one `python -m tnd.flashinfer_toolchain prebuilt` and tnd-setup install.
 FLASHINFER_INSTALL = (f'pip install "flashinfer-python>={FLASHINFER_FLOOR},<{FLASHINFER_CEILING}" '
                       f"(FlashInfer {FLASHINFER_UNSUPPORTED} is not supported yet)")
 FLASHINFER_DISTS = ("flashinfer-python", "flashinfer")
@@ -362,19 +366,141 @@ def check_torch(f: Facts) -> Check:
                  f"pip install {want} --index-url {index}")
 
 
+def _load_toolchain():
+    """tnd/flashinfer_toolchain.py, loaded from its file and not as `tnd.flashinfer_toolchain`: importing a
+    `tnd` submodule runs tnd/__init__.py (numpy, the engine). The file imports only the standard library at
+    module level (the install scripts run it as `python3 -I`). None when this install has no copy."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    paths = [os.path.join(here, "tnd", "flashinfer_toolchain.py")]
+    try:
+        spec = importlib.util.find_spec("tnd")   # a top-level package: found, not imported
+        if spec is not None and spec.origin:
+            paths.insert(0, os.path.join(os.path.dirname(spec.origin), "flashinfer_toolchain.py"))
+    except (ImportError, ValueError):
+        pass
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        name = "_qix_doctor_flashinfer_toolchain"
+        try:
+            spec = importlib.util.spec_from_file_location(name, path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod   # its dataclasses look their module up in sys.modules
+            spec.loader.exec_module(mod)
+        except Exception:  # noqa: BLE001 -- a broken copy: fall back to the wheel's range
+            sys.modules.pop(name, None)
+            continue
+        if hasattr(mod, "install_release"):
+            return mod
+    return None
+
+
+_TOOLCHAIN: List[object] = []
+
+
+def _toolchain():
+    if not _TOOLCHAIN:
+        _TOOLCHAIN.append(_load_toolchain())
+    return _TOOLCHAIN[0]
+
+
+def torch_cuda_variant(f: Facts) -> Optional[int]:
+    """torch's CUDA as FlashInfer's index names it (128): the `+cu128` tag, else abi.json's `cuda` for a
+    CUDA build (PyPI's torch carries no tag). None for a CPU or ROCm torch, or when nothing says."""
+    have = f.packages.get("torch") or ""
+    _, _, local = have.partition("+")
+    if local.startswith("cu") and local[2:].isdigit():
+        return int(local[2:])
+    if local or not have:
+        return None
+    cuda = (f.abi or {}).get("cuda") or ""
+    major, _, minor = cuda.partition(".")
+    return int(major) * 10 + int(minor) if major.isdigit() and minor.isdigit() else None
+
+
+def toolchain_release(f: Facts, installed: Optional[str] = None, toolchain=None) -> Optional[Tuple[str, str, int]]:
+    """``(release, reason, cu)``: what the engine's toolchain installs here (`install_release`, which never picks
+    0.7) for this flashinfer-python (None: absent), its GPUs and torch's CUDA ``cu``. None when the toolchain or
+    torch's CUDA is unknown."""
+    tc = _toolchain() if toolchain is None else toolchain
+    cu = torch_cuda_variant(f)
+    if not tc or cu is None:
+        return None
+    try:
+        want, why = tc.install_release(installed, cu, [g.cap for g in f.gpus])
+    except Exception:  # noqa: BLE001 -- an older toolchain: the wheel's range
+        return None
+    return want, why, cu
+
+
+def kernels_published(f: Facts, release: Optional[str] = None, toolchain=None) -> bool:
+    """False only when the toolchain says FlashInfer publishes no prebuilt kernels (flashinfer-jit-cache) for
+    ``release`` (default: the installed one, else the toolchain's choice) on these GPUs under torch's CUDA:
+    then `prebuilt` has nothing to install and every op compiles at first use. True when it cannot tell."""
+    tc = _toolchain() if toolchain is None else toolchain
+    cu = torch_cuda_variant(f)
+    if not tc or cu is None:
+        return True
+    if release is None:
+        have = next((f.packages.get(d) for d in FLASHINFER_DISTS if f.packages.get(d)), None)
+        got = toolchain_release(f, have, tc)
+        if got is None:
+            return True
+        release = got[0]
+    try:
+        return tc.published_jit_cache(cu, [g.cap for g in f.gpus], release) is not None
+    except Exception:  # noqa: BLE001 -- an older toolchain without it: as before, point at `prebuilt`
+        return True
+
+
+NO_PREBUILT = ("FlashInfer publishes no prebuilt kernels for this GPU and torch's CUDA, so each op compiles "
+               "at first use")
+
+
+def flashinfer_install(f: Facts, toolchain=None) -> str:
+    """The FlashInfer install hint for this machine: the release the engine's toolchain picks for its GPUs and
+    torch's CUDA, then the prebuilt-kernel command, or, when FlashInfer publishes no prebuilt kernels for that
+    release on this GPU and CUDA, that each op compiles at first use. The wheel's range when the toolchain or
+    torch's CUDA is unknown."""
+    tc = _toolchain() if toolchain is None else toolchain
+    got = toolchain_release(f, None, tc)
+    if got is None:
+        return FLASHINFER_INSTALL
+    want, why, cu = got
+    if kernels_published(f, want, tc):
+        kernels = f"then `{KERNELS_FIX}` for its prebuilt kernels"
+    else:
+        # `prebuilt` would print nothing to install here ( review).
+        kernels = "no prebuilt kernels are published for it on this GPU and CUDA: each op compiles at first use (nvcc)"
+    return (f'pip install "flashinfer-python=={want}", {kernels} '
+            f"(the release qix picks for cu{cu}" + (f" on {_caps_text(f)}" if f.gpus else ", no GPU visible")
+            + f": {why.split(';')[0]}; FlashInfer {FLASHINFER_UNSUPPORTED} is not supported yet)")
+
+
+def _caps_text(f: Facts) -> str:
+    caps = sorted({g.cap for g in f.gpus})
+    return ", ".join(f"sm_{a}{b}" for a, b in caps)
+
+
 def check_flashinfer(f: Facts) -> Check:
     name = "FlashInfer"
     have = next((f.packages.get(d) for d in FLASHINFER_DISTS if f.packages.get(d)), None)
     cuda_build = bool(f.abi) and (f.abi or {}).get("torch_version") != "none"
     if not have:
         status = FAIL if cuda_build else WARN
-        return Check(name, status, "flashinfer-python is not installed", FLASHINFER_INSTALL)
+        return Check(name, status, "flashinfer-python is not installed", flashinfer_install(f))
     if version_tuple(have) < version_tuple(FLASHINFER_FLOOR):
-        return Check(name, FAIL, f"flashinfer {have} is older than {FLASHINFER_FLOOR}", FLASHINFER_INSTALL)
+        return Check(name, FAIL, f"flashinfer {have} is older than {FLASHINFER_FLOOR}", flashinfer_install(f))
     if version_tuple(have) >= version_tuple(FLASHINFER_UNSUPPORTED):
         return Check(name, WARN, f"flashinfer {have}: {FLASHINFER_UNSUPPORTED} or later is not supported yet",
-                     FLASHINFER_INSTALL)
+                     flashinfer_install(f))
     jit = f.packages.get("flashinfer-jit-cache")
+    got = toolchain_release(f, have)
+    if got is not None and version_tuple(have.split("+")[0]) < version_tuple(got[0]):
+        # Below this GPU's or this CUDA's floor (0.6.18 on Blackwell and on CUDA 13): tnd-setup and `prebuilt`
+        # upgrade it, so the doctor does not pass it ( review).
+        return Check(name, WARN, f"flashinfer {have} is below {got[0]}, the release qix picks for this GPU and CUDA "
+                     "(tnd-setup upgrades it)", flashinfer_install(f))
     return Check(name, PASS, f"flashinfer {have}" + (f", prebuilt kernels {jit}" if jit else ""))
 
 
@@ -386,10 +512,12 @@ def check_nvcc(f: Facts) -> Check:
     pkg = f"cuda-toolkit-{cuda.replace('.', '-')}"
     prebuilt = " (prebuilt FlashInfer kernels are installed, so this may not matter)" \
         if f.packages.get("flashinfer-jit-cache") else ""
+    fix = f"install a CUDA toolkit with nvcc (CUDA {cuda}, e.g. `apt install {pkg}`, or set CUDA_HOME to one)"
+    fix += (f", or FlashInfer's prebuilt kernels (`{KERNELS_FIX}` prints the commands; see installation.md)"
+            if kernels_published(f) else f" ({NO_PREBUILT})")
     return Check(name, WARN,
                  "no CUDA compiler found: FlashInfer may need it to compile an attention kernel at first start" + prebuilt,
-                 f"install a CUDA toolkit with nvcc (CUDA {cuda}, e.g. `apt install {pkg}`, or set CUDA_HOME to one), "
-                 f"or FlashInfer's prebuilt kernels (`{KERNELS_FIX}` prints the commands; see installation.md)")
+                 fix)
 
 
 KERNELS_FIX = "python -m tnd.flashinfer_toolchain prebuilt"
@@ -403,20 +531,26 @@ def check_kernels(f: Facts) -> Optional[Check]:
     text = " ".join(ln.replace("auto-config: flashinfer kernels = ", "").strip() for ln in lines
                     if "flashinfer" in ln) or "FlashInfer can load its kernels"
     text = text.split("\n")[0]
+    published = kernels_published(f)
     if level == "fail":
         return Check("FlashInfer kernels", FAIL, "the server would refuse to start: " + text,
                      f"run `{KERNELS_FIX}` for the commands that install FlashInfer's prebuilt kernels, "
-                     "or install a CUDA toolkit with nvcc")
+                     "or install a CUDA toolkit with nvcc" if published
+                     else f"install a CUDA toolkit with nvcc ({NO_PREBUILT})")
     # "warn" may come from the Triton line alone (the C toolchain row reports that); the kernel cases
     # that warn are "compiled earlier in FlashInfer's JIT cache" and TND_FLASHINFER_JIT_CHECK=warn.
     if level == "warn" and ("compiled earlier" in text or "starting anyway" in text):
-        return Check("FlashInfer kernels", WARN, text, f"run `{KERNELS_FIX}`")
+        return Check("FlashInfer kernels", WARN, text, f"run `{KERNELS_FIX}`" if published
+                     else f"install a CUDA toolkit with nvcc ({NO_PREBUILT})")
     return Check("FlashInfer kernels", PASS, text)
 
 
-# What the DEB's `tnd-cuda-env --ensure-nvrtc` installs. torch 2.8.0 pins nvidia-cuda-nvrtc-cu12==12.8.93
-# exactly, so the wheel cannot require a newer one and the install needs --no-deps.
-NVRTC_FIX_CU12 = ('pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps (with uv: uv pip install ...; '
+# What `qix-doctor --fix` and the DEB's `tnd-cuda-env --ensure-nvrtc` install. torch 2.8.0 pins
+# nvidia-cuda-nvrtc-cu12==12.8.93 exactly, so the wheel cannot require a newer one and the install needs
+# --no-deps. tnd/nvrtc_toolchain.py NVRTC_REQ_CU12 repeats this range (a test keeps the two equal).
+NVRTC_DIST = "nvidia-cuda-nvrtc-cu12"
+NVRTC_REQ_CU12 = NVRTC_DIST + ">=12.9,<13"
+NVRTC_FIX_CU12 = (f'run `qix-doctor --fix`, or pip install "{NVRTC_REQ_CU12}" --no-deps (with uv: uv pip install ...; '
                   "--no-deps because torch pins 12.8.93), then start the server again")
 NVRTC_FIX_OTHER = "install a torch whose NVRTC targets this GPU"
 
@@ -948,6 +1082,72 @@ def exit_code(checks: Sequence[Check]) -> int:
     return 1 if any(c.status == FAIL for c in checks) else 0
 
 
+# ------------------------------------------------------------------ --fix
+
+def installer(python: str = sys.executable, which: Callable[[str], Optional[str]] = shutil.which,
+              has_pip: Optional[bool] = None) -> Optional[List[str]]:
+    """The command that installs into `python`'s environment: its own pip, else uv; None when neither exists.
+
+    A venv made by `uv venv` has no pip module, so `python -m pip` fails there (the steps)."""
+    if has_pip is None:
+        has_pip = importlib.util.find_spec("pip") is not None
+    if has_pip:
+        return [python, "-m", "pip", "install"]
+    uv = which("uv")
+    return [uv, "pip", "install", "--python", python] if uv else None
+
+
+def nvrtc_row_after(python: str = sys.executable, run: Callable = subprocess.run) -> Optional[str]:
+    """The NVRTC row's status from a new doctor process, or None when it has no such row.
+
+    A new process, because this one has loaded the old libnvrtc.so.12 and a library is not loaded twice from
+    the same path: re-checking here would ask the old one again."""
+    out = run([python, "-m", "qix_doctor", "--json"], capture_output=True, text=True, timeout=300, check=False)
+    try:
+        rows = json.loads(out.stdout)
+    except (TypeError, ValueError):
+        return None
+    return next((r.get("status") for r in rows if r.get("name") == "NVRTC"), None)
+
+
+def fix_nvrtc(f: Facts, python: str = sys.executable, run: Callable = subprocess.run,
+              install_cmd: Optional[List[str]] = None,
+              installed: Optional[Callable[[str], Optional[str]]] = None) -> Tuple[bool, str]:
+    """Install an NVRTC that targets every GPU, when the NVRTC row warns on a CUDA 12 NVRTC.
+
+    (changed, message). It installs NVRTC_REQ_CU12 with --no-deps, asks a new process for the NVRTC row, and
+    puts the old release back when the row still warns. It touches nothing when the row passes or is absent."""
+    row = check_nvrtc(f)
+    if row is None or row.status == PASS:
+        return False, "NVRTC: nothing to fix"
+    if row.fix != NVRTC_FIX_CU12:
+        return False, f"NVRTC: --fix cannot install this one; {row.fix}"
+    cmd = install_cmd if install_cmd is not None else installer(python)
+    if not cmd:
+        return False, f"NVRTC: no pip and no uv for {python}; install {NVRTC_REQ_CU12} with --no-deps by hand"
+    installed = installed or _dist_version
+    old = installed(NVRTC_DIST)
+    res = run([*cmd, "--no-deps", NVRTC_REQ_CU12], capture_output=True, text=True, timeout=600, check=False)
+    if res.returncode != 0:
+        tail = (res.stderr or res.stdout or "").strip().splitlines()[-1:] or ["no output"]
+        return False, f"NVRTC: the install failed ({' '.join(cmd[:3])} ...): {tail[0]}"
+    after = nvrtc_row_after(python, run)
+    if after == PASS:
+        return True, f"NVRTC: installed {NVRTC_DIST} {installed(NVRTC_DIST) or ''}".rstrip() + \
+            " (was " + (old or "none") + "); start the server again"
+    if old:
+        run([*cmd, "--no-deps", f"{NVRTC_DIST}=={old}"], capture_output=True, text=True, timeout=600, check=False)
+        return False, f"NVRTC: the new release still cannot target the GPU ({after or 'no row'}); put {old} back"
+    return False, f"NVRTC: the new release still cannot target the GPU ({after or 'no row'})"
+
+
+def _dist_version(name: str) -> Optional[str]:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="qix-doctor",
@@ -957,12 +1157,22 @@ def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
                    help="a Hugging Face id or a local directory: compare its size with GPU memory "
                         "(default: $QIX_MODEL). Downloads no weights.")
     p.add_argument("--json", action="store_true", help="print the checks as a JSON list")
+    p.add_argument("--fix", action="store_true",
+                   help="install what a WARN row names when the doctor can do it safely (today: the NVRTC "
+                        "row, on a pip install), then check again")
     return p.parse_args(argv)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     facts = gather_facts()
+    if args.fix:
+        changed, message = fix_nvrtc(facts)
+        print(message, file=sys.stderr if args.json else sys.stdout)
+        if changed:
+            # This process still holds the old library; the report comes from a new one.
+            rest = [a for a in (argv if argv is not None else sys.argv[1:]) if a != "--fix"]
+            return subprocess.run([sys.executable, "-m", "qix_doctor", *rest], check=False).returncode
     size = model_weights_bytes(args.model) if args.model else None
     cached = bool(args.model) and not os.path.isdir(args.model) and hub_weights_cached(args.model)
     checks = run_checks(facts, args.model, size, cached)

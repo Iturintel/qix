@@ -951,21 +951,20 @@ def _feed_decode_rows(f: _Feed, plan: dict, kv_sc, shadow) -> None:
 
 def _feed_segments(f: _Feed, segs, kv: torch.Tensor, sc: torch.Tensor) -> None:
     """Segments ``segs = (block rows, starts, lens)`` laid end to end into
-    ``f.arena``: ONE `compressor_feed` launch (P4, the fused V4 feed)
-    when it applies (`feed_fused_ok`: CUDA, Triton, bf16, no ``kv_fp8``), else its
-    torch twin `compressor_feed_torch` with the module's finisher -- the same
-    state machine, one segment at a time, with a host read of the segment table."""
+    ``f.arena``: ONE `compressor_feed` launch when it applies (`feed_fused_ok`),
+    else its torch twin `compressor_feed_torch` with the module's finisher -- the
+    same state machine, one segment at a time, with a host read of the segment table."""
     from tnd.kernels import v4_compress_prefill as _cp
-    from tnd.models.deepseek_v4_compressor import FP4_BLOCK, ring_by_block_id
+    from tnd.models.deepseek_v4_compressor import FP4_BLOCK
     m = f.module
     args = (f.arena, f.row, *segs, kv, sc, m.ape, m.norm.weight, m.norm.eps, f.freqs,
             m.rope_head_dim, m.rotate, FP4_BLOCK)
-    # A ring on the window planes (``plane_of``) takes the torch writer
-    # (`ring_by_block_id`).
-    if ring_by_block_id(f.arena) and _cp.feed_fused_ok(f.arena, m, kv, f.dtype):
-        _cp.compressor_feed(*args, fp8_round=bool(getattr(m, "kv_fp8", False)))
+    plane_of = getattr(f.arena, "plane_of", None)
+    kw = {"ring_block_table": _cp.ring_table_for(f.arena, segs[0])} if plane_of is not None else {}
+    if _cp.feed_fused_ok(f.arena, m, kv, f.dtype):
+        _cp.compressor_feed(*args, fp8_round=bool(getattr(m, "kv_fp8", False)), **kw)
     else:
-        _cp.compressor_feed_torch(*args, dtype=f.dtype, finish=f.finish)
+        _cp.compressor_feed_torch(*args, dtype=f.dtype, finish=f.finish, **kw)
 
 
 def rms_normalize(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -1950,17 +1949,19 @@ class V4Attention(nn.Module):
                     else torch.where(wvalid, wslots, torch.full_like(wslots, -1)))
             tab2 = idx2 = None
             t1_page = t2_page = page_rope = 0
+            from_plan_page = False
             if ent_ids is not None and ent_ids.shape[-1]:
                 tab2 = comp.entries_flat(comp_row)
                 idx2 = (idx2_ready if idx2_ready is not None
                         else torch.where(ent_valid, ent_ids, torch.full_like(ent_ids, -1)))
                 if getattr(comp, "packed", None) is not None:
-                    # entries in FP8 pages: the split kernel reads the pages in place
-                    # (`page_table`, the packed-lane read); a format it has
-                    # no tile for is unpacked into a dense table, ids into it
+                    # entries in FP8 pages: read in place (`sparse_attn_2src`) or via the
+                    # FlashInfer selected-entry unpack bridge (`decode_fp8_page`); any
+                    # format without a page table is unpacked into a dense table
                     pt2 = comp.page_table(comp_row, dtype=q.dtype)
                     if pt2 is not None:
                         tab2, t2_page, page_rope = pt2
+                        from_plan_page = from_plan
                     else:
                         tab2, idx2 = comp.keys_for_ids(comp_row, idx2)
                     from_plan = False
@@ -1969,7 +1970,7 @@ class V4Attention(nn.Module):
             # compressed entries, is bf16 either way.
             wfp8 = bool(getattr(window, "fp8", False))
         win_page = getattr(window, "page", None) is not None
-        if (split and getattr(comp, "packed", None) is None and not win_page
+        if (split and (idx2 is None or getattr(comp, "packed", None) is None) and not win_page
                 and fi_dec.supported(q, window, self.window_size)
                 and fi_dec.use_fi(B, q.shape[-2])):
             # FlashInfer's TRT-LLM-gen sparse MLA decode on the same arenas, where
@@ -1989,6 +1990,23 @@ class V4Attention(nn.Module):
                     memo[key] = table
             o = fi_dec.decode(q, window.pool[self.layer_id], tab2, table,
                               self._sink_f32(), self.softmax_scale)
+        elif (split and t2_page > 0 and idx2 is not None and not win_page
+              and fi_dec.supported(q, window, self.window_size)
+              and fi_dec.use_fi_page(B, q.shape[-2], idx2.shape[-1], device=q.device)):
+            # FlashInfer selected-entry FP8-page decode bridge: unpack only the B * K
+            # selected entries into the family's pre-allocated bf16 scratch, remap
+            # valid ids to [0..B*K-1], and launch TRT-LLM-gen sparse MLA decode.
+            memo, key = None, None
+            if from_plan_page:
+                memo, key = plan, ("fi_table_remap", self.window_size)
+            table = memo.get(key) if memo is not None else None
+            if table is None:
+                table = fi_dec.index_table(idx1, idx2, remap=True)
+                if memo is not None:
+                    memo[key] = table
+            o = fi_dec.decode_fp8_page(q, window.pool[self.layer_id], tab2, idx1, idx2,
+                                       t2_page, page_rope, self._sink_f32(),
+                                       self.softmax_scale, table=table)
         elif split:
             # FP8 window pages: read in place (`page_table`,
             # the packed-lane read), else unpacked by `table_for`
@@ -2099,8 +2117,7 @@ class V4Attention(nn.Module):
         feed takes it -- it feeds rows ``0 .. n - 1`` and never the pads.
         """
         from tnd.kernels import v4_compress_prefill as _cp
-        from tnd.models.deepseek_v4_compressor import ring_by_block_id
-        if (_cp.feed_fused_on() and ring_by_block_id(arena)
+        if (_cp.feed_fused_on()
                 and _cp.feed_fused_ok(arena, module, kv_raw, dtype)):
             s = int(kv_raw.shape[0])
             if (p + s - 1) // arena.block_size >= brow.numel():
@@ -2112,11 +2129,21 @@ class V4Attention(nn.Module):
                 seg = _cp.feed_segments(p, s, brow, p_dev, n_dev)
                 if cache is not None:
                     cache[("feed_seg", s)] = seg
+            plane_of = getattr(arena, "plane_of", None)
+            kw = {}
+            if plane_of is not None:
+                rkey = ("feed_rbt", id(brow), id(plane_of), int(arena.ring_trash))
+                rbt = cache.get(rkey) if cache is not None else None
+                if rbt is None:
+                    rbt = _cp.ring_table_for(arena, brow)
+                    if cache is not None:
+                        cache[rkey] = rbt
+                kw["ring_block_table"] = rbt
             from tnd.models.deepseek_v4_compressor import FP4_BLOCK
             _cp.compressor_feed(arena, comp_row, brow, seg[0], seg[1], kv_raw, sc_raw,
                                 module.ape, module.norm.weight, module.norm.eps, freqs_cis,
                                 module.rope_head_dim, module.rotate, FP4_BLOCK,
-                                fp8_round=bool(getattr(module, "kv_fp8", False)))
+                                fp8_round=bool(getattr(module, "kv_fp8", False)), **kw)
             return
         if n_dev is not None:
             raise ValueError("a padded captured chunk needs the fused compressor feed "

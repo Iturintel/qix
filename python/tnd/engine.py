@@ -120,11 +120,12 @@ class PagedAttentionEngine:
                 self._core.set_lpm_age_steps(int(sch.lpm_age_steps))
             if getattr(sch, "lpm_hold", False):
                 self._core.set_lpm_hold(True)
-        # Stay set: on with LPM + fit cap + caching unless kv_stay_set says otherwise.
+        # Stay set: on by default with LPM + fit cap + caching; an explicit
+        # kv_stay_set=True engages whenever fit cap + caching are on.
         stay = getattr(sch, "kv_stay_set", None)
         if stay is None:
             stay = bool(lpm and fit and config.cache.enable_prefix_caching)
-        if stay and lpm and fit and config.cache.enable_prefix_caching:
+        if stay and fit and config.cache.enable_prefix_caching:
             self._core.set_kv_stay_rounds(float(getattr(sch, "kv_stay_rounds", 0.0) or 0.0))
             self._core.set_kv_stay_set(True)
 

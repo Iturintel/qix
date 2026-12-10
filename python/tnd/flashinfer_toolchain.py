@@ -433,6 +433,47 @@ def pip_install(python: str, *, has_pip: Optional[bool] = None,
     return [f"{python} -m ensurepip --upgrade"], f"{python} -m pip install"
 
 
+def install_release(installed: Optional[str], cu: int, caps: Sequence[Cap]) -> Tuple[str, str]:
+    """``(flashinfer-python version, reason)``: the release to install into an
+    environment whose flashinfer-python is ``installed`` (None when absent), under
+    torch CUDA variant ``cu`` with the visible GPUs ``caps``.
+
+    `prebuilt_commands` and ``qix-doctor``'s FlashInfer hint both ask this, so
+    the doctor never names a release the engine's own install command would not
+    . An installed release from 0.6.13 to 0.6.18 that has a jit-cache
+    for this GPU and is not below `choose_release`'s pick is kept; anything else,
+    0.7 or later included, gets `choose_release`, which picks only measured 0.6.x
+    releases. So it upgrades exactly where the ``release`` command (tnd-setup)
+    says ``upgrade``: a 0.6.14 to 0.6.17 on a Blackwell GPU or under CUDA 13,
+    whose floor is 0.6.18 (`_FLOORS`)."""
+    pick = choose_release(cu, caps)
+    if installed:
+        base = ".".join(installed.split("+")[0].split(".")[:3])
+        # Every release from 0.6.13 to 0.6.18 has a published jit-cache (`_PUBLISHED`
+        # keys the variants), so any of them at or above the floor is kept: the wheel's
+        # default 0.6.17 is not moved to 0.6.13 on a Hopper. Below the floor it is
+        # upgraded, as tnd-setup does: on a B300 that is 0.6.18, outside the wheel's
+        # `flashinfer-python<0.6.18` (setup.py CUDA_DEPENDENCIES
+        # amendment 2026-12-07).
+        span = sorted(_PUBLISHED, key=_version_tuple)
+        if (_version_tuple(span[0]) <= _version_tuple(base) <= _version_tuple(span[-1])
+                and not is_below(base, pick[0])):
+            variant, _ = choose_jit_cache_variant(cu, caps, base)
+            if variant is not None:
+                return base, f"{base}: the installed release (jit-cache cu{variant})"
+    return pick
+
+
+def published_jit_cache(cu: int, caps: Sequence[Cap], version: str) -> Optional[int]:
+    """The CUDA variant of the published flashinfer-jit-cache ``version`` that
+    covers ``caps`` under torch CUDA ``cu``; None when none is published, and
+    FlashInfer then compiles each op at first use (where an nvcc exists)."""
+    variant, _ = choose_jit_cache_variant(cu, caps, version)
+    if variant is None or variant not in _PUBLISHED[_published_key(version)]:
+        return None
+    return variant
+
+
 def prebuilt_commands(python: str, installed: Optional[str], cu: Optional[int],
                       caps: Sequence[Cap],
                       installer: Optional[Tuple[List[str], str]] = None) -> List[str]:
@@ -447,23 +488,9 @@ def prebuilt_commands(python: str, installed: Optional[str], cu: Optional[int],
     ``installer`` is `pip_install`'s answer, computed for ``python`` when None."""
     if cu is None:
         return []
-    want = None
-    if installed:
-        base = ".".join(installed.split("+")[0].split(".")[:3])
-        # Every release from 0.6.13 to 0.6.18 has a published jit-cache (`_PUBLISHED`
-        # keys the variants), so any of them is kept. Before 2026-12-06 only 0.6.13 and
-        # 0.6.18 were: the wheel's default 0.6.17 was told to move to 0.6.13 on a Hopper
-        # and to 0.6.18 on a B300, outside the wheel's `flashinfer-python<0.6.18`
-        # (setup.py CUDA_DEPENDENCIES).
-        span = sorted(_PUBLISHED, key=_version_tuple)
-        if _version_tuple(span[0]) <= _version_tuple(base) <= _version_tuple(span[-1]):
-            variant, _ = choose_jit_cache_variant(cu, caps, base)
-            if variant is not None:
-                want = base
-    if want is None:
-        want, _ = choose_release(cu, caps)
-    variant, _ = choose_jit_cache_variant(cu, caps, want)
-    if variant is None or variant not in _PUBLISHED[_published_key(want)]:
+    want, _ = install_release(installed, cu, caps)
+    variant = published_jit_cache(cu, caps, want)
+    if variant is None:
         return []
     cubin = cubin_for(want)
     # flashinfer-cubin has no release newer than 0.6.13, and FlashInfer's import refuses
@@ -1041,6 +1068,16 @@ def choose_release(cu: int, caps: Iterable[Cap]) -> Tuple[str, str]:
                  f"every measured release (UNMEASURED); {floor_txt}")
 
 
+# The first FlashInfer release no install path keeps or picks: 0.7.x is
+# UNMEASURED (`_MEASURED`;, amended 2026-12-05).
+UNSUPPORTED_FROM = "0.7"
+
+
+def is_unsupported(installed: str) -> bool:
+    """True when the installed flashinfer-python is 0.7 or later."""
+    return not is_below(installed, UNSUPPORTED_FROM)
+
+
 def is_below(installed: str, want: str) -> bool:
     """True when the installed flashinfer-python is older than ``want``."""
     return _version_tuple(installed.split("+")[0]) < _version_tuple(want)
@@ -1073,7 +1110,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c.add_argument("--cu", type=int, required=True)
     c.add_argument("--caps", default="")
     c.add_argument("--version", default="0.6.13")
-    r = sub.add_parser("release", help="print '<python> <cubin> <install|upgrade|keep>' then a reason line")
+    r = sub.add_parser("release", help="print '<python> <cubin> <install|upgrade|replace|keep>' then a reason "
+                       "line; replace: the installed release is 0.7 or later")
     r.add_argument("--cu", type=int, required=True)
     r.add_argument("--caps", default="")
     r.add_argument("--installed", default="", help="the venv's flashinfer-python, empty when absent")
@@ -1109,6 +1147,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ver, why = choose_release(a.cu, parse_caps(a.caps))
         if not a.installed:
             action = "install"
+        elif is_unsupported(a.installed):
+            # 0.7 or later is UNMEASURED (amended 2026-12-05): tnd-setup
+            # replaces it with the measured choice rather than keeping it.
+            action = "replace"
         else:
             action = "upgrade" if is_below(a.installed, ver) else "keep"
         print(f"{ver} {cubin_for(ver)} {action}")

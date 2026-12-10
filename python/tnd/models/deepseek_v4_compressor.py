@@ -40,36 +40,24 @@ from tnd.models.deepseek_v4_attention import apply_rotary_emb
 
 FP4_BLOCK = 32
 
-__all__ = ["FP4_BLOCK", "V4Compressor", "V4Indexer", "ring_by_block_id"]
+__all__ = ["FP4_BLOCK", "V4Compressor", "V4Indexer"]
 
 
 def _fused_prefill_comp_ok(x: torch.Tensor, comp, module=None) -> bool:
     """The fused compressor prefill (`kernels/v4_compress_prefill`) runs when the
     fused prefill is on (`TND_V4_FUSED_PREFILL`), `TND_V4_FUSED_PREFILL_COMP` is
     not 0 (the bisect switch), the tensors are on CUDA with Triton present, the
-    arena has a trash block (the batched-write contract), the arena's ring is
-    addressed by block id (`ring_by_block_id`), and the kernel stores the arena's
-    lane with the compressor ``module``'s rounding (`_fused_store_ok`)."""
+    arena has a trash block (the batched-write contract), and the kernel stores
+    the arena's lane with the compressor ``module``'s rounding (`_fused_store_ok`).
+    Plane-addressed rings (`V4PagedCompressor.plane_of`) are supported via
+    `ring_table_for`."""
     import os
     from tnd.kernels.v4_decode_fused import prefill_fused_on
     from tnd.kernels.v4_compress_prefill import HAVE_TRITON as _HT, _fused_store_ok
     return (_HT and x.is_cuda and prefill_fused_on()
             and os.environ.get("TND_V4_FUSED_PREFILL_COMP", "1") == "1"
             and getattr(comp, "trash_block", None) is not None
-            and ring_by_block_id(comp)
             and _fused_store_ok(comp, module))
-
-
-def ring_by_block_id(comp) -> bool:
-    """The fused compressor writers (`kernels/v4_compress_prefill`: `compressor_prefill`,
-    `compressor_feed`) can address ``comp``'s softmax ring: it is per block or per
-    request (`V4PagedCompressor.ring_of`). A ring on the window planes (W6,
-    ``plane_of``) needs their plane table, step S3 of
-    , so such an arena takes the torch
-    writers. `tnd.models.deepseek_v4_paged_window.state_planes_engaged` keeps W6 off
-    wherever those kernels can run; this is the second guard, so a fused writer
-    never reads the state from the wrong place."""
-    return getattr(comp, "plane_of", None) is None
 
 
 def _fused_prefill_index_ok(x: torch.Tensor) -> bool:
@@ -129,7 +117,7 @@ class V4Compressor(nn.Module):
         (`kernels/v4_compress_prefill.py`) after the two projections. Returns the
         dense pooled entries ``[b, s // ratio, head_dim]`` (or None), exactly what
         `prefill_parts`[0] returns, with the arena left as the torch path leaves it."""
-        from tnd.kernels.v4_compress_prefill import compressor_prefill
+        from tnd.kernels.v4_compress_prefill import compressor_prefill, ring_table_for
         # `kv` / `score`: the wkv / wgate projections when the caller already has
         # them as slices of the layer's joint input GEMM (`V4Attention._in_proj`).
         # bf16 goes straight to the kernel (it accumulates in fp32); the two casts
@@ -139,7 +127,8 @@ class V4Compressor(nn.Module):
         return compressor_prefill(comp, layer_row, block_table, kv, score, self.ape,
                                   self.norm.weight, self.norm.eps, freqs_cis,
                                   self.rope_head_dim, self.rotate, lengths, FP4_BLOCK,
-                                  fp8_round=bool(getattr(self, "kv_fp8", False)))
+                                  fp8_round=bool(getattr(self, "kv_fp8", False)),
+                                  ring_block_table=ring_table_for(comp, block_table))
 
     def prefill_parts(self, x: torch.Tensor, freqs_cis: torch.Tensor):
         """``forward``, plus the raw projections a paged prefill has to keep.

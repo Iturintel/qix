@@ -125,17 +125,14 @@ def flash(monkeypatch):
     for _k, _d, _ in serve._V4_TP_KNOBS:
         monkeypatch.delenv(_k, raising=False)
     monkeypatch.delenv("TND_V4_MTP", raising=False)
-    # The pool is priced for the GPU `_device_profile` names, not for this CPU process.
-    # Whether the overlap compressor state sits on the window planes (W6,
-    # `state_planes_engaged`) depends on the fused compressor writers, which run on any
-    # CUDA card with Triton and never on a CPU. A served H100 / B300 runs them, so W6 is
-    # off there and the state is priced in every block (9,400 B/token on this fixture, not
-    # the 6,880 a CPU process would price).
+    # Clean env so auto-config's window-plane + state-plane defaults (6,880 B/token) apply
+    # and never leak `TND_V4_WINDOW_PLANES` into later test modules.
     from tnd.models import deepseek_v4_paged_window as _pw
-    monkeypatch.setattr(_pw, "fused_ring_writers", lambda: "compressor_feed, compressor_prefill")
+    monkeypatch.delenv("TND_V4_WINDOW_PLANES", raising=False)
     monkeypatch.delenv(_pw.STATE_PLANES_ENV, raising=False)
     yield monkeypatch
     os.environ.pop("TND_MAX_PREFILL_TOKENS", None)
+    os.environ.pop("TND_V4_WINDOW_PLANES", None)
 
 
 def _ckpt(monkeypatch):
@@ -167,13 +164,19 @@ def test_ep_ranks_see_their_expert_shard(flash):
 
 
 def test_a_card_the_pool_cannot_fill_gets_a_smaller_bucket(flash):
-    """EP8 on 85 GB cards: 25.9 GiB of weights per GPU leaves a pool that holds fewer than 128
-    rows of 32k tokens; the cap is the largest bucket it does hold, never an odd number."""
+    """EP8 on 85 GB cards: 25.9 GiB of weights per GPU leaves a pool of ~5.44M tokens at
+    6,880 B/token (state on planes). That fits 128 rows of 32k tokens (165 fit) but fewer
+    than 128 rows of 64k tokens (82 fit), and under `TND_V4_STATE_PLANES=0` (9,400 B/token)
+    fewer than 128 rows of 32k; the cap is the largest bucket it does hold, never an odd number."""
     flash.setattr(serve, "_device_profile", lambda: dict(H100))
     _ckpt(flash)
-    args = _flash_args(expert_parallel_size=8, expected_seq_len=32768)
+    args = _flash_args(expert_parallel_size=8, expected_seq_len=65536)
     serve._apply_auto_config(args, explicit_max_num_seqs=False)
     assert args.max_num_seqs in (1, 2, 4, 8, 16, 32, 64)
+    flash.setenv("TND_V4_STATE_PLANES", "0")
+    args_off = _flash_args(expert_parallel_size=8, expected_seq_len=32768)
+    serve._apply_auto_config(args_off, explicit_max_num_seqs=False)
+    assert args_off.max_num_seqs in (1, 2, 4, 8, 16, 32, 64)
 
 
 def test_no_checkpoint_on_disk_keeps_the_top_decode_graph(flash):

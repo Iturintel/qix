@@ -27,7 +27,7 @@ from tnd.serve import (  # noqa: E402
     ASYNC_SPEC_BAD_VALUE_ERROR, ASYNC_SPEC_CONVOY_REFUSAL, ASYNC_SPEC_GRANTED_LINE,
     ASYNC_SPEC_OVERRIDE_LINE, ASYNC_SPEC_REFUSED_LINE, ASYNC_SPEC_SCHED_OFF_REFUSAL,
     MTP_AUTO_MEASURED, MTP_AUTO_OFF_NGRAM, MTP_AUTO_OFF_RAGGED, MTP_AUTO_OFF_UNMEASURED,
-    MTP_AUTO_ON_REASON, MTP_DECISION_LINE, MTP_LAYOUT_REFUSALS, MTP_OFF_REASON, MTP_ON_EP_REASON, MTP_ON_REASON,
+    MTP_AUTO_ON_EP_OTHER_RANKS, MTP_AUTO_ON_REASON, MTP_DECISION_LINE, MTP_LAYOUT_REFUSALS, MTP_OFF_REASON, MTP_ON_EP_REASON, MTP_ON_REASON,
     MTP_TAGS, MTP_TAG_ADMIT, MTP_TAG_CONFIG, MTP_TAG_LOOP, MTP_TAG_STATS, SpecStats,
     _config_has_mtp_block, _mtp_case, _mtp_on, _resolve_mtp_speculative, _spec_trash_block,
     async_spec_choice, build_arg_parser,
@@ -234,12 +234,22 @@ def test_early_collect_is_still_refused_under_ep():
 def test_mtp_auto_is_on_only_where_a_run_measured_it_and_off_with_a_reason_elsewhere():
     """`auto` runs MTP for a model with an MTP block only on the cases a run measured MTP
     ahead of plain decoding (`MTP_AUTO_MEASURED`, owner's decision of 2026-12-06): B300 as
-    replicas, and B300 under EP with 2 ranks per group. Every other case is off and the line
-    names it UNMEASURED: another GPU family, an unknown GPU, one B300 alone, EP with more
-    ranks. Under TP it is off with the layout's refusal, and with an `auto_off` reason it is
+    replicas, and B300 under EP. The EP run had 2 ranks per group; another group size is on
+    too (engineer's decision of 2026-12-10) and its line calls that size UNMEASURED. Every
+    other case is off and the line names it UNMEASURED: another GPU family, an unknown GPU,
+    one B300 alone. Under TP it is off with the layout's refusal, and with an `auto_off` reason it is
     off with that reason: a default never stops the start. A model with no MTP block gets no
     line."""
-    assert MTP_AUTO_MEASURED == (("b300", "replicas", None), ("b300", "ep", 2))
+    assert MTP_AUTO_MEASURED == (("b300", "replicas", None), ("b300", "ep", None))
+    for ranks in (3, 4, 8):
+        on, line = mtp_speculative_choice("auto", "ep", gpu="b300", ep_ranks=ranks)
+        assert on is True, ranks
+        assert line == MTP_DECISION_LINE.format("on", MTP_AUTO_ON_EP_OTHER_RANKS.format(
+            _mtp_case("b300", "ep", ranks), 2)), line
+        assert "UNMEASURED" in line and "with 2 ranks per group" in line
+        assert mtp_speculative_choice("auto", "ep", auto_off="why", gpu="b300",
+                                      ep_ranks=ranks) == (
+            False, MTP_DECISION_LINE.format("off", "why")), ranks
     for kind, ranks in (("replicas", 1), ("ep", 2)):
         case = _mtp_case("b300", kind, ranks)
         assert mtp_speculative_choice("auto", kind, gpu="b300", ep_ranks=ranks) == (
@@ -249,7 +259,7 @@ def test_mtp_auto_is_on_only_where_a_run_measured_it_and_off_with_a_reason_elsew
             False, MTP_DECISION_LINE.format("off", "why")), kind
     assert "B300 in the replicas layout" == _mtp_case("b300", "replicas")
     assert "B300 under expert parallelism with 2 ranks per group" == _mtp_case("b300", "ep", 2)
-    unmeasured = [("b300", "single", 1), ("b300", "ep", 4), ("b300", "ep", 8),
+    unmeasured = [("b300", "single", 1), ("b200", "ep", 4),
                   ("b200", "replicas", 1), ("b200", "ep", 2), ("h100", "single", 1),
                   ("h200", "ep", 2), ("other", "replicas", 1), ("", "single", 1)]
     for gpu, kind, ranks in unmeasured:
@@ -314,8 +324,9 @@ def test_mtp_auto_reads_the_checkpoint_and_falls_back_where_on_would_stop():
     replicas = dict(b300, TND_SERVE_LAYOUT="replicas", TND_SERVE_RANKS="2")
     assert resolve(v4, replicas)[0] is True
     assert resolve(v4, ep)[0] is True
-    assert resolve(v4, dict(ep, TND_EP_WORLD_SIZE="4"))[0] is False  # EP4: unmeasured
-    assert resolve(v4, ep, "--expert-parallel-size", "4")[0] is False
+    on, line = resolve(v4, dict(ep, TND_EP_WORLD_SIZE="4"))   # EP4: on, the line says unmeasured
+    assert on is True and "with 4 ranks per group MTP is UNMEASURED" in line
+    assert resolve(v4, ep, "--expert-parallel-size", "4")[0] is True
     on, line = resolve(v4, b300)                                   # one B300: unmeasured
     assert on is False and MTP_AUTO_OFF_UNMEASURED.format(_mtp_case("b300", "single")) in line
     on, line = resolve(v4, dict(replicas, TND_SERVE_GPU_FAMILY="h100"))

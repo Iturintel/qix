@@ -812,7 +812,7 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
       const bool want_stay =
           env_set("TND_KV_STAY_SET") ? st[0] == '1' : (auto_on && engine_.fit_cap());
       if (want_stay) {
-        if (engine_.fit_cap() && cfg_.enable_caching && engine_.lpm_scheduling_enabled()) {
+        if (engine_.fit_cap() && cfg_.enable_caching) {
           double rounds = 0.0;
           if (const char *r = std::getenv("TND_KV_STAY_ROUNDS"); r && r[0] != '\0') {
             char *end = nullptr;
@@ -858,7 +858,7 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
             std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] KV stay set ENABLED (no rotation)%s\n",
                          env_set("TND_KV_STAY_SET") ? "" : " (default)");
         } else {
-          std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] TND_KV_STAY_SET=1 IGNORED: needs the fit cap, LPM and prefix caching\n");
+          std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] TND_KV_STAY_SET=1 IGNORED: needs the fit cap and prefix caching\n");
         }
       }
     }
@@ -1017,6 +1017,26 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
                      "copies replace them as they are measured\n",
                      copy_us, copy_us > 0 ? "link probe" : "not measured", rec_us,
                      rec_us > 0 ? "decode-graph prices" : "not measured");
+      // Detached async host-tier restore-ahead (TND_KV_HOST_RESTORE_AHEAD,
+      // default on; =0 keeps synchronous in-step restores bit-for-bit).
+      // Actual activation happens in set_host_restore_fns() once non-blocking
+      // poll/enqueue callbacks are installed, so loops without a restore
+      // worker never park requests in RESTORING.
+      const char *ra = std::getenv("TND_KV_HOST_RESTORE_AHEAD");
+      host_restore_ahead_want_ =
+          (ra != nullptr && ra[0] != '\0') ? (ra[0] != '0') : cfg_.host_restore_ahead;
+      int32_t max_reqs = cfg_.max_restoring_reqs;
+      int32_t max_blks = cfg_.max_restoring_blocks;
+      if (const char *mr = std::getenv("TND_KV_HOST_MAX_RESTORING_REQS"); mr && mr[0] != '\0')
+        max_reqs = std::max(0, std::atoi(mr));
+      if (const char *mb = std::getenv("TND_KV_HOST_MAX_RESTORING_BLOCKS"); mb && mb[0] != '\0')
+        max_blks = std::max(0, std::atoi(mb));
+      engine_.set_host_restore_caps(max_reqs, max_blks);
+      if (!host_restore_ahead_want_) {
+        std::fprintf(stderr,
+                     TND_TAG_SCHED_KV "[tnd] KV host tier restore-ahead OFF "
+                     "(TND_KV_HOST_RESTORE_AHEAD=0; synchronous in-step restores)\n");
+      }
     }
   }
   // After the host-tier read: the cap counts its slots.
@@ -2041,6 +2061,7 @@ void ServeLoop::observe_lockstep_route_(const tnd::LockstepShape &s,
 int32_t ServeLoop::step_once() {
   if (async_on_)
     return step_once_async();
+  poll_completed_restores_();
   StepProfiler &prof = profiler();
   StageProfiler &sprof = stage_profiler();
   // The stage profiler needs the same clocks the step profiler uses; turn on
@@ -2090,6 +2111,7 @@ int32_t ServeLoop::step_once() {
       // §6.2); the driver waits bounded on the idle condvar and re-edges.
       // A group stop (wire v3) also arrives with T_group == 0: nothing runs,
       // and the driver leaves its loop because running_ is now false.
+      dispatch_pending_restores_();
       return 0;
     }
     // Pad this rank's batch to T_group with inert sentinel rows (slot -1, no
@@ -2134,8 +2156,10 @@ int32_t ServeLoop::step_once() {
     // 2. Retire requests the engine finished (length / EOS) during the fold.
     process_finished();
 
-    if (sched->num_scheduled <= 0)
+    if (sched->num_scheduled <= 0) {
+      dispatch_pending_restores_();
       return 0;
+    }
   }
 
   note_prompt_cache(*sched);
@@ -2245,6 +2269,7 @@ int32_t ServeLoop::step_once() {
     // makes, so the group stops.
     if (convoy_ == nullptr || e.lockstep_kept) {
       recover_forward_oom_(*sched, e);
+      dispatch_pending_restores_();
       return 0;
     }
     fail_forward(e);
@@ -2274,6 +2299,7 @@ int32_t ServeLoop::step_once() {
   if (oom_cap_steps_left_ > 0 && --oom_cap_steps_left_ == 0)
     engine_.set_oom_prefill_cap(0); // the steps after an out-of-memory are over
   oom_chain_step_();
+  dispatch_pending_restores_();
 
   // L2: report this forward to the scheduler's step-time model. The forward
   // returns sampled ids to the host, so its wall time covers the GPU work.
@@ -2551,9 +2577,13 @@ void ServeLoop::run_until_drained_for_test(int max_steps) {
     // step_once after forwarding an all-pad batch, and breaking there would
     // strand the rest of the group at the next rendezvous.
     const bool idle = (convoy_ != nullptr) ? convoy_group_idle_ : true;
+    const bool restoring = host_restore_.valid() && engine_.num_restoring_inflight() > 0;
     if (scheduled == 0 && idle && engine_.num_running() == 0 &&
-        engine_.num_waiting() == 0 && n_prev_ == 0 && !inflight_) {
+        engine_.num_waiting() == 0 && !restoring && n_prev_ == 0 && !inflight_) {
       break;
+    }
+    if (scheduled == 0 && restoring) {
+      std::this_thread::yield();
     }
   }
 }
@@ -2571,8 +2601,8 @@ int32_t ServeLoop::run_iteration_for_test() {
 
 bool ServeLoop::idle_for_test() const {
   const bool idle = (convoy_ != nullptr) ? convoy_group_idle_ : true;
-  return idle && engine_.num_running() == 0 && engine_.num_waiting() == 0 && n_prev_ == 0 &&
-         !inflight_;
+  return idle && engine_.num_running() == 0 && engine_.num_waiting() == 0 &&
+         engine_.num_restoring_inflight() == 0 && n_prev_ == 0 && !inflight_;
 }
 
 // Lever B (qwen-a100 TTFT, plan 2026-06-15): admission-coalescing window on the
@@ -2689,6 +2719,16 @@ void ServeLoop::driver_main() {
     if (scheduled == 0 && n_prev_ == 0 && !inflight_ &&
         engine_.num_running() == 0 &&
         engine_.num_waiting() == 0 && convoy_quiet) {
+      if (host_restore_.valid() && engine_.num_restoring_inflight() > 0) {
+        // Background host-tier restores are in flight: do not park forever;
+        // wake promptly on submit/abort/stop or after 500 us to poll again.
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait_for(lk, std::chrono::microseconds(500), [this] {
+          return !running_.load(std::memory_order_acquire) ||
+                 !admit_queue_.empty() || !cancel_set_.empty();
+        });
+        continue;
+      }
       // TND_TTFT_PROFILE: print the per-request timeline when the cohort fully
       // drains (server keeps running, so stop() may never fire under the
       // bench). Guarded to print once per drained cohort.
@@ -3500,6 +3540,7 @@ void ServeLoop::hold_for_resubmission() {
 int32_t ServeLoop::step_once_async() {
   if (convoy_ == nullptr)
     hold_for_resubmission(); // the convoy's ranks must reach the edge together
+  poll_completed_restores_();
   const uint64_t t_begin = now_ns();
   // 1. Schedule + assemble step k into the free buffer set and launch it. The
   //    schedule runs BEFORE step k-1 is folded: that is the overlap.
@@ -3700,6 +3741,7 @@ int32_t ServeLoop::step_once_async() {
       // Nothing of step k was launched on the host side's books: undo it
       // (collecting step k-1 first if it is still in flight) and go on.
       recover_forward_oom_(sched, e);
+      dispatch_pending_restores_();
       return 0;
     } catch (const std::exception &e) {
       early_ok_ = false;
@@ -3715,6 +3757,9 @@ int32_t ServeLoop::step_once_async() {
     if (a.decode)
       async_launch_ns_ = now_ns() - t_begin;
   }
+  // Dispatch detached host-tier restore jobs AFTER forward_launch (never
+  // delaying launch, and after step k's spill gathers are on the stream).
+  dispatch_pending_restores_();
 
   // 2. Collect step k-1 (the GPU is now busy with step k), fan it out, fold.
   if (inflight_ && !collect_inflight_async())
@@ -4327,7 +4372,9 @@ void ServeLoop::autotune_tick() {
   }
   AutoTuneGauges g;
   g.running = static_cast<uint64_t>(engine_.num_running());
-  g.waiting = static_cast<uint64_t>(engine_.num_waiting()) + static_cast<uint64_t>(queued);
+  g.waiting = static_cast<uint64_t>(engine_.num_waiting()) +
+              static_cast<uint64_t>(engine_.num_restoring()) +
+              static_cast<uint64_t>(queued);
   g.kv_total_blocks = static_cast<uint64_t>(engine_.num_total_blocks());
   g.kv_free_blocks = static_cast<uint64_t>(engine_.num_free_blocks());
   // The window-plane pool is separate from the block pool: `kv free` can read
@@ -4461,6 +4508,7 @@ void ServeLoop::publish_gauges() {
     queued = admit_queue_.size();
   }
   const int64_t waiting = static_cast<int64_t>(snapshot.num_waiting) +
+                          static_cast<int64_t>(snapshot.num_restoring) +
                           static_cast<int64_t>(queued);
   router_snapshot_.seats.store(seats, std::memory_order_relaxed);
   router_snapshot_.host_seats.store(host_seats, std::memory_order_relaxed);
@@ -4503,6 +4551,7 @@ LiveGauges ServeLoop::live_gauges() const {
     queued = admit_queue_.size();
   }
   g.waiting = static_cast<uint64_t>(engine_.num_waiting()) +
+              static_cast<uint64_t>(engine_.num_restoring()) +
               static_cast<uint64_t>(queued);
   g.running = static_cast<uint64_t>(engine_.num_running());
   g.kv_total_blocks = static_cast<uint64_t>(engine_.num_total_blocks());
@@ -4619,6 +4668,45 @@ void ServeLoop::stop() {
   });
 }
 
+bool ServeLoop::set_host_restore_fns(HostRestoreFns fns) {
+  host_restore_ = std::move(fns);
+  const bool on =
+      host_restore_.valid() && host_restore_ahead_want_ && host_block_slots_ > 0;
+  engine_.set_host_restore_ahead(on);
+  if (on) {
+    std::fprintf(stderr,
+                 TND_TAG_SCHED_KV "[tnd] KV host tier restore-ahead ENABLED "
+                 "(max_restoring_reqs=%d, max_restoring_blocks=%d)\n",
+                 engine_.max_restoring_reqs(), engine_.max_restoring_blocks());
+  }
+  return on;
+}
+
+void ServeLoop::poll_completed_restores_() {
+  if (!host_restore_.valid() || engine_.num_restoring_inflight() == 0)
+    return;
+  try {
+    auto done = host_restore_.poll_completed();
+    if (!done.empty())
+      engine_.complete_restores(done);
+  } catch (const std::exception &e) {
+    fail_forward(e);
+  }
+}
+
+void ServeLoop::dispatch_pending_restores_() {
+  if (!host_restore_.valid() || !engine_.has_pending_restores())
+    return;
+  auto jobs = engine_.take_pending_restores();
+  if (jobs.empty())
+    return;
+  try {
+    host_restore_.enqueue(jobs);
+  } catch (const std::exception &e) {
+    fail_forward(e);
+  }
+}
+
 void ServeLoop::release_callbacks() {
   // Drop the GIL-owning std::functions exactly once. The caller (Server, the
   // pybind owner) holds the GIL when invoking this, so the Python objects the
@@ -4634,6 +4722,7 @@ void ServeLoop::release_callbacks() {
   forward_ = nullptr;
   decode_ = nullptr;
   decode_keep_special_ = nullptr;
+  host_restore_ = HostRestoreFns{};
 }
 
 int ServeLoop::num_running() const { return engine_.num_running(); }

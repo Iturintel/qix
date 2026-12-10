@@ -78,16 +78,13 @@ class _Cache:
 def _model(planes: int = 0, state: bool = True):
     """``state``: with planes, the CSA compressor state on them too (W6,
     ), else per block (the A/B override
-    ``TND_V4_STATE_PLANES=0``). The fused writers are patched away so the CPU rule of
-    `state_planes_engaged` holds on any host."""
-    from tnd.models import deepseek_v4_paged_window as pw
+    ``TND_V4_STATE_PLANES=0``)."""
     torch.manual_seed(0)
     with mock.patch.dict(os.environ, {"TND_V4_WINDOW_PLANES": "0"}):
         m = V4ForCausalLM(types.SimpleNamespace(**CFG), max_seq_len=1024, dtype=torch.float32)
     if planes:
         env = {} if state else {"TND_V4_STATE_PLANES": "0"}
-        with mock.patch.object(pw, "fused_ring_writers", lambda: ""), \
-                mock.patch.dict(os.environ, env):
+        with mock.patch.dict(os.environ, env):
             if state:
                 os.environ.pop("TND_V4_STATE_PLANES", None)
             m.set_window_planes(planes, STAGES)
@@ -490,47 +487,41 @@ class Budget(unittest.TestCase):
 
         W6: with window planes the CSA
         state (``state_r4`` 21 x 6 x 512 x 4 = 258,048 B a block) and the indexer's
-        (``index_state`` 21 x 6 x 128 x 4 = 64,512 B) move to the planes: 2,520 B a
-        token, so 9,400 -> 6,880. ``TND_V4_STATE_PLANES=0`` (the A/B override) keeps
-        9,400. The fused writers are patched away so the CPU-only rule applies on
-        any host (`state_planes_engaged`)."""
+        (``index_state`` 21 x 6 x 128 x 4 = 64,512 B) move to the planes by default:
+        2,520 B a token, so 9,400 -> 6,880. ``TND_V4_STATE_PLANES=0`` (the A/B
+        override) keeps 9,400."""
         from tnd.models import deepseek_v4_paged_window as pw
         from tnd.models.deepseek_v4_runner import (
             v4_kv_bytes_per_block_from_config, v4_request_ring_bytes_from_config)
         cfg = self._flash()
         state = 258_048 + 64_512
         self.assertEqual(state, 2_520 * BS)
+        self.assertEqual(pw.fused_ring_writers(), "")
+        self.assertEqual(pw.state_planes_engaged(True, env={}), (True, ""))
         base = {"TND_V4_MTP": "0", "TND_V4_WINDOW_FP8": "0", "TND_V4_INDEX_DG": "0"}
-        with mock.patch.object(pw, "fused_ring_writers", lambda: ""):
-            with mock.patch.dict(os.environ, dict(base, TND_V4_WINDOW_PLANES="0")):
-                self.assertEqual(v4_kv_bytes_per_block_from_config(cfg, BS), 53_432 * BS)
-            with mock.patch.dict(os.environ, dict(base, TND_V4_WINDOW_PLANES="1",
-                                                  TND_V4_STATE_PLANES="0")):
-                self.assertEqual(v4_kv_bytes_per_block_from_config(cfg, BS), 9_400 * BS)
-            with mock.patch.dict(os.environ, dict(base, TND_V4_WINDOW_PLANES="1")):
-                os.environ.pop("TND_V4_STATE_PLANES", None)
-                self.assertEqual(v4_kv_bytes_per_block_from_config(cfg, BS), 6_880 * BS)
-                self.assertEqual(9_400 * BS - 6_880 * BS, state)
-                # the model's formats (TND_KV_STORAGE=model, plan-2026-11-17 S2): indexer
-                # keys MXFP4, 21 x 32 x 68 = 45,696 B in place of 172,032; entries in FP8
-                # pages, 21 x 19,008 + 20 x 1,152 = 422,208 B in place of 708,608
-                with mock.patch.dict(os.environ, {"TND_KV_STORAGE": "model",
-                                                  "TND_KV_STORAGE_LANES": "index_keys"}):
-                    self.assertEqual(v4_kv_bytes_per_block_from_config(cfg, BS),
-                                     8_413 * BS - state)
-                with mock.patch.dict(os.environ, {"TND_KV_STORAGE": "model"}):
-                    self.assertEqual(v4_kv_bytes_per_block_from_config(cfg, BS),
-                                     6_880 * BS - (172_032 - 45_696) - (708_608 - 422_208))
-        # with a fused writer present the state stays per block (S3 not landed)
-        with mock.patch.object(pw, "fused_ring_writers", lambda: "compressor_feed"):
-            with mock.patch.dict(os.environ, dict(base, TND_V4_WINDOW_PLANES="1")):
-                os.environ.pop("TND_V4_STATE_PLANES", None)
-                self.assertEqual(v4_kv_bytes_per_block_from_config(cfg, BS), 9_400 * BS)
+        with mock.patch.dict(os.environ, dict(base, TND_V4_WINDOW_PLANES="0")):
+            self.assertEqual(v4_kv_bytes_per_block_from_config(cfg, BS), 53_432 * BS)
+        with mock.patch.dict(os.environ, dict(base, TND_V4_WINDOW_PLANES="1",
+                                              TND_V4_STATE_PLANES="0")):
+            self.assertEqual(v4_kv_bytes_per_block_from_config(cfg, BS), 9_400 * BS)
+        with mock.patch.dict(os.environ, dict(base, TND_V4_WINDOW_PLANES="1")):
+            os.environ.pop("TND_V4_STATE_PLANES", None)
+            self.assertEqual(v4_kv_bytes_per_block_from_config(cfg, BS), 6_880 * BS)
+            self.assertEqual(9_400 * BS - 6_880 * BS, state)
+            # the model's formats (TND_KV_STORAGE=model, plan-2026-11-17 S2): indexer
+            # keys MXFP4, 21 x 32 x 68 = 45,696 B in place of 172,032; entries in FP8
+            # pages, 21 x 19,008 + 20 x 1,152 = 422,208 B in place of 708,608
+            with mock.patch.dict(os.environ, {"TND_KV_STORAGE": "model",
+                                              "TND_KV_STORAGE_LANES": "index_keys"}):
+                self.assertEqual(v4_kv_bytes_per_block_from_config(cfg, BS),
+                                 8_413 * BS - state)
+            with mock.patch.dict(os.environ, {"TND_KV_STORAGE": "model"}):
+                self.assertEqual(v4_kv_bytes_per_block_from_config(cfg, BS),
+                                 6_880 * BS - (172_032 - 45_696) - (708_608 - 422_208))
         # what left the blocks is a fixed store per request slot (two banks + the trash slot)
         self.assertEqual(v4_request_ring_bytes_from_config(cfg, 1), 2 * 2 * 122_880)
 
     def test_the_plane_store_on_the_flash_shape(self):
-        from tnd.models import deepseek_v4_paged_window as pw
         from tnd.models.deepseek_v4_paged_window import plane_pool_bytes, plane_state_bytes
         from tnd.models.deepseek_v4_runner import v4_cache_spec_from_config
         # 43 layers + the MTP row, bf16 rows of 512: 5.77 MB a plane
@@ -539,8 +530,7 @@ class Budget(unittest.TestCase):
         P, K = 6 * seqs, 8192 // BS + 1
         self.assertEqual(plane_pool_bytes(P, K, BS, 44, 1024), ((P + K) * BS + 1) * 44 * 1024)
         # W6: the CSA state rides on every plane, the trash row included: 322,560 B a plane
-        with mock.patch.object(pw, "fused_ring_writers", lambda: ""), \
-                mock.patch.dict(os.environ, {"TND_V4_WINDOW_PLANES": "1", "TND_V4_MTP": "0"}):
+        with mock.patch.dict(os.environ, {"TND_V4_WINDOW_PLANES": "1", "TND_V4_MTP": "0"}):
             os.environ.pop("TND_V4_STATE_PLANES", None)
             spec = v4_cache_spec_from_config(self._flash(), BS)
         state = [ln for ln in spec.lanes if ln.space == "planes" and ln.ratio == 0]

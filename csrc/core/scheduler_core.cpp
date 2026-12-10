@@ -733,10 +733,45 @@ void SchedulerCore::abort_request(uint64_t req_id) {
 
   int32_t idx = it->second;
   RequestState &req = requests_[idx];
-  if (req.status == RequestState::FINISHING)
+  if (req.status == RequestState::FINISHING ||
+      req.status == RequestState::RESTORING_ABORTED)
     return; // already deferred; idempotent
 
-  if (req.status == RequestState::RUNNING) {
+  if (req.status == RequestState::RESTORING) {
+    // Hold GPU blocks, held planes, fit reservation, and async host-slot pins
+    // until complete_restores() confirms the background H2D DMA has landed
+    // (zero UAF, zero block leak).
+    if (!stay_.empty() && req.demand_conv >= 0) {
+      auto sit = stay_.find(req.demand_conv);
+      if (sit != stay_.end() && sit->second.blocks.empty() && sit->second.queued == 0)
+        stay_.erase(sit);
+    }
+    release_spec_slot_(req);
+    if (req.num_spec_tokens > 0 && num_spec_requests_ > 0)
+      --num_spec_requests_;
+    drop_grammar_(req);
+    demand_end_(req, /*finished=*/false);
+    req.demand_conv = -1;
+    req.status = RequestState::RESTORING_ABORTED;
+    ++num_restoring_aborted_;
+    return;
+  }
+
+  if (req.status == RequestState::RESTORED_READY) {
+    for (auto rit = restored_ready_.begin(); rit != restored_ready_.end(); ++rit) {
+      if (rit->req_idx == idx) {
+        restoring_blocks_ -= rit->reserved_blocks;
+        restored_ready_.erase(rit);
+        break;
+      }
+    }
+    fit_release_(req);
+    if (!stay_.empty() && req.demand_conv >= 0) {
+      auto sit = stay_.find(req.demand_conv);
+      if (sit != stay_.end() && sit->second.blocks.empty() && sit->second.queued == 0)
+        stay_.erase(sit);
+    }
+  } else if (req.status == RequestState::RUNNING) {
     running_.erase(std::remove(running_.begin(), running_.end(), idx),
                    running_.end());
     fit_release_(req);
@@ -809,6 +844,39 @@ void SchedulerCore::retire_finishing_(int32_t req_idx) {
   release_slot_(req);
   if (num_finishing_ > 0)
     --num_finishing_;
+}
+
+void SchedulerCore::complete_restores(const std::vector<int64_t> &req_ids) {
+  for (int64_t raw_id : req_ids) {
+    const uint64_t req_id = static_cast<uint64_t>(raw_id);
+    auto it = restoring_jobs_.find(req_id);
+    if (it == restoring_jobs_.end())
+      continue;
+    RestoringEntry ent = std::move(it->second);
+    restoring_jobs_.erase(it);
+    RequestState &req = requests_[ent.req_idx];
+    if (req.status == RequestState::RESTORING_ABORTED) {
+      restoring_blocks_ -= ent.reserved_blocks;
+      fit_release_(req);
+      block_mgr_.abort_async_restore(ent.req_idx, ent.job);
+      req.status = RequestState::FINISHED;
+      req.num_output_placeholders = 0;
+      req.in_flight.clear();
+      req_id_to_idx_.erase(req.req_id);
+      free_indices_.push_back(ent.req_idx);
+      if (num_restoring_aborted_ > 0)
+        --num_restoring_aborted_;
+    } else if (req.status == RequestState::RESTORING) {
+      block_mgr_.commit_async_restore(
+          ent.req_idx, req.block_hash_lo.data(), req.block_hash_hi.data(),
+          static_cast<int32_t>(req.block_hash_lo.size()), ent.job);
+      req.num_cached_blocks =
+          std::max(req.num_cached_blocks, req.num_computed_tokens / block_size_);
+      req.status = RequestState::RESTORED_READY;
+      restored_ready_.push_back(
+          RestoredReadyEntry{ent.req_idx, ent.reserved_blocks});
+    }
+  }
 }
 
 // Both switches choose the rule a drafting request's rows follow (which copy of
@@ -896,6 +964,8 @@ bool SchedulerCore::waiting_head_admissible() const {
     return false;
   if (static_cast<int32_t>(running_.size()) >= max_num_seqs_)
     return false;
+  if (!restored_ready_.empty())
+    return true;
   if (!fit_cap_)
     return true;
   // Nothing runs: one step expires linger and the idle pins, and Phase 2 rotates
@@ -1265,11 +1335,14 @@ double SchedulerCore::stay_rounds_in_force_() const {
 
 int32_t SchedulerCore::fair_share_convs_() const {
   // Conversations in play: KvDemand's, and a closed loop's own count, every
-  // conversation holding one request in running_ or waiting_. The larger one
-  // stands (KvDemand lacks the conversations that have not come back).
+  // conversation holding one request in running_, waiting_, restored_ready_,
+  // or restoring_. The larger one stands (KvDemand lacks the conversations that
+  // have not come back).
   return std::max<int32_t>(
       std::max(1, demand_last_.conversations + stay_waiting_convs_),
-      static_cast<int32_t>(running_.size() + waiting_.size()));
+      static_cast<int32_t>(running_.size() + waiting_.size() +
+                           restored_ready_.size()) +
+          num_restoring());
 }
 
 int64_t SchedulerCore::fair_share_steps_() const {
@@ -1469,10 +1542,12 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       step_ns_ema_ = step_ns_ema_ <= 0 ? d : step_ns_ema_ + (d - step_ns_ema_) / 16;
     }
     last_sched_ns_ = t;
-    last_sched_ran_ = !running_.empty() || !waiting_.empty();
+    last_sched_ran_ = !running_.empty() || !waiting_.empty() ||
+                      !restored_ready_.empty() || num_restoring() > 0;
     if (!last_sched_ran_)
       fair_last_finish_step_ = -1; // idle: the next finish starts a new gap
   }
+  const size_t restore_jobs_before = pending_restores_.size();
   result_.clear();
   // One scheduler step: the time unit of LRFU eviction (BlockManager::tick).
   block_mgr_.tick();
@@ -2100,6 +2175,20 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
   // phases too, so its new turns wait for the step the group reads together.
   if (admit_prefill && !hold_admission_) {
 
+    // Stay set: keep waiting first-turn counts fresh whenever stay_active_() is
+    // on, including when LPM scheduling is off (e.g. EP under FCFS).
+    if (stay_active_() && (!lpm_scheduling_ || waiting_.empty())) {
+      stay_waiting_tokens_ = 0;
+      stay_waiting_convs_ = 0;
+      for (const auto &e : waiting_.entries()) {
+        const RequestState &w = requests_[e.second];
+        if (w.demand_conv >= 0 && demand_.turns_of(w.demand_conv) < 2) {
+          stay_waiting_tokens_ += w.num_prompt_tokens;
+          ++stay_waiting_convs_;
+        }
+      }
+    }
+
     // --- Phase 1.5: Cache-aware reorder (LPM) ---
     if (lpm_scheduling_ && enable_caching_ && !waiting_.empty()) {
       // Snapshot entry indices (update_priority mutates the heap)
@@ -2250,6 +2339,136 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       }
     }
     seq_budget = std::min(seq_budget, spec_admit_cap_());
+
+    // Priority Phase 2a: promote requests whose detached host-tier restore
+    // completed (RESTORED_READY -> RUNNING). Their prefix blocks and resume
+    // window planes are already GPU-resident and hashed, so allocate_slots
+    // allocates only the suffix blocks with 0 restore ops and 0 re-prefill.
+    while (!restored_ready_.empty() && seq_budget > 0 && token_budget > 0) {
+      if (max_prefill_seqs_ > 0 && prefill_seqs >= max_prefill_seqs_)
+        break;
+      if (request_slots_ && free_slots_.empty())
+        break;
+      const RestoredReadyEntry ready_ent = restored_ready_.front();
+      const int32_t req_idx = ready_ent.req_idx;
+      RequestState &req = requests_[req_idx];
+      if (waits_for_room(kTrackFrames, req))
+        break;
+
+      int32_t num_new = req.num_prompt_tokens - req.num_computed_tokens;
+      if (policy_.chunk_fn) {
+        RequestView view = make_view(req);
+        num_new = std::min(num_new, policy_.chunk_fn(view, token_budget));
+      }
+      num_new = std::min(num_new, token_budget);
+      num_new = std::min(num_new, prefill_budget);
+      int32_t depth_cap_row = 0;
+      bool depth_cut = false;
+      num_new = depth_clamp(req.num_computed_tokens, num_new, &depth_cap_row,
+                            &depth_cut);
+      bool time_cut = false;
+      num_new = time_clamp(req.num_computed_tokens, num_new, &time_cut);
+      if (cut_chunks &&
+          num_new < req.num_prompt_tokens - req.num_computed_tokens) {
+        const int32_t b = largest_bucket_at_most(prefill_chunk_buckets_, num_new);
+        if (b > 0 || !(depth_cut || time_cut))
+          num_new = b;
+      }
+      if (num_new <= 0)
+        break;
+      if (atomic_prefill_ &&
+          num_new < req.num_prompt_tokens - req.num_computed_tokens)
+        break;
+
+      int32_t needed_scratch =
+          (req.num_prompt_tokens + req.max_output_tokens + block_size_ - 1) /
+          block_size_;
+      if (needed_scratch > static_cast<int32_t>(block_scratch_.size()))
+        block_scratch_.resize(needed_scratch * 2);
+
+      const int32_t max_cached =
+          request_slots_ && !block_mgr_.window_ring_enabled()
+              ? req.num_computed_tokens / block_size_
+              : -1;
+      auto alloc = block_mgr_.allocate_slots(
+          req_idx, req.num_computed_tokens, num_new, req.block_hash_lo.data(),
+          req.block_hash_hi.data(),
+          static_cast<int32_t>(req.block_hash_lo.size()),
+          block_scratch_.data(), max_cached);
+      while (!alloc.success && !lpm_holders_.empty() &&
+             release_worst_hold_(req_idx)) {
+        alloc = block_mgr_.allocate_slots(
+            req_idx, req.num_computed_tokens, num_new,
+            req.block_hash_lo.data(), req.block_hash_hi.data(),
+            static_cast<int32_t>(req.block_hash_lo.size()),
+            block_scratch_.data(), max_cached);
+      }
+      while (!alloc.success && stay_pinned_ > 0 &&
+             stay_drop_victim_(req.demand_conv)) {
+        ++stay_pressure_;
+        alloc = block_mgr_.allocate_slots(
+            req_idx, req.num_computed_tokens, num_new,
+            req.block_hash_lo.data(), req.block_hash_hi.data(),
+            static_cast<int32_t>(req.block_hash_lo.size()),
+            block_scratch_.data(), max_cached);
+      }
+      if (!alloc.success)
+        break;
+      if (!block_mgr_.sync_window_planes(req_idx, req.num_computed_tokens, num_new,
+                                         req.num_prompt_tokens)) {
+        // Undo the promotion cleanly so newly allocated suffix blocks / window
+        // ring never leak on req_idx; restored prefix blocks are already hashed
+        // in GPU cache, so re-queuing in WAITING hits them directly next step.
+        restored_ready_.pop_front();
+        restoring_blocks_ -= ready_ent.reserved_blocks;
+        fit_release_(req);
+        block_mgr_.free_request(req_idx);
+        req.num_computed_tokens = 0;
+        req.status = RequestState::WAITING;
+        waiting_.push(req.priority, req_idx, req.client_priority);
+        break;
+      }
+      block_mgr_.retire_end_groups(req_idx);
+
+      restored_ready_.pop_front();
+      restoring_blocks_ -= ready_ent.reserved_blocks;
+      req.status = RequestState::RUNNING;
+      take_spec_slot_(req);
+      if (req.admitted_step < 0)
+        req.admitted_step = block_mgr_.clock();
+      req.due_step = -1;
+      if (request_slots_) {
+        req.slot = free_slots_.back();
+        free_slots_.pop_back();
+      }
+      running_.push_back(req_idx);
+      fit_grow_(req_idx, req);
+      if (overlap_mode_)
+        req.preempt_grace = kPreemptGraceSteps;
+
+      int32_t out = result_.num_scheduled++;
+      result_.req_ids[out] = req.req_id;
+      result_.req_indices[out] = req_idx;
+      result_.num_scheduled_tokens[out] = num_new;
+      result_.num_computed_tokens[out] = req.num_computed_tokens;
+      result_.is_new_request[out] = true;
+      result_.req_slot[out] = req.slot;
+      result_.is_prefill[out] = true;
+      result_.spec_k[out] = 0;
+      result_.emits_token[out] = row_emits(req, num_new);
+
+      token_budget -= num_new;
+      prefill_budget -= num_new;
+      time_step_work += static_cast<double>(num_new) *
+                        static_cast<double>(req.num_computed_tokens);
+      depth_step_rows += num_new;
+      if (depth_cap_row > 0)
+        depth_step_cap = std::min(depth_step_cap, depth_cap_row);
+      seq_budget--;
+      ++prefill_seqs;
+      result_.total_tokens += num_new;
+    }
+
     if (score_gate_)
       gate_held_scratch_.assign(requests_.size(), 0);
     // Stay set: the rotation bound for this step, and whether nothing runs
@@ -2257,7 +2476,8 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
     // engine).
     const bool stay = stay_active_();
     const int64_t stay_bound = stay ? stay_bound_steps() : -1;
-    const bool stay_idle = running_.empty();
+    const bool stay_idle = running_.empty() && restored_ready_.empty() &&
+                           num_restoring() == 0;
     stay_rotate_deficit_ = 0;
     stay_rotate_min_served_ = 0;
     // Service order (set_kv_stay_service_order): read once per refusal below,
@@ -2472,7 +2692,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
             // passing it would keep the engine busy for as long as they
             // return (the CPU replay coding_closed16 without the host tier:
             // max wait 6,473 -> 8,796 steps with an unbounded pass).
-            if (stay && stay_pin_pass_on_ && fair_active_() && !fit_skipping &&
+            if (stay && stay_pin_pass_on_ && !fit_skipping &&
                 stay_bound > 0 && stay_pinned_ > 0) {
               pin_pass_list_.clear();
               pin_pass_at_ = 0;
@@ -2601,6 +2821,106 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       }
 
       int32_t num_new = req.num_prompt_tokens - req.num_computed_tokens;
+
+      // Async detached host-tier restore-ahead: if resuming at
+      // req.num_computed_tokens needs any host-tier block or window plane,
+      // reserve GPU blocks/planes, async-pin host slots, emit a
+      // PendingRestoreJob, and park the request in RESTORING (absent from
+      // this step's forward batch, 0 tokens/rows consumed here).
+      if (host_restore_ahead_ && block_mgr_.host_tier_enabled() &&
+          req.num_computed_tokens > 0 && !req.block_hash_lo.empty()) {
+        int32_t need_host_blocks = 0, need_host_planes = 0;
+        if (block_mgr_.host_needs_restore(
+                req_idx, req.num_computed_tokens, req.block_hash_lo.data(),
+                req.block_hash_hi.data(),
+                static_cast<int32_t>(req.block_hash_lo.size()),
+                &need_host_blocks, &need_host_planes)) {
+          const int32_t want_blocks = req.num_computed_tokens / block_size_;
+          const int32_t eff_max_reqs = max_restoring_reqs();
+          const int32_t eff_max_blocks = max_restoring_blocks();
+          const bool over_req_cap = num_restoring() >= eff_max_reqs;
+          const bool over_blk_cap =
+              restoring_blocks_ > 0 &&
+              restoring_blocks_ + want_blocks > eff_max_blocks;
+          if (over_req_cap || over_blk_cap) {
+            block_mgr_.note_restore_ahead_cap_wait();
+            req.num_computed_tokens = 0;
+            break;
+          }
+          if (req.lpm_hold)
+            release_hold_(req_idx);
+          PendingRestoreJob job;
+          bool ok = block_mgr_.prepare_async_restore(
+              req_idx, req.req_id, req.num_computed_tokens,
+              req.block_hash_lo.data(), req.block_hash_hi.data(),
+              static_cast<int32_t>(req.block_hash_lo.size()), job);
+          while (!ok && !lpm_holders_.empty() &&
+                 release_worst_hold_(req_idx)) {
+            ok = block_mgr_.prepare_async_restore(
+                req_idx, req.req_id, req.num_computed_tokens,
+                req.block_hash_lo.data(), req.block_hash_hi.data(),
+                static_cast<int32_t>(req.block_hash_lo.size()), job);
+          }
+          while (!ok && stay_pinned_ > 0 &&
+                 stay_drop_victim_(req.demand_conv)) {
+            ++stay_pressure_;
+            ok = block_mgr_.prepare_async_restore(
+                req_idx, req.req_id, req.num_computed_tokens,
+                req.block_hash_lo.data(), req.block_hash_hi.data(),
+                static_cast<int32_t>(req.block_hash_lo.size()), job);
+          }
+          if (!ok) {
+            req.num_computed_tokens = 0;
+            break;
+          }
+          waiting_.remove(req_idx);
+          req.status = RequestState::RESTORING;
+          const int32_t reserved = block_mgr_.num_request_blocks(req_idx);
+          restoring_blocks_ += reserved;
+          pending_restores_.push_back(job);
+          restoring_jobs_.emplace(
+              req.req_id, RestoringEntry{req_idx, reserved, std::move(job)});
+          if (pin_pass)
+            ++stay_pin_passes_;
+          if (req.admitted_step < 0 && stay && stay_overfull_()) {
+            const StayMember *own =
+                req.demand_conv >= 0 ? stay_find_(req.demand_conv) : nullptr;
+            if (own == nullptr || own->blocks.empty()) {
+              const double w = double(block_mgr_.clock() - req.queued_step);
+              stay_miss_wait_ema_ =
+                  stay_miss_wait_ema_ < 0.0
+                      ? w
+                      : stay_miss_wait_ema_ + (w - stay_miss_wait_ema_) / 16.0;
+            }
+          }
+          if (req.demand_key_blocks > 0 && req.demand_conv >= 0 &&
+              enable_caching_ && !atomic_prefill_ && req.demand_gpu_hit >= 0) {
+            const bool evicted = req.demand_gpu_hit < req.demand_key_blocks;
+            demand_.note_return(req.demand_conv, evicted, req.demand_epoch);
+            if (evicted)
+              spill_gate_update_();
+          }
+          req.demand_key_blocks = 0;
+          if (was_due)
+            ++fair_due_admissions_;
+          req.due_step = -1;
+          if (!stay_.empty() && req.demand_conv >= 0) {
+            auto sit = stay_.find(req.demand_conv);
+            if (sit != stay_.end()) {
+              stay_unmark_queued_(sit->second);
+              stay_unpin_(sit->second);
+            }
+          }
+          fit_admit_(req);
+          fit_grow_(req_idx, req);
+          if (!linger_by_block_.empty()) {
+            int32_t c = 0;
+            const int32_t *ids = block_mgr_.get_request_blocks(req_idx, &c);
+            linger_match_(ids, c, /*dry_run=*/false);
+          }
+          continue;
+        }
+      }
 
       // Apply chunking (CAP semantics — see Phase 1).
       if (policy_.chunk_fn) {
@@ -2882,8 +3202,28 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       kv_reassign_.clear();
       if (forward) block_mgr_.take_kv_reassign(kv_reassign_);
     }
-    if (forward && block_mgr_.host_tier_enabled())
-      block_mgr_.take_host_copies(result_.host_copies);
+    if (block_mgr_.host_tier_enabled()) {
+      if (forward) {
+        block_mgr_.take_host_copies(result_.host_copies);
+      } else if (pending_restores_.size() > restore_jobs_before &&
+                 !block_mgr_.pending_host_copies().empty()) {
+        // Step scheduled 0 forward rows but emitted async restore jobs whose
+        // block/plane pops triggered spills. Attach those prerequisite spills
+        // to this step's first restore job so the worker flushes them before
+        // overwriting the reused GPU blocks/planes.
+        HostTierCopies prereq;
+        block_mgr_.take_host_copies(prereq);
+        auto &first = pending_restores_[restore_jobs_before];
+        first.prereq_spill_blocks = std::move(prereq.spill_blocks);
+        first.prereq_spill_slots = std::move(prereq.spill_slots);
+        first.prereq_spill_planes = std::move(prereq.spill_planes);
+        first.prereq_spill_plane_slots = std::move(prereq.spill_plane_slots);
+        first.prereq_rotate_blocks = std::move(prereq.rotate_blocks);
+        first.prereq_rotate_slots = std::move(prereq.rotate_slots);
+        first.prereq_rotate_lens = std::move(prereq.rotate_lens);
+        first.prereq_rotate_flush = std::move(prereq.rotate_flush);
+      }
+    }
   }
 
   return result_;

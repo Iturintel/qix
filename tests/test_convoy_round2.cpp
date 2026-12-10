@@ -819,5 +819,53 @@ TEST(ConvoyPromptCap, ADefaultLoopNeverCutsAPromptStepBesideDecodeRows) {
                           << widest << " tokens";
 }
 
+// EP stay-set audit fix: B300 EP auto-config sets TND_KV_FIT_CAP=1,
+// TND_KV_STAY_SET=1, and TND_LPM_SCHEDULING=0. Both ranks must activate the
+// stay set under the convoy (previously ignored because LPM was off) and keep
+// lockstep while pinning a returning conversation.
+TEST(ConvoyRound2StaySet, StaySetEngagesUnderEpConvoyWithoutLpm) {
+  ServeConfig cfg;
+  cfg.num_blocks = 20;
+  cfg.block_size = 16;
+  cfg.max_num_seqs = 8;
+  cfg.max_num_tokens = 512;
+  Env admission;
+  admission.set("TND_LPM_SCHEDULING", "0");
+  admission.set("TND_KV_FIT_CAP", "1");
+  admission.set("TND_KV_FIT_CAP_LINGER", "0");
+  admission.set("TND_KV_STAY_SET", "1");
+  admission.set("TND_KV_STAY_ROUNDS", "2");
+  admission.set("TND_EP_CONVOY_ALIGN_PREFILL", "0");
+  Group g(cfg, /*async=*/false, /*sleep_us=*/1000);
+  EXPECT_FALSE(g.loop0->lpm_scheduling());
+  EXPECT_TRUE(g.loop0->kv_fit_cap());
+  EXPECT_TRUE(g.loop0->kv_stay_set()) << "stay set must engage under EP with LPM=0";
+  EXPECT_TRUE(g.loop1->kv_stay_set()) << "stay set must engage on every EP rank";
+
+  const auto a1 = tokens(100, 128);
+  auto r = submit(*g.loop0, tokens(9000, 16), 30);
+  auto s1 = submit(*g.loop0, a1, 1);
+  auto q = submit(*g.loop1, tokens(20000, 32), 3);
+  std::thread t0([&] { g.loop0->run_until_drained_for_test(4000); });
+  std::thread t1([&] { g.loop1->run_until_drained_for_test(4000); });
+  EXPECT_TRUE(wait_for([&] { return s1->finished.load(); }));
+  const auto a2 = concat(a1, tokens(7000, 16));
+  auto s2 = submit(*g.loop0, a2, 1);
+  EXPECT_TRUE(wait_for([&] { return s2->finished.load(); }));
+  auto n = submit(*g.loop0, tokens(5000, 160), 8);
+  const int32_t at = g.r0.steps();
+  EXPECT_TRUE(wait_for([&] { return g.r0.steps() >= at + 2; }));
+  auto s3 = submit(*g.loop0, concat(a2, tokens(8000, 16)), 1);
+  t0.join();
+  t1.join();
+
+  EXPECT_FALSE(g.loop0->fatal() || g.loop1->fatal());
+  EXPECT_EQ(g.r0.steps(), g.r1.steps());
+  EXPECT_TRUE(r->finished.load() && s2->finished.load() && n->finished.load() &&
+              s3->finished.load());
+  EXPECT_EQ(s3->cached_tokens, 144)
+      << "stay set must protect A2's pinned prefix under EP even without LPM";
+}
+
 }  // namespace
 }  // namespace tnd

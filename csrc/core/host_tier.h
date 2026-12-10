@@ -88,6 +88,41 @@ struct HostTierCopies {
     }
 };
 
+// One waiting request's detached host-tier restore job.
+// The scheduler reserves destination GPU blocks and window planes, async-pins
+// the source host slots, parks the request in RESTORING, and emits this job
+// out of the step batch. A background worker runs the H2D copies on a detached
+// stream and reports completion via SchedulerCore::complete_restores().
+struct PendingRestoreJob {
+    uint64_t req_id = 0;
+    std::vector<int32_t> restore_slots;        // host block slots to read
+    std::vector<int32_t> restore_blocks;       // reserved GPU block ids to write
+    std::vector<int32_t> restore_plane_slots;  // host plane slots to read
+    std::vector<int32_t> restore_planes;       // reserved GPU plane ids to write
+    // Target GPU block id for each entry in restore_planes (kept unlinked from
+    // plane_of_[b] until commit_async_restore so concurrent requests never read
+    // an uninitialized plane while DMA is in flight).
+    std::vector<int32_t> restore_plane_blocks;
+    // Prerequisite spills emitted in a step that scheduled 0 forward rows:
+    // flushed before the restore worker writes reused GPU blocks/planes.
+    std::vector<int32_t> prereq_spill_blocks;
+    std::vector<int32_t> prereq_spill_slots;
+    std::vector<int32_t> prereq_spill_planes;
+    std::vector<int32_t> prereq_spill_plane_slots;
+    std::vector<int32_t> prereq_rotate_blocks;
+    std::vector<int32_t> prereq_rotate_slots;
+    std::vector<int32_t> prereq_rotate_lens;
+    std::vector<int32_t> prereq_rotate_flush;
+
+    bool empty() const {
+        return restore_slots.empty() && restore_plane_slots.empty();
+    }
+    bool has_prereq_spills() const {
+        return !prereq_spill_blocks.empty() || !prereq_spill_planes.empty() ||
+               !prereq_rotate_blocks.empty() || !prereq_rotate_flush.empty();
+    }
+};
+
 // Counters of the host tier, cumulative since enable_host_tier().
 struct HostTierStats {
     int32_t num_slots = 0;          // host block slots
@@ -111,12 +146,24 @@ struct HostTierStats {
                                     // not spilled, no hit can end there while it runs
                                     // (BlockManager::plane_live_reply_)
     uint64_t plane_spill_present = 0;
-    uint64_t plane_dropped = 0;     // no plane slot, or past the plane bound (both)
+    // Interior planes that left their block (plane classes). A returning turn
+    // does not end its hit there, but a NEW conversation's hit on a shared
+    // prefix can, so an interior plane is copied into a free or reuse-first
+    // slot (copied), never into a slot of the live list: with neither left it
+    // is not copied (skipped) (BlockManager::host_spill_plane).
+    uint64_t plane_interior_copied = 0;
+    uint64_t plane_interior_skipped = 0;
+    // Host plane slots moved to the reuse-first list: their end group was
+    // retired by a later turn's admission, so their slot is reused before any
+    // live one (BlockManager::retire_end_groups, HostSlotPool::demote).
+    uint64_t plane_slots_retired = 0;
+    uint64_t plane_dropped = 0;     // no plane slot, past the plane bound, or the gate closed (all three)
     uint64_t plane_dropped_bound = 0;  // of plane_dropped: past max_plane_spill_per_step
     uint64_t plane_restored = 0;
     uint64_t plane_restore_failed = 0;  // the hit's end block got no GPU plane (pool sized so this stays 0)
-    uint64_t plane_host_evictions = 0;
-    uint64_t rotated = 0;           // block copies listed for rotated-out conversations
+    uint64_t plane_host_evictions = 0;      // host plane slots taken from an older content
+    uint64_t plane_host_evictions_reuse_first = 0;  // of those, slots taken from the reuse-first list
+    uint64_t rotated = 0;          // block copies listed for rotated-out conversations
     uint64_t rotated_conversations = 0;  // host_spill_conversation calls that listed a copy
     uint64_t rotate_skipped_planes = 0;  // host_spill_conversation calls skipped: window planes on
     uint64_t rotate_present = 0;    // rotated blocks whose content was already on the host: no copy
@@ -126,6 +173,12 @@ struct HostTierStats {
     int32_t max_restores_step = 0;  // most block restores one step listed
     int32_t max_plane_spills_step = 0;
     int32_t max_plane_restores_step = 0;
+    uint64_t restore_ahead_jobs = 0;       // async restore jobs emitted
+    uint64_t restore_ahead_blocks = 0;     // block restores emitted via restore-ahead
+    uint64_t restore_ahead_planes = 0;     // plane restores emitted via restore-ahead
+    uint64_t restore_ahead_completed = 0;  // live jobs promoted via complete_restores
+    uint64_t restore_ahead_aborted = 0;    // aborted restoring jobs freed on completion
+    uint64_t restore_ahead_cap_waits = 0;  // waiting heads held back by restoring caps
 };
 
 // A pool of host slots keyed by a 128-bit content hash. Each operation is O(1)
@@ -134,11 +187,21 @@ struct HostTierStats {
 // A slot is in one of three states:
 //   free    — holds nothing: never used yet (at or above the high-water
 //             mark), or used and given back (on the free stack).
-//   cached  — holds a content hash; in the LRU list (head = least recent).
+//   cached  — holds a content hash; in one of two LRU lists (head = least
+//             recent): the main (live) list, or the reuse-first list of slots
+//             whose content a hit is less likely to want (demote(), or
+//             acquire_reuse_first()).
 //   pinned  — named by a copy list not yet handed to the runner. It is out of
 //             the LRU, so no eviction can take it, and it goes back (to the
-//             LRU tail, or to the free stack if its hash was dropped) only in
-//             unpin_all(), when the lists are handed over.
+//             tail of its list, or to the free stack if its hash was dropped)
+//             only in unpin_all(), when the lists are handed over.
+//
+// Reuse order: a free slot, else the oldest reuse-first slot, else the oldest
+// slot of the main list. Only the plane pool uses the reuse-first list (a
+// retired end group's planes, BlockManager::retire_end_groups; interior plane
+// copies, BlockManager::host_spill_plane); the block pool never does, so its
+// reuse-first list stays empty and its order is plain LRU. touch() and
+// acquire() put a slot on the main list.
 //
 // Low slots first: acquire() takes a
 // given-back slot before a never-used one, and never-used slots go in
@@ -158,8 +221,12 @@ public:
         hi_.assign(static_cast<size_t>(n_), 0);
         mapped_.assign(static_cast<size_t>(n_), 0);
         pinned_.assign(static_cast<size_t>(n_), 0);
-        prev_.assign(static_cast<size_t>(n_) + 1, n_);
-        next_.assign(static_cast<size_t>(n_) + 1, n_);
+        async_pin_cnt_.assign(static_cast<size_t>(n_), 0);
+        cold_.assign(static_cast<size_t>(n_), 0);
+        // Index n_ heads the main list, n_ + 1 the reuse-first list; -1 = not linked.
+        prev_.assign(static_cast<size_t>(n_) + 2, -1);
+        next_.assign(static_cast<size_t>(n_) + 2, -1);
+        for (int32_t h : {n_, n_ + 1}) prev_[h] = next_[h] = h;
         free_.clear();
         fresh_ = 0;
         pin_list_.clear();
@@ -179,73 +246,101 @@ public:
     }
 
     // A slot for new content (lo, hi), which must not be in the pool: a free
-    // slot, else the least recently used cached slot (its old hash leaves the
-    // map; *evicted is set). The slot comes back pinned. -1 when every slot is
+    // slot, else the least recently used reuse-first slot, else the least
+    // recently used cached slot (its old hash leaves the map; *evicted is set,
+    // and *was_reuse_first when it came from the reuse-first list). The slot
+    // comes back pinned, on the main list once unpinned. -1 when every slot is
     // pinned (or the pool is empty).
-    int32_t acquire(uint64_t lo, uint64_t hi, bool* evicted) {
-        int32_t s;
-        *evicted = false;
-        if (!free_.empty()) {
-            s = free_.back();
-            free_.pop_back();
-        } else if (fresh_ < n_) {
-            s = fresh_++;
-        } else {
-            s = next_[n_];
-            if (s == n_) return -1;
-            lru_unlink(s);
-            map_.erase(Key{lo_[s], hi_[s]});
-            mapped_[s] = 0;
-            --used_;
-            *evicted = true;
-        }
-        lo_[s] = lo;
-        hi_[s] = hi;
-        mapped_[s] = 1;
-        ++used_;
-        map_[Key{lo, hi}] = s;
-        pinned_[s] = 1;
-        pin_list_.push_back(s);
-        return s;
+    int32_t acquire(uint64_t lo, uint64_t hi, bool* evicted, bool* was_reuse_first = nullptr) {
+        return take(lo, hi, /*live_ok=*/true, evicted, was_reuse_first);
+    }
+
+    // The same, but never from the main list: a free slot, else the least
+    // recently used reuse-first slot; -1 when neither exists. The slot comes
+    // back pinned and goes to the reuse-first list once unpinned, so it is
+    // reused before any slot of the main list.
+    int32_t acquire_reuse_first(uint64_t lo, uint64_t hi, bool* evicted) {
+        return take(lo, hi, /*live_ok=*/false, evicted, nullptr);
     }
 
     // Pin a cached slot (a restore reads it this step). No-op if pinned.
     void pin(int32_t s) {
         if (pinned_[s]) return;
-        lru_unlink(s);
+        if (async_pin_cnt_[s] == 0) lru_unlink(s);
         pinned_[s] = 1;
         pin_list_.push_back(s);
     }
 
-    // Move a cached slot to the LRU tail (most recent). No-op if pinned.
+    // Ref-counted pin across steps while a detached async restore reads slot s.
+    void pin_async(int32_t s) {
+        if (!pinned_[s] && async_pin_cnt_[s] == 0) lru_unlink(s);
+        ++async_pin_cnt_[s];
+    }
+
+    // Release one async restore reference on slot s. Returns to the tail of its
+    // LRU list (or the free stack if unmapped) when both async and per-step
+    // pins reach zero.
+    void unpin_async(int32_t s) {
+        if (s < 0 || s >= n_ || async_pin_cnt_[s] <= 0) return;
+        --async_pin_cnt_[s];
+        if (async_pin_cnt_[s] == 0 && !pinned_[s]) {
+            if (mapped_[s]) {
+                lru_push_back(s);
+            } else {
+                cold_[s] = 0;
+                free_.push_back(s);
+            }
+        }
+    }
+
+    // Move a cached slot to the main list's tail (most recent); a reuse-first
+    // slot becomes an ordinary one again. A pinned slot (per step or by an
+    // async restore) only loses the mark; it goes to the main list once unpinned.
     void touch(int32_t s) {
-        if (pinned_[s]) return;
+        cold_[s] = 0;
+        if (pinned_[s] || async_pin_cnt_[s] > 0) return;
         lru_unlink(s);
         lru_push_back(s);
     }
 
-    // Every pinned slot back: to the LRU tail in pin order if it still holds a
-    // hash, else to the free stack.
+    // Move a cached slot to the reuse-first list's tail, so acquire() reuses
+    // it before any slot of the main list. A pinned slot (per step or by an
+    // async restore) keeps the mark and goes to that list once unpinned. No-op
+    // on a slot that holds no hash.
+    void demote(int32_t s) {
+        if (!mapped_[s] || cold_[s]) return;
+        cold_[s] = 1;
+        if (pinned_[s] || async_pin_cnt_[s] > 0) return;
+        lru_unlink(s);
+        lru_push_back(s);
+    }
+
+    // Every per-step pinned slot back: to the tail of its list in pin order if
+    // it still holds a hash (and no async restore still pins it), else to the
+    // free stack.
     void unpin_all() {
         for (int32_t s : pin_list_) {
             pinned_[s] = 0;
+            if (async_pin_cnt_[s] > 0) continue;
             if (mapped_[s]) {
                 lru_push_back(s);
             } else {
+                cold_[s] = 0;
                 free_.push_back(s);
             }
         }
         pin_list_.clear();
     }
 
-    // Drop every hash. Pinned slots stay pinned (a listed copy still names
-    // them) and become free at unpin_all().
+    // Drop every hash. Pinned slots stay pinned (a listed copy or in-flight
+    // async restore still names them) and become free once unpinned.
     void clear_map() {
         map_.clear();
         for (int32_t s = 0; s < n_; ++s) {
             if (!mapped_[s]) continue;
             mapped_[s] = 0;
-            if (!pinned_[s]) {
+            if (!pinned_[s] && async_pin_cnt_[s] == 0) {
+                cold_[s] = 0;
                 lru_unlink(s);
                 free_.push_back(s);
             }
@@ -254,37 +349,50 @@ public:
     }
 
     // Test hooks: state of one slot.
-    bool is_pinned(int32_t s) const { return pinned_[s] != 0; }
+    bool is_pinned(int32_t s) const { return pinned_[s] != 0 || async_pin_cnt_[s] > 0; }
+    int32_t async_pin_count(int32_t s) const { return async_pin_cnt_[s]; }
     bool is_mapped(int32_t s) const { return mapped_[s] != 0; }
+    bool is_reuse_first(int32_t s) const { return cold_[s] != 0; }
     uint64_t slot_lo(int32_t s) const { return lo_[s]; }
     uint64_t slot_hi(int32_t s) const { return hi_[s]; }
     int32_t num_free() const { return static_cast<int32_t>(free_.size()) + (n_ - fresh_); }
 
     // Test check, O(slots): every slot is in exactly one of the free stack,
-    // the LRU list and the pin list; a free slot holds no hash; the map and
+    // the LRU lists and the pinned set; a free slot holds no hash; the map and
     // the slots agree. Returns the first violation, or "" if none.
     std::string debug_check() const {
         std::vector<int32_t> seen(static_cast<size_t>(n_), 0);
         for (int32_t s : free_) {
             if (s >= fresh_) return "slot " + std::to_string(s) + " is on the free stack above the high-water mark";
             if (mapped_[s]) return "slot " + std::to_string(s) + " is free and mapped";
-            if (pinned_[s]) return "slot " + std::to_string(s) + " is free and pinned";
+            if (pinned_[s] || async_pin_cnt_[s] > 0) return "slot " + std::to_string(s) + " is free and pinned";
+            if (cold_[s]) return "slot " + std::to_string(s) + " is free and reuse-first";
             ++seen[s];
         }
-        int32_t guard = 0;
-        for (int32_t s = next_[n_]; s != n_; s = next_[s]) {
-            if (++guard > n_) return "LRU list has a cycle";
-            if (!mapped_[s]) return "slot " + std::to_string(s) + " is in the LRU without a hash";
-            if (pinned_[s]) return "slot " + std::to_string(s) + " is in the LRU and pinned";
-            ++seen[s];
+        for (int32_t h : {n_, n_ + 1}) {
+            int32_t guard = 0;
+            for (int32_t s = next_[h]; s != h; s = next_[s]) {
+                if (s < 0 || s >= n_) return "LRU list holds a bad link";
+                if (++guard > n_) return "LRU list has a cycle";
+                if (!mapped_[s]) return "slot " + std::to_string(s) + " is in the LRU without a hash";
+                if (pinned_[s] || async_pin_cnt_[s] > 0) return "slot " + std::to_string(s) + " is in the LRU and pinned";
+                if ((cold_[s] != 0) != (h == n_ + 1))
+                    return "slot " + std::to_string(s) + " is on the wrong LRU list";
+                if (prev_[next_[s]] != s) return "LRU list links disagree at slot " + std::to_string(s);
+                ++seen[s];
+            }
         }
         for (int32_t s : pin_list_) {
             if (!pinned_[s]) return "slot " + std::to_string(s) + " on the pin list is not pinned";
             ++seen[s];
         }
+        for (int32_t s = 0; s < fresh_; ++s) {
+            if (async_pin_cnt_[s] > 0 && !pinned_[s]) ++seen[s];
+        }
         int32_t mapped = 0;
         for (int32_t s = fresh_; s < n_; ++s) {
-            if (mapped_[s] || pinned_[s]) return "slot " + std::to_string(s) + " above the high-water mark is in use";
+            if (mapped_[s] || pinned_[s] || async_pin_cnt_[s] > 0)
+                return "slot " + std::to_string(s) + " above the high-water mark is in use";
             ++seen[s];
         }
         for (int32_t s = 0; s < n_; ++s) {
@@ -309,19 +417,57 @@ private:
         }
     };
 
+    // acquire() and acquire_reuse_first(): `live_ok` lets the main list give
+    // a slot; without it the slot is marked reuse-first.
+    int32_t take(uint64_t lo, uint64_t hi, bool live_ok, bool* evicted, bool* was_reuse_first) {
+        int32_t s;
+        *evicted = false;
+        if (was_reuse_first != nullptr) *was_reuse_first = false;
+        if (!free_.empty()) {
+            s = free_.back();
+            free_.pop_back();
+        } else if (fresh_ < n_) {
+            s = fresh_++;
+        } else {
+            s = next_[n_ + 1];
+            if (s == n_ + 1) {
+                if (!live_ok) return -1;
+                s = next_[n_];
+            }
+            if (s == n_) return -1;
+            if (was_reuse_first != nullptr) *was_reuse_first = cold_[s] != 0;
+            lru_unlink(s);
+            map_.erase(Key{lo_[s], hi_[s]});
+            mapped_[s] = 0;
+            --used_;
+            *evicted = true;
+        }
+        cold_[s] = live_ok ? 0 : 1;
+        lo_[s] = lo;
+        hi_[s] = hi;
+        mapped_[s] = 1;
+        ++used_;
+        map_[Key{lo, hi}] = s;
+        pinned_[s] = 1;
+        pin_list_.push_back(s);
+        return s;
+    }
+
     void lru_unlink(int32_t s) {
         const int32_t p = prev_[s], q = next_[s];
-        if (p == n_ && q == n_ && next_[n_] != s) return;  // not linked
+        if (p < 0) return;  // not linked
         next_[p] = q;
         prev_[q] = p;
-        prev_[s] = next_[s] = n_;
+        prev_[s] = next_[s] = -1;
     }
+    // To the tail of the slot's list: the reuse-first list if it is marked so.
     void lru_push_back(int32_t s) {
-        const int32_t last = prev_[n_];
+        const int32_t h = cold_[s] ? n_ + 1 : n_;
+        const int32_t last = prev_[h];
         next_[last] = s;
         prev_[s] = last;
-        next_[s] = n_;
-        prev_[n_] = s;
+        next_[s] = h;
+        prev_[h] = s;
     }
 
     int32_t n_ = 0;
@@ -329,7 +475,11 @@ private:
     absl::flat_hash_map<Key, int32_t> map_;
     std::vector<uint64_t> lo_, hi_;
     std::vector<uint8_t> mapped_, pinned_;
-    std::vector<int32_t> prev_, next_;  // LRU over slots; index n_ is the sentinel
+    std::vector<int32_t> async_pin_cnt_;
+    std::vector<uint8_t> cold_;         // 1 = on the reuse-first list: reused before the main list
+    // Two LRU lists over slots: index n_ heads the main list, n_ + 1 the
+    // reuse-first one; -1 = not linked.
+    std::vector<int32_t> prev_, next_;
     std::vector<int32_t> free_;     // given-back slots, all below fresh_
     int32_t fresh_ = 0;             // the high-water mark: slots >= fresh_ never named
     std::vector<int32_t> pin_list_;

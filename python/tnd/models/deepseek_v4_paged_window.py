@@ -97,21 +97,17 @@ STATE_PLANES_ENV = "TND_V4_STATE_PLANES"
 
 def state_planes_engaged(window_planes: bool, env=None) -> tuple[bool, str]:
     """``(on, why)``: whether DeepSeek-V4's overlap (CSA) compressor state lives on
-    the window planes (W6, V4 state at resume points) instead of in
-    every block. ``why`` names the reason when off.
+    the window planes instead of in every block. ``why`` names the reason when off.
 
-    On exactly when all three hold:
+    On whenever both hold:
 
     1. window planes are on (``window_planes``). Under RDMA KV transfer they are
        off (`tnd.serve.v4_window_planes_auto`), so the state stays per block there;
-    2. the A/B override `STATE_PLANES_ENV` is not ``0``;
-    3. no fused compressor writer can run in this process. `compressor_prefill`
-       and `compressor_feed` (`tnd.kernels.v4_compress_prefill`) address the ring
-       by block id; teaching them the plane table is step S3, not landed. They run
-       on CUDA with Triton unless ``TND_V4_FEED_FUSED=0`` and
-       ``TND_V4_FUSED_PREFILL=0`` (or ``TND_V4_FUSED_PREFILL_COMP=0``). With W6 on
-       only the torch writers run, and the fused decode step (`compressor_step`)
-       reads the plane ids `V4PagedCompressor.plan` translated.
+    2. the A/B override `STATE_PLANES_ENV` is not ``0``.
+
+    All three fused writers (`compressor_prefill`, `compressor_feed`,
+    `compressor_step`) address plane-backed rings through the block -> plane map
+    (`ring_table_for` and `V4PagedCompressor.plan`).
 
     The model (`V4ForCausalLM`) and auto-config's estimate
     (`v4_cache_spec_from_config`) both ask here, so the pool they price is the pool
@@ -121,29 +117,14 @@ def state_planes_engaged(window_planes: bool, env=None) -> tuple[bool, str]:
         return False, "window planes off"
     if env.get(STATE_PLANES_ENV, "1") == "0":
         return False, f"{STATE_PLANES_ENV}=0 (A/B override)"
-    fused = fused_ring_writers()
-    if fused:
-        return False, (f"the fused compressor writers ({fused}) address the state by block id; "
-                       f"their plane table is step S3, not landed")
     return True, ""
 
 
 def fused_ring_writers() -> str:
-    """The fused compressor writers that can run in this process and address the
-    softmax ring by block id, as a comma list (empty: none can). CUDA and Triton
-    present, and each one's own switch on."""
-    if not torch.cuda.is_available():
-        return ""
-    from tnd.kernels.v4_compress_prefill import HAVE_TRITON, feed_fused_on
-    if not HAVE_TRITON:
-        return ""
-    from tnd.kernels.v4_decode_fused import prefill_fused_on
-    names = []
-    if feed_fused_on():
-        names.append("compressor_feed")
-    if prefill_fused_on() and os.environ.get("TND_V4_FUSED_PREFILL_COMP", "1") == "1":
-        names.append("compressor_prefill")
-    return ", ".join(names)
+    """Fused compressor writers that still require block-id ring addressing.
+    Empty: `compressor_prefill`, `compressor_feed`, and `compressor_step` all
+    support plane-addressed rings."""
+    return ""
 
 
 def plane_state_bytes(state_lanes, block_size: int) -> int:

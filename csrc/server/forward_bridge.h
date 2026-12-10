@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include "csrc/core/batch_assembler.h"
+#include "csrc/core/host_tier.h"
 #include "csrc/server/openai_schema.h"
 namespace tnd { namespace server {
 // One per-step forward+sample crossing. Fills caller-owned [num_reqs] output
@@ -122,6 +123,19 @@ struct AsyncForwardFns {
     // most once per collect, only when a row survives (see SpecCutOut).
     std::function<void(int32_t slot, const int32_t* rows, int32_t n)> mark_cut;
     bool valid() const { return static_cast<bool>(launch) && static_cast<bool>(collect); }
+};
+
+// Non-blocking callbacks for detached async host-tier restore-ahead.
+// `poll_completed` returns req_ids whose background H2D restore has finished
+// (called before schedule; must never block).
+// `enqueue` hands newly emitted PendingRestoreJobs to the background restore
+// worker (called after forward launch; must never block).
+struct HostRestoreFns {
+    std::function<std::vector<int64_t>()> poll_completed;
+    std::function<void(const std::vector<tnd::PendingRestoreJob>&)> enqueue;
+    bool valid() const {
+        return static_cast<bool>(poll_completed) && static_cast<bool>(enqueue);
+    }
 };
 
 // Decode an id list to full text (production wraps tnd::tokenize::Tokenizer::decode).

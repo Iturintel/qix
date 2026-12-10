@@ -103,6 +103,12 @@ struct ServeConfig {
   // The model's trash block id (V4ForCausalLM._trash_block), for the async
   // verify rows' block-table column. Read only when async_spec is set.
   int spec_trash_block = -1;
+  // Detached async host-tier restore-ahead (TND_KV_HOST_RESTORE_AHEAD, default
+  // true when host tier and restore callbacks are active; false restores
+  // legacy synchronous in-step restores bit-for-bit).
+  bool host_restore_ahead = true;
+  int32_t max_restoring_reqs = 0;    // 0 = scheduler default
+  int32_t max_restoring_blocks = 0;  // 0 = scheduler default
 };
 
 // An admission deadline the client stated (HTTP header X-Request-Deadline-Ms):
@@ -414,6 +420,21 @@ public:
     e.kv_host_hits = k.host.host_hits;
     e.kv_host_evictions = k.host.host_evictions;
     e.kv_host_dropped = k.host.dropped_no_slot;
+    e.kv_host_plane_spilled = k.host.plane_spilled;
+    e.kv_host_plane_spill_present = k.host.plane_spill_present;
+    e.kv_host_plane_dropped_gate = k.host.plane_dropped_gate;
+    e.kv_host_plane_dropped_bound = k.host.plane_dropped_bound;
+    // plane_dropped counts all three reasons (BlockManager::host_spill_plane).
+    e.kv_host_plane_dropped_no_slot =
+        k.host.plane_dropped - k.host.plane_dropped_gate - k.host.plane_dropped_bound;
+    e.kv_host_plane_live_kept = k.host.plane_live_kept;
+    e.kv_host_plane_interior_copied = k.host.plane_interior_copied;
+    e.kv_host_plane_interior_skipped = k.host.plane_interior_skipped;
+    e.kv_host_plane_slots_retired = k.host.plane_slots_retired;
+    e.kv_host_plane_evictions = k.host.plane_host_evictions;
+    e.kv_host_plane_evictions_reuse_first = k.host.plane_host_evictions_reuse_first;
+    e.kv_host_plane_restored = k.host.plane_restored;
+    e.kv_host_plane_restore_failed = k.host.plane_restore_failed;
     e.preemptions = preemptions();
     e.kv_fit_cap_refusals = static_cast<uint64_t>(k.fit_cap_refusals);
     e.kv_stay_drops = static_cast<uint64_t>(k.stay_drops);
@@ -452,6 +473,12 @@ public:
   // by the runner (KVHostTier.spill_cost_us); the spill gate logs it and does
   // not price it. Same calling rules.
   void set_host_spill_cost(double us_per_block) { engine_.set_host_spill_cost(us_per_block); }
+  // Detached async host-tier restore-ahead callbacks (non-blocking poll before
+  // schedule and non-blocking enqueue after forward launch). Call before
+  // start(). Returns true when restore-ahead is active on this loop.
+  bool set_host_restore_fns(HostRestoreFns fns);
+  bool host_restore_ahead() const { return engine_.host_restore_ahead(); }
+  int32_t num_restoring() const { return engine_.num_restoring(); }
   // The KV eviction the engine runs: TND_KV_EVICTION* as read at construction.
   std::string kv_eviction_policy() const { return engine_.eviction_policy(); }
   double kv_eviction_half_life() const { return engine_.eviction_half_life(); }
@@ -972,6 +999,11 @@ private:
   // Async serve loop state (all driver-thread only).
   bool async_on_ = false;
   AsyncForwardFns async_;
+  // Detached async host-tier restore-ahead state (driver-thread only).
+  HostRestoreFns host_restore_;
+  bool host_restore_ahead_want_ = true;
+  void poll_completed_restores_();
+  void dispatch_pending_restores_();
   // One per in-flight step: its outputs, and what the scheduler said about its
   // rows (ScheduleResult is overwritten by the next schedule()).
   struct AsyncSlot {

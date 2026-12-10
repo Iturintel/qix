@@ -734,6 +734,10 @@ graphs::GraphPlanner* graph_planner_from(py::object handle) {
 
 PYBIND11_MODULE(_paged_core, m) {
     m.doc() = "TensorNativeDriver Paged Attention C++ Core";
+    // Tail planes per request (BlockManager::set_plane_tail_blocks) when
+    // TND_PLANE_TAIL_BLOCKS is unset: the host tier sizes its plane slots from
+    // it (tnd.kv_host_tier.plane_tail_blocks), so the value has one source.
+    m.attr("DEFAULT_PLANE_TAIL_BLOCKS") = tnd::BlockManager::kDefaultPlaneTailBlocks;
 
     using GilRelease = py::call_guard<py::gil_scoped_release>;
 
@@ -946,12 +950,43 @@ PYBIND11_MODULE(_paged_core, m) {
                  d["plane_restored"] = s.plane_restored;
                  d["plane_restore_failed"] = s.plane_restore_failed;
                  d["plane_host_evictions"] = s.plane_host_evictions;
+                 d["plane_host_evictions_reuse_first"] = s.plane_host_evictions_reuse_first;
+                 d["plane_interior_copied"] = s.plane_interior_copied;
+                 d["plane_interior_skipped"] = s.plane_interior_skipped;
+                 d["plane_slots_retired"] = s.plane_slots_retired;
                  d["max_spills_step"] = s.max_spills_step;
                  d["max_restores_step"] = s.max_restores_step;
                  d["max_plane_spills_step"] = s.max_plane_spills_step;
                  d["max_plane_restores_step"] = s.max_plane_restores_step;
+                 d["restore_ahead_jobs"] = s.restore_ahead_jobs;
+                 d["restore_ahead_blocks"] = s.restore_ahead_blocks;
+                 d["restore_ahead_planes"] = s.restore_ahead_planes;
+                 d["restore_ahead_completed"] = s.restore_ahead_completed;
+                 d["restore_ahead_aborted"] = s.restore_ahead_aborted;
+                 d["restore_ahead_cap_waits"] = s.restore_ahead_cap_waits;
                  return d;
              })
+        .def("set_host_restore_ahead", &tnd::EngineCore::set_host_restore_ahead,
+             py::arg("on"), GilRelease{})
+        .def("host_restore_ahead", &tnd::EngineCore::host_restore_ahead, GilRelease{})
+        .def("set_host_restore_caps", &tnd::EngineCore::set_host_restore_caps,
+             py::arg("max_restoring_reqs"), py::arg("max_restoring_blocks"), GilRelease{})
+        .def("max_restoring_reqs", &tnd::EngineCore::max_restoring_reqs, GilRelease{})
+        .def("max_restoring_blocks", &tnd::EngineCore::max_restoring_blocks, GilRelease{})
+        .def("complete_restores", &tnd::EngineCore::complete_restores,
+             py::arg("req_ids"), GilRelease{})
+        .def("take_pending_restores",
+             [](tnd::EngineCorePy& e) {
+                 auto jobs = e.take_pending_restores();
+                 py::list out;
+                 for (const auto& j : jobs)
+                     out.append(tnd::pending_restore_job_to_dict(j));
+                 return out;
+             })
+        .def("num_restoring", &tnd::EngineCore::num_restoring, GilRelease{})
+        .def("num_restoring_inflight", &tnd::EngineCore::num_restoring_inflight, GilRelease{})
+        .def("num_restored_ready", &tnd::EngineCore::num_restored_ready, GilRelease{})
+        .def("restoring_blocks", &tnd::EngineCore::restoring_blocks, GilRelease{})
         .def("fragmentation_score", &tnd::EngineCorePy::fragmentation_score, GilRelease{})
         .def("apply_defrag", &tnd::EngineCorePy::apply_defrag, GilRelease{})
         .def("enable_lpm_scheduling", &tnd::EngineCore::enable_lpm_scheduling, GilRelease{})

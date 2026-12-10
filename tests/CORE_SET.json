@@ -275,13 +275,18 @@
       "name": "kv_cache_python",
       "owns": [
         "python/tnd/kv_cache.py",
-        "python/tnd/kv_growth.py"
+        "python/tnd/kv_growth.py",
+        "python/tnd/kv_host_tier.py",
+        "python/tnd/kv_spec.py",
+        "python/tnd/kv_selector.py"
       ],
       "binary": null,
       "gtest": [],
       "pytest": [
         "tests/test_v4_kv_packed_lane_rows.py",
-        "tests/test_serve_kv_cap_check_inputs.py"
+        "tests/test_serve_kv_cap_check_inputs.py",
+        "tests/test_kv_agnostic_selector.py",
+        "tests/test_host_tier_restore_ahead.py"
       ]
     },
     {
@@ -305,7 +310,8 @@
       "gtest": [],
       "pytest": [
         "tests/test_v4_arena_offset_types.py",
-        "tests/test_v4_served_key_cover.py"
+        "tests/test_v4_served_key_cover.py",
+        "tests/test_v4_w6_s3_and_w5_decode.py"
       ]
     },
     {

@@ -116,7 +116,7 @@ class LLM:
         dtype: str = "auto",
         device: str = "cuda",
         num_gpu_blocks: int | None = None,
-        block_size: int = 16,
+        block_size: int | None = None,
         gpu_memory_utilization: float | None = None,
         max_num_seqs: int = 256,
         max_num_batched_tokens: int = 8192,
@@ -153,7 +153,10 @@ class LLM:
             gpu_memory_utilization: Auto-sizing target fraction of total GPU
                 memory (weights + KV + workspace + graph pool). Default 0.85.
                 Ignored when ``num_gpu_blocks`` is a positive int.
-            block_size: Tokens per cache block.
+            block_size: Tokens per cache block. ``None`` (default) derives the
+                block size from the model's `tnd.kv_spec.CacheSpec` (16 for
+                dense/MLA, 128 for DeepSeek-V4). An explicit value must be a
+                positive multiple of `CacheSpec.min_block_size()`.
             max_num_seqs: Maximum concurrent sequences.
             max_num_batched_tokens: Maximum tokens per batch.
             max_prefill_tokens: Per-step budget for prefill tokens (0 = unbounded
@@ -249,6 +252,14 @@ class LLM:
         else:
             hf_config = AutoConfig.from_pretrained(
                 model, trust_remote_code=trust_remote_code,
+            )
+        from tnd.kv_spec import resolve_config_block_size
+        _requested_block_size = block_size
+        block_size, _cache_spec = resolve_config_block_size(hf_config, block_size)
+        if _requested_block_size is None:
+            logger.info(
+                "block_size resolved to %d (%s cache spec, min_block_size=%d)",
+                block_size, _cache_spec.family, _cache_spec.min_block_size(),
             )
         if max_blocks_per_seq is None:
             max_blocks_per_seq = _default_max_blocks_per_seq(
@@ -374,7 +385,11 @@ class LLM:
                 raise ValueError("kv_host_tier_gib needs enable_prefix_caching=True: the tier "
                                  "keeps evicted cached prefixes, and there are none")
             from tnd.kv_host_tier import enable_on_engine
-            self.kv_host_tier = self.runner.enable_kv_host_tier(_tier_gib)
+            # The plane slots are sized from this engine's tail planes: it does
+            # not read TND_PLANE_TAIL_BLOCKS (only the C++ serve loop does).
+            _tails = getattr(self.engine._core, "plane_tail_blocks", None)
+            self.kv_host_tier = self.runner.enable_kv_host_tier(
+                _tier_gib, tail_blocks=int(_tails()) if callable(_tails) else None)
             if self.kv_host_tier is not None:
                 enable_on_engine(self.engine._core, self.kv_host_tier)
                 _sink = getattr(self.engine._core, "set_host_restore_cost", None)

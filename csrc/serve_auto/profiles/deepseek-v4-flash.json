@@ -141,8 +141,8 @@
         ]
       },
       "key": "mtp-speculative",
-      "value": "on (auto) with 2 ranks per group; off (auto) with more",
-      "reason": "tnd.serve turns MTP on under expert parallelism on B300 with 2 ranks per group, the case where MTP measured 1.14x plain gen tok/s at 100 coding sessions on 2x B300; with more ranks per group it is UNMEASURED and stays off. Every rank runs the MTP step together (one MTP exchange per step, verify graphs captured at load). It is off by itself when the ragged forward is off. --mtp-speculative on or off overrides it"
+      "value": "on (auto)",
+      "reason": "tnd.serve turns MTP on under expert parallelism on B300 at every rank count. MTP measured 1.14x plain gen tok/s with 2 ranks per group, at 100 coding sessions on 2x B300; more ranks per group is UNMEASURED and takes the same default, because the MTP step is the same at every rank count. Every rank runs the MTP step together (one MTP exchange per step, verify graphs captured at load). It is off by itself when the ragged forward is off. --mtp-speculative on or off overrides it"
     },
     {
       "when": {
