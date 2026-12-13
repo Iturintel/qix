@@ -331,6 +331,12 @@ class LLM:
         from tnd.speculative import mtp_prefix_caching
         enable_prefix_caching = mtp_prefix_caching(
             mtp_speculative, enable_prefix_caching, self.runner.model)
+        # A model whose per-request state a prefix-cache hit cannot restore
+        # (Qwen3.5/3.6-MoE's linear-attention layers) runs without prefix caching.
+        _pc_refusal = getattr(self.runner.model, "prefix_caching_refusal", None)
+        if _pc_refusal and enable_prefix_caching:
+            logger.info("prefix caching = off -- %s", _pc_refusal)
+            enable_prefix_caching = False
         # gpt-oss's window ring (`GenerationModelRunner.enable_window_ring`): one ring per
         # request, so at most the rings the pool holds. Prefix caching stays on: the
         # engine backs each hit off and re-runs its last blocks to refill the ring.

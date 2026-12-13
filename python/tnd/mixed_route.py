@@ -126,6 +126,60 @@ def shape_rows(C: int, P: int, D: int, max_rows: int, token_cap: int,
     return max(0, d), n_pr
 
 
+def shape_parts(C: int, P: int, D: int) -> tuple:
+    """``(decode rows, prompt row lengths, prompt rows that continue a state)`` of the dummy
+    step of (C, P, D) (`price_batch`): one later chunk of P tokens from position C - P when
+    P <= C (it continues a state when C > P), else fresh prompts of at most C tokens."""
+    C, P = int(C), int(P)
+    if P <= C:
+        return int(D), [P], int(C > P)
+    lens, left = [], P
+    while left > 0:
+        lens.append(min(C, left))
+        left -= lens[-1]
+    return int(D), lens, 0
+
+
+def shape_bytes(step_bytes, C: int, P: int, D: int) -> dict:
+    """The transient bytes of the dummy step of (C, P, D), from the model's own count
+    ``step_bytes(decode_rows, prefill_lens, continuing_prefills)``
+    (`TndQwen3_5MoeForCausalLM.step_transient_bytes`). ``whole``: one forward of every row.
+    ``split``: the decode forward and the prompt forward at once on two streams, so both
+    live together. ``need``: what the price asks of free memory, timing both routes back to
+    back without emptying the cache: the prompt half runs on the main stream, where the
+    whole route ran (`overlap_prefill_on_main`), and the decode half on its own stream,
+    whose cached blocks the main stream cannot reuse, so ``max(whole, prompt half) +
+    decode half``."""
+    d, lens, cont = shape_parts(C, P, D)
+    whole = int(step_bytes(d, lens, cont))
+    dec, pre = int(step_bytes(d, [], 0)), int(step_bytes(0, lens, cont))
+    return {"whole": whole, "split": dec + pre, "need": max(whole, pre) + dec}
+
+
+def walk_rows(step_bytes, rows: int, walked: int, avail: int, block_size: int) -> int:
+    """The most prompt rows, at most ``rows``, a block multiple (or ``rows`` itself), whose
+    walk chunk from position ``walked`` fits in ``avail`` free bytes; 0 when not even one
+    block fits. The walk only fills the KV the shapes read, so a smaller chunk walks the same
+    prefix in more steps. The need grows with the rows, so the answer is found by bisection."""
+    rows, bs = int(rows), max(1, int(block_size))
+    cont = int(walked > 0)
+
+    def fits(n):
+        return int(step_bytes(0, [n], cont)) <= int(avail)
+    if rows <= 0:
+        return 0
+    if fits(rows):
+        return rows
+    lo, hi = 0, rows // bs           # block counts: 0 always "fits", find the largest that does
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if fits(mid * bs):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo * bs
+
+
 def price_batch(C: int, P: int, D: int, block_size: int, max_blocks_per_seq: int,
                 vocab_size: int, dec_base: int, pp_base: int, pairs: bool = False) -> dict:
     """One dummy mixed step on live KV, as the C++ BatchAssembler publishes it (decode rows

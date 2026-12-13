@@ -358,6 +358,50 @@ def decode_graph_fill_below(rungs: tuple[int, ...], kv_bytes_per_row: int, graph
         f"est {extra / 1024 ** 2:.0f} MiB of graphs")
 
 
+def _padding_order(cands, anchors) -> list[int]:
+    """``cands`` in the order the ladder rule values them: each next rung is the one that
+    removes the most padded rows given the rungs before it and ``anchors`` (``(m - p) *
+    (n - m)`` for neighbours ``p < m < n``, batch sizes taken as even, UNMEASURED), ties to
+    the smaller rung. A rung with no recorded neighbour above it holds rows nothing else
+    does: first."""
+    import bisect
+    chosen = sorted({int(a) for a in anchors})
+    left = sorted({int(c) for c in cands} - set(chosen))
+    out: list[int] = []
+    while left:
+        best, best_gain = None, -1.0
+        for m in left:
+            i = bisect.bisect_left(chosen, m)
+            p = chosen[i - 1] if i > 0 else 0
+            n = chosen[i] if i < len(chosen) else None
+            gain = float("inf") if n is None else float((m - p) * (n - m))
+            if gain > best_gain:
+                best, best_gain = m, gain
+        out.append(best)
+        left.remove(best)
+        bisect.insort(chosen, best)
+    return out
+
+
+def decode_graph_ladder_within_slots(below: tuple[int, ...], above: tuple[int, ...],
+                                     anchors: tuple[int, ...], free_slots: int
+                                     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """``(kept, dropped)``: the ladder rungs (`decode_graph_fill_below` ``below``,
+    `decode_graph_ladder` ``above``) that fit the ``free_slots`` recording slots left in the
+    graph planner's decode family, and the rest.
+
+    Every rung at or below 128 is kept before any rung above it: small batches carry most
+    decode steps (gpt-oss-120b, 1x H100, 2026-12-08: 3-10 rows were 85 % of 25,109 steps).
+    Inside each group the rungs are taken in the rule's own order (`_padding_order`: the one
+    that removes the most padding first), so a trimmed ladder still spreads over the gaps.
+    ``anchors``: the buckets the family recorded already. Both tuples sorted. Pure: no
+    torch, no device."""
+    order = _padding_order(below, anchors)
+    order += _padding_order(above, tuple(anchors) + tuple(order))
+    n = max(0, int(free_slots))
+    return tuple(sorted(order[:n])), tuple(sorted(order[n:]))
+
+
 # The sampling "cohort" of a MIXED step: its rows carry different sampling
 # settings (model_runner.row_sampling_inputs). Its graph reads every row's
 # settings from static buffers (`_row_temperature` and friends), so it is
@@ -366,6 +410,19 @@ def decode_graph_fill_below(rungs: tuple[int, ...], kv_bytes_per_row: int, graph
 # a scalar `(T, top_p, top_k, min_p)` cohort; None in the temperature slot
 # selects the per-row body in `_forward_and_sample_with_temp`.
 ROW_SAMPLING_COHORT = (None, None, None, None)
+
+
+def _note_bucket_miss(runner, bucket: int, why: str) -> None:
+    """Keep why ``bucket`` holds no graph on ``runner``, for
+    `CUDAGraphRunner.missing_bucket_reasons`."""
+    miss = getattr(runner, "_bucket_miss", None)
+    if miss is None:
+        miss = {}
+        try:
+            runner._bucket_miss = miss
+        except AttributeError:
+            return
+    miss[int(bucket)] = str(why)
 
 
 def _cuda_graph_buffers_available() -> bool:
@@ -812,6 +869,9 @@ class CUDAGraphRunner:
         """
         if self._capture_root_error is None:
             self._capture_root_error = f"{family} bucket={bucket}: {exc}"
+        first = str(exc).splitlines()[0] if str(exc) else ""
+        _note_bucket_miss(self, bucket, f"{family} capture failed: {type(exc).__name__}"
+                                        + (f": {first[:160]}" if first else ""))
         if self._POOL_STILL_RECORDING in str(exc):
             self._capture_poisoned = True
         return self._capture_poisoned
@@ -1092,12 +1152,62 @@ class CUDAGraphRunner:
         if self._in_seq_lens is not self._i32_seq_lens:
             self._in_seq_lens[num_reqs:bucket].fill_(1)
 
-    def _select_bucket(self, batch_size: int) -> int:
-        """Smallest captured bucket >= batch_size."""
+    def _select_bucket(self, batch_size: int, bank=None) -> int:
+        """The bucket a step of ``batch_size`` rows replays: the smallest bucket >= batch_size
+        that ``bank`` holds (the buckets that hold a graph in the bank the step replays from,
+        `_replay_bank`), padded up to it by `run`. Without a bank, or when the bank holds no
+        bucket that large, the smallest REQUESTED bucket (``self.buckets``) >= batch_size, as
+        before: `run` then raises "not pre-captured" for it and the model runner runs the step
+        eager.
+
+        Why the bank. A requested bucket the load did not record (its capture failed, or the
+        graph planner's family ran out of recording slots, `graph_family.planner_slot_cap`)
+        used to be selected anyway, so every step of that size ran eager although a captured
+        bucket one row up held it: gpt-oss-120b on 1x H100, 2026-12-08, asked for 87 buckets,
+        64 recorded, and 18,315 of 25,109 decode steps (3, 5, 6, 7, 9 rows...) ran eager
+        instead of padding to the captured 4, 8 or 12."""
+        if bank:
+            for b in sorted(bank):
+                if b >= batch_size:
+                    return int(b)
         for b in self.buckets:
             if b >= batch_size:
                 return b
         return self.buckets[-1]
+
+    def _replay_bank(self, flashinfer_active: bool, mla_active: bool, cascade_active: bool,
+                     sampling_cohort) -> tuple | None:
+        """The captured buckets a step may replay from, for `_select_bucket`; None keeps the
+        requested-bucket selection.
+
+        - greedy: the bank `run` replays (MLA, cascade, FlashInfer, else built-in);
+        - a sampling cohort: the buckets its greedy bank (FlashInfer or built-in) recorded at
+          load, plus the sampling graphs captured already. A sampling graph is captured on
+          first use, but only for a bucket the load recorded: a bucket the load left out is
+          never captured mid-serving because of this selection.
+
+        None (the old selection) when that greedy bank is empty (no warmup: everything is
+        lazy, as before) or when the forward holds an EP/TP collective: every rank must run
+        the same rows, and a rank whose bank differs would pad to a different bucket than its
+        peers (they keep the old rule: the same bucket or eager on every rank; the EP convoy
+        already rounds to the buckets every rank captured, `convoy_bucket_export`)."""
+        if getattr(self, "_collective_forward", False):
+            return None
+        def bank_of(name):
+            return getattr(self, name, None) or {}
+        if sampling_cohort is None:
+            if mla_active:
+                bank = bank_of("_graphs_mla")
+            elif cascade_active:
+                bank = bank_of("_graphs_cascade")
+            else:
+                bank = bank_of("_graphs_fi" if flashinfer_active else "_graphs")
+            return tuple(bank) if bank else None
+        base = bank_of("_graphs_fi" if flashinfer_active else "_graphs")
+        if not base:
+            return None
+        store = self._sampling_store(flashinfer_active, sampling_cohort == ROW_SAMPLING_COHORT)
+        return tuple(set(base) | set(store or ()))
 
     def _stage_inputs(self, bucket: int) -> None:
         """Copy the int32 C++ buffers into the int64 mirrors the model still needs (eager, before
@@ -1880,7 +1990,12 @@ class CUDAGraphRunner:
             raise ValueError(
                 f"CUDAGraphRunner.run: num_reqs={num_reqs} > max={self.max_batch_size}")
 
-        bucket = self._select_bucket(num_reqs) if _bucket is None else int(_bucket)
+        # The smallest bucket the bank this step replays from HOLDS (`_replay_bank`), not the
+        # smallest one requested: a requested bucket the load did not record would send the
+        # step eager although a captured bucket above it holds the rows (padding below).
+        bucket = (self._select_bucket(num_reqs, self._replay_bank(
+                      flashinfer_active, mla_active, cascade_active, sampling_cohort))
+                  if _bucket is None else int(_bucket))
         # None: a replay the planner's family does not price (a sampling graph, the
         # cascade bank, another attention bank). Its timing would land on the
         # priced bank's recording, so the caller drops the sample.
@@ -2296,7 +2411,60 @@ class CUDAGraphRunner:
         rep = graph_family.capture_at_load(host, fam, "decode graphs", self,
                                            [(int(b), 0) for b in reversed(self.buckets)],
                                            room=host.room, log=logger)
+        self._note_load_report(rep)
         self._capture_ladder_above_base(host, fam, rep)
+
+    def _note_load_report(self, rep) -> None:
+        """The reasons a planner load (`graph_family.LoadReport`) gives for its sizes that
+        did not record."""
+        for r, e in rep.failed:
+            _note_bucket_miss(self, r, f"capture failed: {e}")
+        for w in rep.refused:
+            _note_bucket_miss(self, w[0], "refused for room")
+        for w in rep.left_open:
+            _note_bucket_miss(self, w[0], "left open by the worth rule")
+        for r in rep.capped:
+            _note_bucket_miss(self, r, f"planner slot cap {rep.cap}")
+
+    def missing_bucket_reasons(self) -> dict[int, str]:
+        """``{bucket: why}`` for every requested bucket (``buckets``) that holds no graph in
+        the bank `captured_buckets` reads. What a step of such a size does is
+        `missing_buckets_fate`: it pads to the next captured bucket up (`_select_bucket`) on
+        one GPU, and runs eager under an EP/TP collective or above the largest captured
+        bucket."""
+        got = set(self.captured_buckets)
+        miss = getattr(self, "_bucket_miss", None) or {}
+        return {int(b): miss.get(int(b)) or "no capture failure was reported for it"
+                for b in self.buckets if b not in got}
+
+    def missing_buckets_text(self) -> str:
+        """One clause naming the requested buckets that hold no graph, grouped by reason
+        (`missing_bucket_reasons`); "" when every requested bucket captured."""
+        by: dict[str, list[int]] = {}
+        for b, why in sorted(self.missing_bucket_reasons().items()):
+            by.setdefault(why, []).append(b)
+        return "; ".join(f"{bs} ({why})" for why, bs in by.items())
+
+    def missing_buckets_fate(self) -> str:
+        """What a decode step whose size holds no graph does, as one clause; "" when every
+        requested bucket captured. It follows `_select_bucket` and `_replay_bank`: under an
+        EP/TP collective the step keeps the requested bucket, so it runs eager; otherwise it
+        pads to the next captured bucket up, and a size above the largest captured bucket
+        has none to pad to, so it runs eager."""
+        missing = sorted(self.missing_bucket_reasons())
+        if not missing:
+            return ""
+        if getattr(self, "_collective_forward", False):
+            return ("a batch of a missing size runs eager (EP/TP: every rank keeps the "
+                    "requested bucket)")
+        top = max(self.captured_buckets, default=0)
+        over = [b for b in missing if b > top]
+        if len(over) == len(missing):
+            return f"a batch of {over} rows runs eager (no captured bucket holds it)"
+        out = "a batch of a missing size replays the next captured bucket up"
+        if over:
+            out += f"; {over} run eager (above the largest captured bucket, {top})"
+        return out
 
     def _capture_ladder_above_base(self, host, fam, rep) -> None:
         """Add the buckets `decode_graph_ladder` prices between 128 and the top rung, once
@@ -2326,16 +2494,47 @@ class CUDAGraphRunner:
         if top > base + 1 and top in self.captured_buckets:
             ladder, _extra, why = decode_graph_ladder(top, kv_row, g_bytes, g_rows)
             logger.info("decode graph ladder above %d: %s", base, why)
-        ladder = tuple(sorted(set(below) | set(ladder)))
+        # A size the base load failed (the planner blocks it for good: `F.failed`) or refused
+        # for room (the room only shrinks as the ladder records) would take one of the free
+        # slots below and never record; `fill_below` can propose it again (4 from the gap
+        # 3..5 once a failed 4 is no rung).
+        gone = set(self.captured_buckets) | {int(r) for r, _ in rep.failed} \
+            | {int(w[0]) for w in rep.refused}
+        below = tuple(b for b in below if b not in gone)
+        above = tuple(b for b in ladder if b not in gone and b not in below)
+        if not below and not above:
+            return
+        # THE SLOT CAP. One planner family holds `planner_slot_cap` recordings (64); past
+        # that `load_next` hands out nothing and says nothing, largest saving first, so the
+        # small rungs that carry the traffic were the ones left out (gpt-oss-120b, 1x H100,
+        # 2026-12-08: 9 + 47 + 31 = 87 asked, 3, 5, 6, 7, 9... never recorded). Ask for no
+        # more than the free slots, the rungs at or below 128 first, and name the rest.
+        cap = graph_family.planner_slot_cap(host.planner)
+        try:
+            used = len(graph_family.planner_recorded_rows(host.planner, fam))
+        except Exception:  # noqa: BLE001 -- a planner without slot_rows: this runner's map
+            used = len(self._slot_bucket)
+        ladder, dropped = decode_graph_ladder_within_slots(
+            below, above, self.captured_buckets, cap - used)
+        if dropped:
+            msg = (f"decode graph ladder: {len(dropped)} rung(s) not recorded {list(dropped)} "
+                   f"(planner slot cap {cap}: the family holds {used} recording(s), "
+                   f"{len(ladder)} rung(s) fit); a batch of those sizes pads to the next "
+                   f"captured bucket")
+            logger.warning("%s", msg)
+            for b in dropped:
+                _note_bucket_miss(self, b, f"planner slot cap {cap}")
         if not ladder:
             return
         self.buckets = tuple(sorted(set(self.buckets) | set(ladder)))
         rate = sum(b for _, b in under) / max(1, sum(r for r, _ in under))
         # largest first: a smaller capture reuses the larger one's pool blocks; each want
         # carries the price the rule used, so the planner's room check weighs the same bytes
-        graph_family.capture_at_load(host, fam, "decode graphs", self,
-                                     [(int(b), max(1, int(rate * b))) for b in reversed(ladder)],
-                                     room=host.room, log=logger)
+        rep2 = graph_family.capture_at_load(
+            host, fam, "decode graphs", self,
+            [(int(b), max(1, int(rate * b))) for b in reversed(ladder)],
+            room=host.room, log=logger)
+        self._note_load_report(rep2)
 
     def capture_bucket(self, bucket: int) -> None:
         """`capture_all` for one bucket: every bank in use, built-in first. Raises

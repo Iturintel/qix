@@ -26,10 +26,12 @@
 namespace tnd {
 namespace server {
 
-// Full-decode of an id list to a UTF-8 string. The detokenizer calls this with
-// the entire running list of pushed ids on every push (it does not assume the
-// decode of a prefix is itself a prefix of the decode of the whole — many
-// tokenizers renormalize whitespace/specials, which the diff logic handles).
+// Decode of an id list to a UTF-8 string. The detokenizer calls this with a
+// bounded window of the pushed ids, ids_[prefix_offset_..end) and
+// ids_[prefix_offset_..read_offset_), never the whole running list, with or
+// without stop strings. The new text of a push is the window decode beyond the
+// read sub-window decode, so a tokenizer that renormalizes the first token of a
+// window (a stripped leading space) does so on both sides of the diff.
 using DecodeFn = std::function<std::string(const std::vector<int32_t>&)>;
 
 class IncrementalDetokenizer {
@@ -72,6 +74,12 @@ class IncrementalDetokenizer {
   // to assert the per-call decode window does not grow with sequence length.
   size_t last_window_len() const { return last_window_len_; }
 
+  // Test hook: when on, a detokenizer with stop strings decodes and matches the
+  // whole output on every push (window pinned at ids_[0]) — the pre-H1 path.
+  // Tests use it as the reference the bounded window must equal. Set it before
+  // the first push. Production never sets it.
+  void set_full_decode_for_test(bool on) { full_decode_for_test_ = on; }
+
  private:
   // Length, in bytes, of the longest configured stop string (0 if none). Used
   // to bound how much of the freshly decoded suffix we must hold back to avoid
@@ -95,6 +103,11 @@ class IncrementalDetokenizer {
   // TND_SERVE_PROFILE accounting and updates last_window_len_.
   std::string DecodeWindow(size_t lo, size_t hi);
 
+  // Move the window start to read_offset_ and read_offset_ to the end, and
+  // append `prefix_text` (the decode of the region left behind) to stop_ctx_,
+  // trimmed to its last (max_stop_len_ - 1) bytes.
+  void AdvanceWindow(const std::string& prefix_text);
+
   DecodeFn decode_;
   std::vector<std::string> stop_;
   size_t max_stop_len_ = 0;
@@ -113,6 +126,13 @@ class IncrementalDetokenizer {
   size_t prefix_offset_ = 0;
   size_t read_offset_ = 0;
   size_t last_window_len_ = 0;   // test hook: size of the most recent decode window
+
+  // Last (max_stop_len_ - 1) bytes of the text decoded before the window start
+  // ids_[prefix_offset_]. The stop matcher searches stop_ctx_ + window text, so
+  // a stop string that straddles the window start is still found without
+  // re-decoding the whole output. Empty when max_stop_len_ <= 1.
+  std::string stop_ctx_;
+  bool full_decode_for_test_ = false;  // see set_full_decode_for_test()
 };
 
 // Print the process-global TND_SERVE_PROFILE detokenizer decode() stats

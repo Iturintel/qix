@@ -18,9 +18,10 @@ from tnd import served_gc
 
 class FreezeAfterWarm(unittest.TestCase):
     def tearDown(self):
-        gc.unfreeze()
+        served_gc.unfreeze()
+        gc.enable()
 
-    def test_moves_the_warm_heap_out_of_reach_and_keeps_the_collector_on(self):
+    def test_moves_the_warm_heap_out_of_reach_and_turns_automatic_collection_off(self):
         gc.unfreeze()
         warm = []
         for i in range(2000):           # a heap with cycles, as a model's modules have
@@ -29,15 +30,113 @@ class FreezeAfterWarm(unittest.TestCase):
             warm.append(node)
         line = served_gc.freeze_after_warm("test", env={})
         self.assertGreaterEqual(gc.get_freeze_count(), len(warm))
-        self.assertTrue(gc.isenabled(), "the collector must stay on for objects made while serving")
+        self.assertFalse(gc.isenabled(), "no automatic collection may start inside a served step")
         self.assertIn("gc.freeze() applied [test]", line)
         # unfreeze() gives the teardown the collector it had before
         served_gc.unfreeze()
         self.assertEqual(gc.get_freeze_count(), 0)
-        # the A/B switch the library path reads skips it
+        self.assertTrue(gc.isenabled())
+        # the A/B switch the library path reads skips both
         line = served_gc.freeze_after_warm("test", env={"TND_DISABLE_GC_FREEZE": "1"})
         self.assertEqual(gc.get_freeze_count(), 0)
+        self.assertTrue(gc.isenabled())
         self.assertIn("skipped", line)
+
+
+class IdleCollectorBetweenSteps(unittest.TestCase):
+    def tearDown(self):
+        gc.enable()
+
+    def test_collects_at_the_first_idle_due_step_or_the_forced_one(self):
+        runs = []
+        c = served_gc.IdleCollector(interval=4, collect=lambda: runs.append(1))
+        gc.enable()                                     # automatic collection on: never collects
+        self.assertFalse(c.after_step(4, idle=True))
+        gc.disable()
+        self.assertFalse(c.after_step(3, idle=True))    # not due yet
+        self.assertFalse(c.after_step(4, idle=False))   # due, but busy
+        self.assertFalse(c.after_step(5, idle=False))
+        self.assertTrue(c.after_step(6, idle=True))     # first idle step on or after 4
+        self.assertFalse(c.after_step(7, idle=True))    # next due is 8, on every rank
+        self.assertTrue(c.after_step(8, idle=True))
+        for step in range(9, 16):                       # busy through 12 and past it
+            self.assertFalse(c.after_step(step, idle=False))
+        self.assertTrue(c.after_step(16, idle=False))   # due 12 + interval 4: forced
+        self.assertEqual((len(runs), c.collections, c.forced), (3, 3, 1))
+        with self.assertRaises(ValueError):
+            served_gc.IdleCollector(interval=0)
+
+
+class TheStepCallbackCollectsBetweenSteps(unittest.TestCase):
+    def test_the_served_forward_callback_drives_the_idle_collector(self):
+        """H2: `make_forward_cb` calls `IdleCollector.after_step` once per step. A
+        step that finished every row is idle; an EP convoy step never is."""
+        import numpy as np
+        try:
+            from tnd.serve import make_forward_cb
+        except ImportError as exc:  # torch missing: the serving module cannot load
+            self.skipTest(f"tnd.serve not importable: {exc}")
+
+        class _Runner:
+            eos_token_ids = None
+
+            def forward(self, batch, sp, ids):
+                return {"req_ids": np.array([1]), "tokens": np.array([5]),
+                        "finished": np.array([batch["done"]])}
+
+        cb = make_forward_cb(_Runner())
+        ran = []
+        cb.gc_idle._collect = lambda: ran.append(1)
+        cb.gc_idle.interval = cb.gc_idle._due = 2
+        was = gc.isenabled()
+        gc.disable()
+        try:
+            # Steps 1-3 busy, step 4 idle but an EP step, step 5 idle: the due
+            # collection (step 2) is forced at step 4, the next due is 6.
+            for done, ep in ((False, None), (False, None), (False, None),
+                             (True, {}), (True, None)):
+                cb({"num_reqs": 1, "done": done, "ep_lockstep": ep}, {}, None)
+        finally:
+            if was:
+                gc.enable()
+        self.assertEqual((len(ran), cb.gc_idle.forced), (1, 1))
+
+
+class TheLibraryWorkerCollectsBetweenSteps(unittest.TestCase):
+    def test_the_worker_step_drives_the_idle_collector_and_never_idles_a_rank(self):
+        """`InferenceWorker._gc_after_step` feeds the same `IdleCollector`
+        as the served callback, and `_step_once` calls it after the forward."""
+        import types
+
+        import numpy as np
+        from tnd.worker import InferenceWorker
+
+        ran = []
+        stub = types.SimpleNamespace(
+            _rank_ctx=None, _gc_steps=0,
+            _gc_idle=served_gc.IdleCollector(interval=2, collect=lambda: ran.append(1)))
+        was = gc.isenabled()
+        gc.disable()
+        try:
+            # Step 1 not due; step 2 due but busy; step 3 every row finished: idle.
+            for fin in ([False], [False], [True]):
+                InferenceWorker._gc_after_step(stub, {"finished": np.array(fin)})
+            self.assertEqual((len(ran), stub._gc_steps), (1, 3))
+            # A rank-bound worker is never idle: step 4 is due and busy, so only
+            # the forced index (due 4 + interval 2 = step 6) collects.
+            stub._rank_ctx = object()
+            for _ in (4, 5):
+                InferenceWorker._gc_after_step(stub, {"finished": np.array([True])})
+            self.assertEqual(len(ran), 1)
+            InferenceWorker._gc_after_step(stub, {"finished": np.array([True])})
+            self.assertEqual((len(ran), stub._gc_idle.forced), (2, 1))
+        finally:
+            if was:
+                gc.enable()
+        # The wiring: `_step_once` calls `_gc_after_step`, `__init__` the freeze.
+        import inspect
+        self.assertIn("self._gc_after_step(", inspect.getsource(InferenceWorker._step_once))
+        self.assertIn("served_gc.freeze_after_warm(", inspect.getsource(InferenceWorker.__init__))
 
 
 class _Clock:

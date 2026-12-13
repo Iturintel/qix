@@ -148,6 +148,18 @@
       ]
     },
     {
+      "name": "detokenizer",
+      "owns": [
+        "csrc/server/detokenizer.*"
+      ],
+      "binary": "tnd_paged_core_tests",
+      "gtest": [
+        "Detok.StopStringTruncatesAndSignals",
+        "Detok.StopWindowEqualsFullDecode"
+      ],
+      "pytest": []
+    },
+    {
       "name": "serve_auto",
       "owns": [
         "csrc/serve_auto/*"

@@ -1465,7 +1465,9 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
             logger.info("gpt-oss decode path: CUDA graphs -- buckets %s captured%s, window ring "
                         "%s (ring rows in persistent buffers, written before each replay); "
                         "steps with a prompt row run eager; %s=0 runs every step eager for an A/B",
-                        list(captured), f", {missing} failed ({reason})" if missing else "",
+                        list(captured),
+                        (f", not recorded {reason}" if reason else f", {missing} not recorded")
+                        if missing else "",
                         ring, DECODE_GRAPH_SWITCH)
         else:
             logger.warning("gpt-oss decode path: EAGER although decode graphs are on -- %s; "

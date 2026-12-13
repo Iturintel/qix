@@ -950,19 +950,36 @@ def _device_name() -> str | None:
         return None
 
 
-def _config_filename(E: int, N: int, device_name: str) -> str:
-    # bf16/fp16 → no ``,dtype=`` segment (matches SGLang get_config_dtype_str=None).
-    return f"E={E},N={N},device_name={device_name}.json"
+# Weight dtype tag of the tuned tables for the WEIGHT_FP8 arm: e4m3 expert
+# weights with 128x128 block scales, bf16/fp16 activations. The W8A8 opt-in
+# (TND_MOE_ACT_FP8=1) reads the same table.
+FP8_CONFIG_DTYPE = "fp8_w8a16"
+
+
+def _config_filename(E: int, N: int, device_name: str,
+                     dtype: str | None = None) -> str:
+    """Tuned-table filename for one (E, N, device, weight dtype).
+
+    ``dtype=None`` is bf16/fp16 weights: no ``,dtype=`` segment, so every
+    shipped table keeps its name (SGLang ``get_config_dtype_str`` = None).
+    Any other tag appends ``,dtype=<tag>``, so an FP8 lookup can never open a
+    bf16 table.
+    """
+    if dtype is None:
+        return f"E={E},N={N},device_name={device_name}.json"
+    return f"E={E},N={N},device_name={device_name},dtype={dtype}.json"
 
 
 @functools.lru_cache(maxsize=32)
-def _load_tuned_configs(E: int, N: int, device_name: str) -> dict | None:
-    """Load the tuned ``{int(M): config}`` table for this (E, N, device), or
-    ``None`` if no file is present. Searches the Triton-version dir first, then
-    any ``triton_*`` dir, mirroring SGLang's layout (``configs/triton_X_Y_Z/``).
-    Cached so the JSON is read at most once per shape.
+def _load_tuned_configs(E: int, N: int, device_name: str,
+                        dtype: str | None = None) -> dict | None:
+    """Load the tuned ``{int(M): config}`` table for this (E, N, device,
+    weight dtype), or ``None`` if no file is present. Searches the
+    Triton-version dir first, then any ``triton_*`` dir, mirroring SGLang's
+    layout (``configs/triton_X_Y_Z/``). Cached so the JSON is read at most
+    once per shape.
     """
-    fname = _config_filename(E, N, device_name)
+    fname = _config_filename(E, N, device_name, dtype)
     ver = triton.__version__.replace(".", "_")
     candidates = [
         os.path.join(_CONFIG_DIR, f"triton_{ver}", fname),
@@ -999,12 +1016,22 @@ def get_default_config(M: int, E: int, N: int, K: int, topk: int) -> dict:
 
 @functools.lru_cache(maxsize=32)
 def _filtered_tuned_configs_fp8(E: int, N: int, device_name: str) -> dict | None:
-    """The tuned table restricted to fp8-eligible tiles (BK | 128, BN | 128,
-    so every [BK, BN] B-tile lies inside one 128x128 scale block), with one
-    loud line per shape for the dropped rows — the 256-tile conflict of plan
-    T0c. ``None`` when no tuned file exists or no row survives (the caller
-    then takes the static fallback, which is always eligible)."""
-    tuned = _load_tuned_configs(E, N, device_name)
+    """The FP8 tuned table (``,dtype=fp8_w8a16``) restricted to fp8-eligible
+    tiles (BK | 128, BN | 128, so every [BK, BN] B-tile lies inside one
+    128x128 scale block), with one loud line per shape for the dropped rows —
+    the 256-tile conflict of plan T0c. An FP8 table wins when one exists.
+    Without one, the bf16 table's eligible rows are used, as before E1: they
+    were timed on a 2-byte B operand, but no shipped FP8 table exists yet, and
+    the static fallback is slower on the shapes that have a bf16 table
+    (UNMEASURED by how much). ``None`` when neither table exists or no row
+    survives (the caller then takes the static fallback, always eligible)."""
+    tuned = _load_tuned_configs(E, N, device_name, FP8_CONFIG_DTYPE)
+    if not tuned:
+        tuned = _load_tuned_configs(E, N, device_name)
+        if tuned:
+            logger.info(
+                "FP8 MoE config (E=%d, N=%d): no FP8 table for %s; using the "
+                "fp8-eligible rows of the bf16 table", E, N, device_name)
     if not tuned:
         return None
     keep = {m: c for m, c in tuned.items() if fp8_config_eligible(c)}
@@ -1020,9 +1047,11 @@ def _filtered_tuned_configs_fp8(E: int, N: int, device_name: str) -> dict | None
 
 
 def get_fp8_config(M: int, E: int, N: int, K: int, topk: int) -> dict:
-    """Tile config for the WEIGHT_FP8 arm: ``get_default_config`` restricted
-    to fp8-eligible tiles (the 128x128 scale-grid alignment), same M-snapping
-    rule; static fallback (always eligible) when nothing survives. Pure
+    """Tile config for the WEIGHT_FP8 arm: the FP8 tuned table
+    (``benchmarks/tune_moe.py --weight-dtype fp8``) restricted to fp8-eligible
+    tiles (the 128x128 scale-grid alignment), same M-snapping rule as
+    ``get_default_config``; static fallback (always eligible) when no FP8
+    table exists or nothing survives. Pure
     function of the host int ``M`` — CUDA-graph-capturable like the bf16 path.
     """
     dev = _device_name()

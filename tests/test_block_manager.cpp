@@ -1500,6 +1500,131 @@ TEST_F(WindowPlaneTest, KvTrackingListsEachPlaneHandedOver) {
     }
 }
 
+// ---- State checkpoints: the second plane kind (plan-2026-12-10 P1) ----
+// A hybrid model's linear-attention state, saved after the last token of a
+// block, rides that block as a plane. Plan §2 rule 1: a hit lands only on a
+// block with a checkpoint. Rule 2: evicting the block evicts the checkpoint.
+
+TEST_F(WindowPlaneTest, StateCheckpointHitLandsAtTheCheckpoint) {
+    mgr.enable_state_checkpoints(4);
+    ASSERT_TRUE(mgr.state_checkpoints_enabled());
+    ASSERT_FALSE(mgr.window_planes_enabled());  // no window plane table, no window holds
+    auto h = hashes(3, 1);
+    ASSERT_TRUE(step(1, 0, 48, &h));           // 3 full blocks; sync holds no plane
+    EXPECT_EQ(mgr.window_plane_stats().held, 0);
+    cache(1, h);
+    EXPECT_EQ(mgr.checkpoint_block(1, 40), -1);  // not block-aligned
+    const int32_t p = mgr.checkpoint_block(1, 48, /*turn_end=*/true);
+    ASSERT_GE(p, 0);
+    EXPECT_EQ(mgr.checkpoint_block(1, 48), p);   // same tokens, same plane
+    auto b = blocks(1);
+    mgr.free_request(1);
+    EXPECT_EQ(mgr.plane_of(b[2]), p);
+    EXPECT_EQ(mgr.window_plane_advance(h.data(), h.data(), 3, 48), 48);
+    EXPECT_EQ(mgr.resume_advance(h.data(), h.data(), 3, 48), 48);
+}
+
+TEST_F(WindowPlaneTest, StateCheckpointHitIsCutBackToTheLastCheckpoint) {
+    mgr.enable_state_checkpoints(4);
+    auto h = hashes(4, 2);
+    ASSERT_TRUE(step(1, 0, 64, &h));           // 4 full blocks
+    cache(1, h);
+    ASSERT_GE(mgr.checkpoint_block(1, 32), 0); // a prompt chunk ended at token 32
+    mgr.free_request(1);
+    // All 4 blocks are cached, but only block 1 has the state: the hit is cut
+    // from 64 (or 63, 48) back to 32, never to a block without a checkpoint.
+    EXPECT_EQ(mgr.prefix_hit_blocks(h.data(), h.data(), 4), 4);
+    EXPECT_EQ(mgr.window_plane_advance(h.data(), h.data(), 4, 64), 32);
+    EXPECT_EQ(mgr.window_plane_advance(h.data(), h.data(), 4, 63), 32);
+    EXPECT_EQ(mgr.window_plane_advance(h.data(), h.data(), 4, 31), 0);
+}
+
+TEST_F(WindowPlaneTest, StateCheckpointEvictingTheBlockEvictsTheCheckpoint) {
+    BlockManager small(2, bs, 4, true);
+    small.enable_state_checkpoints(4);
+    std::vector<uint64_t> h = {21};
+    ASSERT_TRUE(small.allocate_slots(1, 0, 16, h.data(), h.data(), 1, out.data()).success);
+    small.cache_full_blocks(1, h.data(), h.data(), 0, 1);
+    const int32_t b = out[0];
+    ASSERT_GE(small.checkpoint_block(1, 16), 0);
+    small.free_request(1);
+    ASSERT_EQ(small.window_plane_advance(h.data(), h.data(), 1, 16), 16);
+    // Both blocks go to new content: block b is evicted and its checkpoint
+    // leaves with it, in the same call. No hit can land there any more.
+    ASSERT_TRUE(small.allocate_slots(2, 0, 32, nullptr, nullptr, 0, out.data()).success);
+    EXPECT_EQ(small.plane_of(b), -1);
+    EXPECT_EQ(small.window_plane_stats().free, 4);
+    EXPECT_EQ(small.window_plane_advance(h.data(), h.data(), 1, 16), 0);
+}
+
+// Restore side: a request that hits a cached prefix asks which
+// checkpoint plane sits at its hit's end block, and holds it while the model
+// copies the state out.
+TEST_F(WindowPlaneTest, StateCheckpointRestoreAtAMatchingHashHitsAndHolds) {
+    mgr.enable_state_checkpoints(4);
+    auto h = hashes(3, 5);
+    ASSERT_TRUE(step(1, 0, 48, &h));
+    cache(1, h);
+    const int32_t p = mgr.checkpoint_block(1, 32);
+    ASSERT_GE(p, 0);
+    mgr.free_request(1);
+    // The next turn: the same three blocks hit, cut back to the checkpoint at 32.
+    const int32_t advance = mgr.resume_advance(h.data(), h.data(), 3, 48);
+    ASSERT_EQ(advance, 32);
+    ASSERT_TRUE(mgr.allocate_slots(2, 0, 48, h.data(), h.data(), 3, out.data()).success);
+    EXPECT_EQ(mgr.restore_checkpoint(2, advance), p);
+    EXPECT_EQ(mgr.window_plane_stats().held, 1);          // held until the state is copied
+    EXPECT_EQ(mgr.restore_checkpoint(2, advance), p);     // same block: same plane, one hold
+    EXPECT_EQ(mgr.window_plane_stats().held, 1);
+    EXPECT_EQ(mgr.restore_checkpoint(2, 48), -1);         // block 2 has no checkpoint
+    EXPECT_EQ(mgr.restore_checkpoint(2, 40), -1);         // not block-aligned
+    EXPECT_TRUE(mgr.release_checkpoint(2, advance));
+    EXPECT_EQ(mgr.window_plane_stats().held, 0);
+    EXPECT_FALSE(mgr.release_checkpoint(2, advance));     // nothing left to release
+    EXPECT_EQ(mgr.plane_of(blocks(2)[1]), p);             // still attached for a third turn
+}
+
+TEST_F(WindowPlaneTest, StateCheckpointRestoreOfADifferentPrefixMisses) {
+    mgr.enable_state_checkpoints(4);
+    auto h = hashes(2, 6);
+    ASSERT_TRUE(step(1, 0, 32, &h));
+    cache(1, h);
+    ASSERT_GE(mgr.checkpoint_block(1, 32), 0);
+    mgr.free_request(1);
+    // A prompt with other hashes finds no cached block and so no checkpoint.
+    auto other = hashes(2, 7);
+    EXPECT_EQ(mgr.resume_advance(other.data(), other.data(), 2, 32), 0);
+    ASSERT_TRUE(mgr.allocate_slots(2, 0, 32, other.data(), other.data(), 2, out.data()).success);
+    EXPECT_EQ(mgr.restore_checkpoint(2, 32), -1);         // unhashed block: nothing to find
+    cache(2, other);
+    const auto before = mgr.window_plane_stats().coverage_misses;
+    EXPECT_EQ(mgr.restore_checkpoint(2, 32), -1);         // hashed, no plane: a counted miss
+    EXPECT_EQ(mgr.window_plane_stats().held, 0);
+    EXPECT_EQ(mgr.window_plane_stats().coverage_misses, before + 1);
+    EXPECT_EQ(mgr.restore_checkpoint(99, 32), -1);        // no such request
+}
+
+TEST_F(WindowPlaneTest, StateCheckpointRestoreReturnsThePoolToItsBaseline) {
+    mgr.enable_state_checkpoints(4);
+    auto h = hashes(2, 8);
+    ASSERT_TRUE(step(1, 0, 32, &h));
+    cache(1, h);
+    ASSERT_GE(mgr.checkpoint_block(1, 32), 0);
+    mgr.free_request(1);
+    const auto base = mgr.window_plane_stats();           // 3 free, 1 cached, 0 held
+    ASSERT_EQ(base.free + base.cached + base.held, 4);
+    ASSERT_TRUE(mgr.allocate_slots(2, 0, 32, h.data(), h.data(), 2, out.data()).success);
+    ASSERT_GE(mgr.restore_checkpoint(2, 32), 0);
+    EXPECT_EQ(mgr.window_plane_stats().held, 1);
+    EXPECT_EQ(mgr.window_plane_stats().cached, base.cached - 1);
+    // free_request releases the hold with no release_checkpoint call.
+    mgr.free_request(2);
+    const auto after = mgr.window_plane_stats();
+    EXPECT_EQ(after.free, base.free);
+    EXPECT_EQ(after.cached, base.cached);
+    EXPECT_EQ(after.held, 0);
+}
+
 // An allocation that fails hands out no block, so it lists none and relabels none.
 TEST(BlockManagerKvSec, FailedAllocationListsNothing) {
     BlockManager m(4, 16, 2, /*enable_caching=*/false);

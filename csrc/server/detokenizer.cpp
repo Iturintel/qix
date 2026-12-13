@@ -200,15 +200,15 @@ std::string IncrementalDetokenizer::push(int32_t token_id) {
   // few tokens since the last emit, so decode cost is independent of sequence
   // length — O(window) per token instead of O(seq_len).
   //
-  // Stop-string matching (the slow path below) must look across token
-  // boundaries that the window has already advanced past — a stop string may
-  // straddle the prefix point. When stop strings are configured we therefore
-  // anchor the window at ids_[0..end) (prefix_offset_ pinned to 0) so the full
-  // accumulated text is visible to the matcher; the bounded fast path runs only
-  // when there are no stop strings (the common, profiled hot path: ignore_eos /
-  // no-stop generation). With offsets pinned at 0 the windowed and full-decode
-  // formulations coincide, so a single code path serves both.
-  const size_t window_lo = stop_.empty() ? prefix_offset_ : 0;
+  // Stop strings use the same bounded window. A stop string can straddle the
+  // window start ids_[prefix_offset_], so the matcher also sees `stop_ctx_`:
+  // the last (max_stop_len_ - 1) bytes of the text decoded before the window.
+  // Any occurrence that ends inside the window starts at most that many bytes
+  // before it, and an occurrence wholly before the window was already found on
+  // an earlier push. So the per-token cost is O(window + max_stop_len_), not
+  // O(output length). (H1.)
+  const bool windowed = stop_.empty() || !full_decode_for_test_;
+  const size_t window_lo = windowed ? prefix_offset_ : 0;
   const std::string prefix_text =
       (read_offset_ > window_lo) ? DecodeWindow(window_lo, read_offset_)
                                  : std::string();
@@ -226,18 +226,23 @@ std::string IncrementalDetokenizer::push(int32_t token_id) {
   // new_text spans the window; bytes before prefix_text.size() are already
   // committed for this window, so committed text grows from prefix_text.size().
   if (!stop_.empty()) {
+    // Search stop_ctx_ + new_text; `ctx` is empty in the full-decode test mode.
+    const std::string& ctx = windowed ? stop_ctx_ : std::string();
+    const std::string hay = ctx + new_text;
     size_t best = std::string::npos;
     for (const auto& s : stop_) {
       if (s.empty()) continue;
-      size_t pos = new_text.find(s);
+      size_t pos = hay.find(s);
       if (pos != std::string::npos && pos < best) best = pos;
     }
     if (best != std::string::npos) {
       // Truncate at the first stop occurrence; stop string + everything after
       // it is excluded. Emit only the pre-stop portion that is new this step.
-      std::string pre = new_text.substr(0, best);
+      // A match that starts inside ctx starts before the committed text ends,
+      // so it emits nothing.
       std::string delta;
-      if (pre.size() > prefix_text.size()) {
+      if (best >= ctx.size() && best - ctx.size() > prefix_text.size()) {
+        const std::string pre = new_text.substr(0, best - ctx.size());
         delta = pre.substr(prefix_text.size());
         // The cut at prefix_text.size() may land in the interior of a multi-byte
         // codepoint when the bounded prefix-window decode and the full-window
@@ -304,11 +309,8 @@ std::string IncrementalDetokenizer::push(int32_t token_id) {
 
   // A complete piece emerged: advance the window. The just-read region becomes
   // the new prefix region and the window starts fresh from there, keeping the
-  // re-decoded window bounded by the tokens since this emit. (When stop strings
-  // are configured the window is pinned at 0, so only read_offset_ advances;
-  // the per-token decode there is O(committed_len) — acceptable because the
-  // matcher needs the full text, and that path is off the no-stop hot loop.)
-  prefix_offset_ = read_offset_;
+  // re-decoded window bounded by the tokens since this emit.
+  AdvanceWindow(prefix_text);
   read_offset_ = ids_.size();
   return delta;
 }
@@ -323,7 +325,8 @@ std::string IncrementalDetokenizer::flush() {
   // stop-string-prefix holdback are both part of that tail. Unlike push() we
   // do NOT withhold the incomplete tail — the stream is over, so the bytes
   // are emitted as-is rather than silently dropped.
-  const size_t window_lo = stop_.empty() ? prefix_offset_ : 0;
+  const bool windowed = stop_.empty() || !full_decode_for_test_;
+  const size_t window_lo = windowed ? prefix_offset_ : 0;
   const std::string prefix_text =
       (read_offset_ > window_lo) ? DecodeWindow(window_lo, read_offset_)
                                  : std::string();
@@ -339,9 +342,22 @@ std::string IncrementalDetokenizer::flush() {
   committed_ += tail;
 
   // Advance the window so a second flush() finds nothing to drain.
+  AdvanceWindow(prefix_text);
+  return tail;
+}
+
+void IncrementalDetokenizer::AdvanceWindow(const std::string& prefix_text) {
+  // The text before the new window start is the old pre-window text plus
+  // prefix_text (the decode of ids_[prefix_offset_..read_offset_)). Keep only
+  // its last (max_stop_len_ - 1) bytes: a stop string that straddles the new
+  // window start begins inside them.
+  if (max_stop_len_ > 1 && !full_decode_for_test_) {
+    const size_t keep = max_stop_len_ - 1;
+    stop_ctx_ += prefix_text;
+    if (stop_ctx_.size() > keep) stop_ctx_.erase(0, stop_ctx_.size() - keep);
+  }
   prefix_offset_ = read_offset_;
   read_offset_ = ids_.size();
-  return tail;
 }
 
 }  // namespace server

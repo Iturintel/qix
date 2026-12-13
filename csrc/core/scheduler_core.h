@@ -1230,6 +1230,10 @@ public:
     // 289.6, q_mt 462.0 vs 467.1, c128 1,446.5 vs 1,428.5, j8 308.7 vs 307.5; it
     // cut 118 chunks). An operator target still applies to V4.
     bool prefill_itl_auto_active() const {
+        // window_planes_enabled(), not planes_enabled(): the 16,384-row budget
+        // above is a V4 window-plane measurement. A state-checkpoint model
+        // (Qwen3.6) holds no plane per running request and has no such
+        // budget; its cut is UNMEASURED, so it keeps the derived target.
         return prefill_itl_auto_ && !(prefill_itl_target_ms_ > 0.0) &&
                !block_mgr_.window_planes_enabled();
     }

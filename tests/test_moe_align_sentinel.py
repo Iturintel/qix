@@ -812,5 +812,36 @@ class GpuRealKernelTest(unittest.TestCase):
         self.assertEqual(int(post[0]), int(ref[0]))
 
 
+@unittest.skipUnless(_HAVE_TORCH, _WHY)
+class ConfigFilenameDtypeTest(unittest.TestCase):
+    """The tuned-table name carries the weight dtype for FP8 and is unchanged
+    for bf16, so shipped tables still load and FP8 never opens a bf16 one."""
+
+    def test_bf16_name_unchanged(self):
+        with _sandbox():
+            fmt = _fmt()
+            self.assertEqual(
+                fmt._config_filename(128, 768, "NVIDIA_H200"),
+                "E=128,N=768,device_name=NVIDIA_H200.json")
+            shipped = PY_DIR / "tnd" / "kernels" / "configs" / "triton_3_6_0"
+            self.assertTrue(
+                (shipped / fmt._config_filename(128, 768, "NVIDIA_H200")).is_file())
+
+    def test_fp8_name_has_dtype_and_falls_back_to_eligible_bf16_rows(self):
+        with _sandbox():
+            fmt = _fmt()
+            name = fmt._config_filename(128, 768, "NVIDIA_H200",
+                                        fmt.FP8_CONFIG_DTYPE)
+            self.assertEqual(
+                name, "E=128,N=768,device_name=NVIDIA_H200,dtype=fp8_w8a16.json")
+            # No FP8 table ships for this shape, a bf16 one does: FP8 keeps the
+            # bf16 rows that fit one 128x128 scale block, never an ineligible one.
+            self.assertIsNone(fmt._load_tuned_configs(
+                128, 768, "NVIDIA_H200", fmt.FP8_CONFIG_DTYPE))
+            rows = fmt._filtered_tuned_configs_fp8(128, 768, "NVIDIA_H200")
+            self.assertTrue(rows)
+            self.assertTrue(all(fmt.fp8_config_eligible(c) for c in rows.values()))
+
+
 if __name__ == "__main__":
     unittest.main()

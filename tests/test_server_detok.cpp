@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <map>
 #include <string>
 #include <vector>
@@ -59,9 +61,14 @@ TEST(Detok, EmitsDeltaOnlyAtUtf8Boundary) {
 }
 
 TEST(Detok, StopStringTruncatesAndSignals) {
+  // Content-keyed fake: the detok hands DecodeFn a bounded window, not the
+  // whole list, so the decode must depend on the ids it is given.
   IncrementalDetokenizer d([](const std::vector<int32_t>& ids) -> std::string {
-    static const std::vector<std::string> s = {"a", "ab", "abX", "abXY"};
-    return s.at(ids.size() - 1);
+    static const std::map<int, std::string> m = {
+        {10, "a"}, {11, "b"}, {12, "X"}, {13, "Y"}};
+    std::string out;
+    for (int id : ids) out += m.at(id);
+    return out;
   }, {"XY"});
   d.push(10);
   d.push(11);
@@ -330,4 +337,129 @@ TEST(Detok, WindowIsBounded) {
   // Streamed text length matches the number of emitted tokens.
   EXPECT_EQ(acc.size(), static_cast<size_t>(kN));
   EXPECT_EQ(d.text().size(), static_cast<size_t>(kN));
+}
+
+// ---------------------------------------------------------------------------
+// H1: stop strings use the bounded window, not a full re-decode.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Byte-level vocabulary: each id decodes to a fixed byte string and a window
+// decodes to the concatenation. Several ids hold half of a multi-byte UTF-8
+// character, so characters split across token edges. "STOP" and the 3-byte
+// euro sign in "\xE2\x82\xACnd" also split across ids.
+const std::vector<std::string>& H1Vocab() {
+  static const std::vector<std::string> v = {
+      "a", "b", " ", "S", "T", "O", "P", "ST", "OP", "n", "d",
+      "\xC3",          // lead byte of e-acute
+      "\xA9",          // its continuation byte
+      "\xC3\xA9",      // e-acute, whole
+      "\xE2\x82",      // first two bytes of the euro sign
+      "\xAC",          // its last byte
+      "\xE2\x82\xAC",  // euro sign, whole
+      "x\xE2", "\x82\xACn"};
+  return v;
+}
+
+std::string H1Decode(const std::vector<int32_t>& ids) {
+  std::string out;
+  for (int32_t id : ids) out += H1Vocab().at(static_cast<size_t>(id));
+  return out;
+}
+
+struct H1Run {
+  std::vector<std::string> deltas;  // every push() result, then flush()
+  std::string text;
+  bool stopped = false;
+};
+
+H1Run H1Stream(const std::vector<int32_t>& ids,
+               const std::vector<std::string>& stops, bool full_decode) {
+  IncrementalDetokenizer d(H1Decode, stops);
+  d.set_full_decode_for_test(full_decode);
+  H1Run r;
+  for (int32_t id : ids) r.deltas.push_back(d.push(id));
+  r.deltas.push_back(d.flush());
+  r.text = d.text();
+  r.stopped = d.stopped();
+  return r;
+}
+
+}  // namespace
+
+// The bounded window must give the same deltas, text and stop decision as the
+// pre-H1 full re-decode, on random streams with split multi-byte characters
+// and stop strings split across tokens (ASCII and multi-byte).
+TEST(Detok, StopWindowEqualsFullDecode) {
+  const std::vector<std::vector<std::string>> stop_sets = {
+      {"STOP"}, {"\xE2\x82\xACnd"}, {"STOP", "\xC3\xA9\xC3\xA9", "ab b"},
+      {"P"}};
+  uint32_t lcg = 12345u;
+  auto next = [&lcg]() {
+    lcg = lcg * 1664525u + 1013904223u;
+    return lcg >> 8;
+  };
+  const size_t vocab = H1Vocab().size();
+  int stopped_runs = 0;
+  for (int seed = 0; seed < 400; ++seed) {
+    const size_t len = 20 + next() % 200;
+    std::vector<int32_t> ids(len);
+    for (auto& id : ids) id = static_cast<int32_t>(next() % vocab);
+    const auto& stops = stop_sets[seed % stop_sets.size()];
+    const H1Run full = H1Stream(ids, stops, /*full_decode=*/true);
+    const H1Run win = H1Stream(ids, stops, /*full_decode=*/false);
+    ASSERT_EQ(win.deltas, full.deltas) << "seed " << seed;
+    ASSERT_EQ(win.text, full.text) << "seed " << seed;
+    ASSERT_EQ(win.stopped, full.stopped) << "seed " << seed;
+    if (full.stopped) ++stopped_runs;
+  }
+  // Both outcomes are exercised: some streams hit a stop string, some do not.
+  EXPECT_GT(stopped_runs, 0);
+  EXPECT_LT(stopped_runs, 400);
+}
+
+// With stop strings set, the work per push() does not grow with the stream.
+// The work is the number of ids handed to DecodeFn, counted over a 100-push
+// block at the start and at the end of an 8,000-token stream. The count is
+// exact and does not read a clock, so it cannot flake. The pre-H1 full decode
+// is counted the same way to show the counter sees growth when there is some.
+TEST(Detok, StopWindowDecodeWorkIsFlat) {
+  const std::vector<std::string> stops = {"</answer>", "\n\nUser:"};
+  const int kTokens = 8000;
+  const int kBlock = 100;
+  // ASCII words; no id decodes to a stop-string prefix byte ('<' or '\n').
+  std::vector<int32_t> ids(kTokens);
+  for (int i = 0; i < kTokens; ++i) ids[i] = (i * 7) % 3;  // "a", "b", " "
+
+  // Ids handed to DecodeFn during pushes [start, start + kBlock).
+  auto ids_decoded_in_block = [&](bool full_decode, int start) {
+    size_t handed = 0;
+    bool counting = false;
+    IncrementalDetokenizer d(
+        [&](const std::vector<int32_t>& w) -> std::string {
+          if (counting) handed += w.size();
+          return H1Decode(w);
+        },
+        stops);
+    d.set_full_decode_for_test(full_decode);
+    for (int i = 0; i < start; ++i) d.push(ids[i]);
+    counting = true;
+    for (int i = start; i < start + kBlock; ++i) d.push(ids[i]);
+    return handed;
+  };
+
+  const size_t win_100 = ids_decoded_in_block(false, 0);
+  const size_t win_8000 = ids_decoded_in_block(false, kTokens - kBlock);
+  const size_t full_100 = ids_decoded_in_block(true, 0);
+  const size_t full_8000 = ids_decoded_in_block(true, kTokens - kBlock);
+  std::printf("[H1 detok work] window: %zu ids per %d pushes at 100, %zu at 8000\n",
+              win_100, kBlock, win_8000);
+  std::printf("[H1 detok work] full decode (pre-H1): %zu ids at 100, %zu at 8000\n",
+              full_100, full_8000);
+  EXPECT_GT(win_100, static_cast<size_t>(0));
+  // Flat means within 2x of the start (the first pushes decode slightly fewer ids).
+  EXPECT_LE(win_8000, 2 * win_100);
+  // The full decode re-reads the whole stream, so its work grows with it.
+  EXPECT_GT(full_8000, 10 * full_100);
 }

@@ -122,6 +122,11 @@ _HF_TO_TND_PREFIX = {
     "model.layers.": "layers.",
     "model.norm.": "norm.",
     "lm_head.": "lm_head.",
+    # Qwen3.5/3.6 (`Qwen3_5MoeForConditionalGeneration`) nests the text tower under
+    # `model.language_model.` beside `model.visual.`; its `lm_head.weight` stays at the top.
+    "model.language_model.embed_tokens.": "embed_tokens.",
+    "model.language_model.layers.": "layers.",
+    "model.language_model.norm.": "norm.",
 }
 
 # BERT/RoBERTa-family weight remap. HF nests as `bert.embeddings.*`,
@@ -2044,6 +2049,29 @@ def _is_v4_indexer_key(hf_key: str) -> bool:
         if hf_key.endswith(suffix) and ".indexer." in hf_key:
             return True
     return False
+
+def dropped_tensor_prefixes(config) -> tuple[str, ...]:
+    """Checkpoint tensor-name prefixes a text-only load of ``config`` drops, or ``()``.
+
+    ``load_model`` drops them with a count (`_classify_deliberate_skip`), so they never
+    reach the GPU. Qwen3.5/3.6-MoE: ``model.visual.`` and ``mtp.``. A KV-pool estimate that
+    counts a checkpoint's bytes from its file headers calls this to leave them out, and so
+    reads the same weight bytes the loader allocates. ``config`` is the checkpoint's
+    top-level config (the wrapper's, not its ``text_config``). A plain architecture, or a
+    wrapper whose unwrap refuses this checkpoint, gives ``()``: an estimate never stops a
+    start, and the loader raises the refusal itself."""
+    import copy
+    for arch in getattr(config, "architectures", None) or ():
+        unwrap = get_text_tower_unwrap(arch)
+        if unwrap is None:
+            continue
+        try:
+            return tuple(unwrap(copy.deepcopy(config)).drop_prefixes)
+        except Exception as e:  # noqa: BLE001 -- see the docstring
+            logger.info("auto-config: no dropped-tensor list for %s (%s)", arch, e)
+            return ()
+    return ()
+
 
 def _classify_deliberate_skip(
     hf_key: str, num_layers: int | None,

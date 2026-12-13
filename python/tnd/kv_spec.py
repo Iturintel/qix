@@ -830,6 +830,74 @@ def v4_cache_spec(*, n_window_rows: int, head_dim: int, rope_dim: int, ratio_cou
     return CacheSpec("v4", tuple(lanes), model_owned=True)
 
 
+# ---- plane kinds: what one plane of the C++ plane pool holds ----------------------
+#
+# `BlockManager::PlaneKind` (csrc/core/block_manager.h). A lane in the ``planes``
+# index space lives on the plane pool, one plane per block that has one. The pool
+# serves one kind:
+#   * ``window``: DeepSeek-V4's sliding-window rows (``window`` lane, and the
+#     ``state_r{r}`` / ``index_state`` lanes beside it under ``state_space="planes"``);
+#     `BlockManager::enable_window_planes`.
+#   * ``state_checkpoint``: a hybrid model's linear-attention state after the last
+#     token of a block (``linear_conv`` and ``linear_state`` lanes);
+#     `BlockManager::enable_state_checkpoints`. C++ decides where a prefix hit
+# lands: at the last block that has a checkpoint.
+
+PLANE_WINDOW = "window"
+PLANE_STATE_CHECKPOINT = "state_checkpoint"
+LINEAR_STATE_LANES = ("linear_conv", "linear_state")
+
+
+def linear_state_checkpoint_lanes(*, num_linear_layers: int, conv_dim: int, conv_kernel: int,
+                                  num_v_heads: int, head_k_dim: int, head_v_dim: int,
+                                  conv_dtype) -> tuple:
+    """The two lanes of one state checkpoint plane, for a hybrid model's
+    linear-attention layers (Gated DeltaNet: Qwen3.5 / Qwen3.6).
+
+    - ``linear_conv``: the causal conv window, ``conv_kernel - 1`` rows of
+      ``conv_dim`` values per layer, in ``conv_dtype`` (the model dtype).
+    - ``linear_state``: the fp32 recurrent state, ``num_v_heads x head_k_dim``
+      rows of ``head_v_dim`` values per layer.
+
+    Both are in the ``planes`` space: they cost nothing per block of the pool
+    (`LaneSpec.block_bytes` is 0) and `plane_bytes` prices one checkpoint. The
+    arithmetic only; the model's spec adds them beside its full-attention lanes."""
+    if conv_kernel < 2:
+        raise ValueError(f"linear_state_checkpoint_lanes: conv_kernel must be >= 2, "
+                         f"got {conv_kernel!r}")
+    for name, v in (("num_linear_layers", num_linear_layers), ("conv_dim", conv_dim),
+                    ("num_v_heads", num_v_heads), ("head_k_dim", head_k_dim),
+                    ("head_v_dim", head_v_dim)):
+        if int(v) <= 0:
+            raise ValueError(f"linear_state_checkpoint_lanes: {name} must be > 0, got {v!r}")
+    return (
+        LaneSpec("linear_conv", int(num_linear_layers), int(conv_dim), format=NATIVE,
+                 space="planes", ratio=0, fixed_entries=int(conv_kernel) - 1,
+                 dtype=conv_dtype, overlap_tokens=0),
+        LaneSpec("linear_state", int(num_linear_layers), int(head_v_dim), format=FP32,
+                 space="planes", ratio=0, fixed_entries=int(num_v_heads) * int(head_k_dim),
+                 overlap_tokens=0),
+    )
+
+
+def plane_kind(spec: CacheSpec) -> str:
+    """The `BlockManager::PlaneKind` a spec's ``planes`` lanes need: `PLANE_WINDOW`,
+    `PLANE_STATE_CHECKPOINT`, or ``""`` when no lane is in the ``planes`` space.
+    Raises when one spec mixes the two kinds: the pool serves one kind."""
+    kinds = {PLANE_STATE_CHECKPOINT if ln.name in LINEAR_STATE_LANES else PLANE_WINDOW
+             for ln in spec.lanes if ln.space == "planes"}
+    if len(kinds) > 1:
+        raise ValueError(f"cache spec {spec.family}: window and state checkpoint lanes on one "
+                         "plane pool; the pool serves one plane kind")
+    return next(iter(kinds), "")
+
+
+def plane_bytes(spec: CacheSpec, block_size: int) -> int:
+    """Bytes one plane holds across every ``planes`` lane of the spec."""
+    return int(sum(ln.layers * ln.layer_block_bytes(block_size)
+                   for ln in spec.lanes if ln.space == "planes"))
+
+
 # ---- from an HF config, before a model exists -----------------------------------
 
 def _head_dim(cfg) -> int:
