@@ -11,6 +11,8 @@ qix-doctor --json                                 # the same checks as a JSON li
 qix-doctor --fix                                  # install the fix where it can (today: the NVRTC row), then check again
 ```
 
+The `NVRTC` row and `--fix` come with the release after 0.1.3; the `qix-doctor` of 0.1.3 has neither.
+
 `--model` defaults to `$QIX_MODEL`. Without the installed command, run `python3 -m qix_doctor`.
 Where the `qix` command is installed, `qix doctor` runs the same check with the same options.
 

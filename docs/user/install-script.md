@@ -5,8 +5,8 @@ compiler on the machine first: it brings its own `uv` and its own Python 3.12. I
 prebuilt kernels, so the NVIDIA driver is enough. Without them, qix needs a CUDA toolkit with `nvcc`, or
 FlashInfer's prebuilt kernels (see [installation.md](installation.md)).
 
-With no `--version` and no `--wheel`, the script installs the newest `iturai-qix` release from PyPI (0.1.0 and
-0.1.2 are published). The script itself is served from the repository's `main` branch at the address below.
+With no `--version` and no `--wheel`, the script installs the newest `iturai-qix` release from PyPI (0.1.0, 0.1.2
+and 0.1.3 are published). The script itself is served from the repository's `main` branch at the address below.
 
 ```bash
 # For your user only: ~/.local/share/qix, commands in ~/.local/bin

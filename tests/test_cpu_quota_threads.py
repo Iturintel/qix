@@ -197,3 +197,28 @@ def test_the_host_tier_divides_the_node_ram_by_the_server_processes(monkeypatch)
     serve.attach_kv_host_tier(Runner(), args, {cq.NODE_SERVER_PROCS_ENV: "4"}, exchange=object())
     serve.attach_kv_host_tier(Runner(), args, {}, exchange=object())
     assert Runner.shares == [4, 1, 4, 2]
+
+
+# ---- the C++ tokenizer pool ----------------------------------------------------
+
+def test_a_4_core_quota_on_a_64_cpu_host_sizes_the_tokenizer_pool(tmp_path, caplog):
+    env = {}
+    root, proc = _v2(tmp_path, cpu_max="400000 100000")
+    with caplog.at_level(logging.INFO, logger="tnd.cpu_quota"):
+        plan = cq.apply_tokenizer_pool(visible=64, env=env, root=root, proc_cgroup=proc)
+    # floor(4 x 0.25 / 1) = 1, raised to the floor of 2.
+    assert plan.size == 2 and env[cq.TOKENIZER_POOL_ENV] == "2"
+    assert "UNMEASURED" in plan.reason
+    assert "tokenizer pool: 2 instances" in caplog.text
+    # The B300 quota over 4 processes: floor(122.88 x 0.25 / 4) = 7.
+    assert cq.plan_tokenizer_pool(quota_cpus=122.88, visible=VISIBLE, procs=4).size == 7
+
+
+def test_no_quota_or_an_operator_value_leaves_the_tokenizer_pool_alone(tmp_path):
+    env = {}
+    root, proc = _v2(tmp_path, cpu_max="max 100000")
+    plan = cq.apply_tokenizer_pool(visible=64, env=env, root=root, proc_cgroup=proc)
+    # No variable written: the C++ default (4) stays, as before this rule.
+    assert plan.size is None and cq.TOKENIZER_POOL_ENV not in env
+    plan = cq.plan_tokenizer_pool(quota_cpus=4.0, visible=64, procs=1, operator_value="8")
+    assert plan.size is None and "operator" in plan.reason

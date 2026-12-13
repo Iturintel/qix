@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from tnd import _cuda_ops as _cops
+from tnd.step_profile import STEP_PROFILE
 
 if TYPE_CHECKING:
     from tnd.kv_cache import MLAPagedKVCache, PagedKVCache
@@ -269,7 +270,20 @@ def flashinfer_available() -> bool:
 # tests/test_flashinfer_decode.py).
 #   (128, 16) — Qwen2.5 (1.5B/3B/7B/14B/32B/72B), Llama-3 (1B-405B), Mistral.
 #   (64, 16)  — TinyLlama-1.1B, Llama-2-7B (head_dim=64 family).
-FLASHINFER_SUPPORTED: set[tuple[int, int]] = {(128, 16), (64, 16)}
+#   (256, 16) — Qwen3.6 full-attention layers (16 query heads, 2 KV heads, head_dim 256, GQA group 8).
+#     Without this entry `model_runner_base` attaches no paged-prefill runner for Qwen3.6, so `serve`
+#     downgrades chunked prefill to UNCHUNKED (a prompt over the chunk budget hangs) and the
+#     mixed-route pricer raises "chunked/context prefill rows require the FlashInfer paged-prefill
+#     backend" (build 48673281227, 1x H100, 2026-12-11).
+#     FlashInfer supports this shape in the pinned range (`flashinfer-python>=0.6.13,<0.6.18`),
+#     read at tag v0.6.13: `include/flashinfer/utils.cuh:189-215` `DISPATCH_HEAD_DIM` accepts
+#     64/128/256/512; `utils.cuh:137-155` `DISPATCH_GQA_GROUP_SIZE` accepts 1/2/3/4/8;
+#     `tests/attention/test_batch_prefill_kernels.py:57` and `test_batch_decode_kernels.py:68` run
+#     head_dim 256; the `flashinfer-jit-cache` wheel holds head size 256 ops
+#     (`flashinfer_toolchain.py:316`). Numerics against the native paged path are UNMEASURED: lane A2
+# of gates this entry on a
+#     1k/16k/64k prompt-logit KL on H100 (<= 0.0065). If that gate fails, remove the entry.
+FLASHINFER_SUPPORTED: set[tuple[int, int]] = {(128, 16), (64, 16), (256, 16)}
 
 # A/B knob (see attention.py): empty the set HERE, at the source, so every
 # consumer sees it — attention.py's eager dispatch AND model_runner_base's
@@ -581,6 +595,9 @@ class FlashInferDecodeRunner:
         replay (`_plan_from_host`). Without it, plan() copies the device CSR to
         the host, which blocks until the stream drains.
         """
+        # M3 `plan` phase (step_profile.py): one branch on a flag read at import.
+        _prof = STEP_PROFILE.enabled
+        _t0 = time.perf_counter() if _prof else 0.0
         self._engaged = False
         if scale is None:
             scale = 1.0 / (self.head_dim ** 0.5)
@@ -605,6 +622,8 @@ class FlashInferDecodeRunner:
                 self._plan_valid = True
                 if not self._backend_logged:
                     _log_resolved_backend(self, "decode")
+                if _prof:
+                    STEP_PROFILE.record("plan", actual_n, (time.perf_counter() - _t0) * 1e3)
                 return actual_n
             # Pad indptr to max_num_seqs+1; trailing entries equal the last
             # valid offset (so padded sequences own zero blocks).
@@ -674,6 +693,8 @@ class FlashInferDecodeRunner:
         self._plan_valid = True
         if not self._backend_logged:
             _log_resolved_backend(self, "decode")
+        if _prof:
+            STEP_PROFILE.record("plan", actual_n, (time.perf_counter() - _t0) * 1e3)
         return actual_n
 
     def _plan_from_host(self, indices_full: torch.Tensor, seq_lens_cpu,

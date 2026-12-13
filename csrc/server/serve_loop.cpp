@@ -3453,19 +3453,23 @@ void ServeLoop::note_kv_pressure() {
                  static_cast<long long>(engine_.kv_pool_tokens()));
     std::fflush(stderr);
   }
-  if (!kv_planes_warned_ && engine_.window_planes_enabled()) {
+  // planes_enabled(): a taken end plane cuts the next hit for both plane
+  // kinds (window planes and state checkpoints share the pool and take_plane).
+  if (!kv_planes_warned_ && engine_.planes_enabled()) {
     const auto p = engine_.window_plane_stats();
     if (p.ends_taken > 0) {
       kv_planes_warned_ = true;
+      const bool ckpt = engine_.state_checkpoints_enabled();
       std::fprintf(stderr,
-                   TND_TAG_SCHED_KV "[tnd] WINDOW PLANES LIMIT THE PREFIX CACHE: %llu "
+                   TND_TAG_SCHED_KV "[tnd] %s LIMIT THE PREFIX CACHE: %llu "
                    "conversation-end or reply-tail plane(s) were taken while their blocks were "
                    "still cached (%d planes: %d cached, %d of them end planes, "
                    "%d held). Each such conversation's next hit stops at an "
-                   "earlier block. Raise the cached planes "
-                   "(TND_V4_WINDOW_PLANES_CACHED). (Logged once.)\n",
+                   "earlier block.%s (Logged once.)\n",
+                   ckpt ? "STATE CHECKPOINTS" : "WINDOW PLANES",
                    static_cast<unsigned long long>(p.ends_taken),
-                   p.free + p.cached + p.held, p.cached, p.cached_end, p.held);
+                   p.free + p.cached + p.held, p.cached, p.cached_end, p.held,
+                   ckpt ? "" : " Raise the cached planes (TND_V4_WINDOW_PLANES_CACHED).");
       std::fflush(stderr);
     }
   }
@@ -4379,7 +4383,8 @@ void ServeLoop::autotune_tick() {
   g.kv_free_blocks = static_cast<uint64_t>(engine_.num_free_blocks());
   // The window-plane pool is separate from the block pool: `kv free` can read
   // 94-99 % while every plane is taken (4x B300 EP4 lg4 c512, 2026-11-24).
-  if (engine_.window_planes_enabled()) {
+  // planes_enabled(): the gauge reads the shared plane pool of either kind.
+  if (engine_.planes_enabled()) {
     const auto p = engine_.window_plane_stats();
     g.plane_total = static_cast<uint64_t>(p.free + p.cached + p.held);
     g.plane_free = static_cast<uint64_t>(p.free);
@@ -4617,7 +4622,8 @@ void ServeLoop::stop() {
     // The window planes' account (BlockManager::WindowPlaneStats), so a run
     // shows whether planes, not blocks, cut its prefix hits: ends_taken > 0
     // means end or tail planes were taken while their blocks stayed cached.
-    if (engine_.window_planes_enabled()) {
+    // planes_enabled(): the line reports the shared plane pool of either kind.
+    if (engine_.planes_enabled()) {
       const auto p = engine_.window_plane_stats();
       std::fprintf(stderr,
                    "[TND_WINDOW_PLANES] planes=%d free=%d cached=%d held=%d cached_end=%d "

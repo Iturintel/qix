@@ -184,9 +184,25 @@ class BaseModelRunner:
                 kv_sizing_config = copy.copy(self.config)
                 kv_sizing_config.num_key_value_heads = num_kv_heads
                 kv_sizing_config.head_dim = head_dim
+        # A model whose KV pool holds only some of its layers (Qwen3.5/3.6-MoE: the
+        # full-attention layers, `kv_pool_layers`) is sized from a config with that layer
+        # count, so the per-block formula matches the PagedKVCache built below.
+        _pool_layers = int(getattr(self.model, "kv_pool_layers", 0) or 0)
+        if _pool_layers and _pool_layers != num_layers:
+            kv_sizing_config = copy.copy(kv_sizing_config)
+            kv_sizing_config.num_hidden_layers = _pool_layers
 
         model_dtype = next(self.model.parameters()).dtype
         self.dtype = model_dtype
+
+        # A model that keeps a fixed state per request outside the KV blocks (Qwen3.5/3.6-MoE's
+        # linear-attention layers, `allocate_request_state`) allocates it now, one row per
+        # request slot, so the pool sizing below (formula or measured) sees it as used memory.
+        _alloc_state = getattr(self.model, "allocate_request_state", None)
+        if callable(_alloc_state):
+            _store = _alloc_state(int(self.max_batch_size), device)
+            logger.info("request state allocated outside the KV pool: %d slots, %.2f GiB",
+                        int(self.max_batch_size), _store.memory_bytes() / 2**30)
 
         # Resolve the KV storage dtype. "auto" preserves today's behavior
         # (compute dtype == storage dtype). "fp8_e4m3fn" halves KV memory
@@ -516,6 +532,8 @@ class BaseModelRunner:
             # their last window in a fixed ring pool (`tnd.kv_cache.WindowRingKV`).
             ring = getattr(self.model, "window_ring", None)
             pool_layers = len(ring.full_layers) if ring is not None else num_layers
+            # Qwen3.5/3.6-MoE: only the full-attention layers keep KV in the pool.
+            pool_layers = int(getattr(self.model, "kv_pool_layers", 0) or pool_layers)
             self.kv_cache = PagedKVCache(
                 num_layers=pool_layers,
                 num_kv_heads=num_kv_heads,

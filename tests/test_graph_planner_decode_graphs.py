@@ -136,6 +136,20 @@ class StubbedCaptureTest(unittest.TestCase):
         self.assertEqual(got[-1], ("H", 4096))
 
 
+class SlotCapTest(unittest.TestCase):
+    """One planner family records at most `kMaxSlots` sizes; the Python side budgets the
+    decode ladder against the same number."""
+
+    def test_the_python_cap_is_the_header_cap(self):
+        import re
+        hdr = os.path.join(os.path.dirname(_HERE), "csrc", "core", "graph_planner.h")
+        with open(hdr) as f:
+            m = re.search(r"constexpr\s+int\s+kMaxSlots\s*=\s*(\d+)\s*;", f.read())
+        self.assertIsNotNone(m, "kMaxSlots not found in graph_planner.h")
+        self.assertEqual(int(m.group(1)), gf.GRAPH_PLANNER_MAX_SLOTS)
+        self.assertEqual(gf.planner_slot_cap(None), gf.GRAPH_PLANNER_MAX_SLOTS)
+
+
 @unittest.skipUnless(torch.cuda.is_available() and _cuda_graph_buffers_available(),
                      "needs a GPU and the TND CUDA library (CUDAGraphBuffers)")
 class RealCaptureTest(unittest.TestCase):

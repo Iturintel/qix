@@ -18,6 +18,12 @@ _MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     # Qwen3-MoE (30B-A3B, 235B-A22B): Qwen3 attention + DeepseekMoE's softmax top-k expert block
     # (Hopper gpt-oss / Qwen3-MoE plan, step G8a).
     "Qwen3MoeForCausalLM": ("tnd.models.qwen3_moe", "TndQwen3MoeForCausalLM"),
+    # Qwen3.5-MoE / Qwen3.6-MoE (Qwen3.6-35B-A3B): Gated DeltaNet linear-attention layers
+    # interleaved 3:1 with gated full-attention layers, 256 experts plus a gated shared expert.
+    # The text tower; the multimodal wrapper below unwraps to it
+    #.
+    "Qwen3_5MoeForCausalLM": ("tnd.models.qwen3_5_moe", "TndQwen3_5MoeForCausalLM"),
+    "Qwen3_5MoeForConditionalGeneration": ("tnd.models.qwen3_5_moe", "TndQwen3_5MoeForCausalLM"),
     # DeepSeek-V2 / V2-Lite / V3 / R1 — Multi-head Latent Attention (MLA).
     "DeepseekV2ForCausalLM": ("tnd.models.deepseek", "TndDeepseekV2ForCausalLM"),
     "DeepseekV3ForCausalLM": ("tnd.models.deepseek", "TndDeepseekV2ForCausalLM"),
@@ -75,6 +81,11 @@ _MODEL_REGISTRY: dict[str, tuple[str, str]] = {
 _WRAPPER_ARCHITECTURES: dict[str, tuple[str, str]] = {
     "KimiK25ForConditionalGeneration": (
         "tnd.models.kimi_k25", "unwrap_text_config",
+    ),
+    # Qwen3.5/3.6-MoE: text tower under `model.language_model.`, vision tower and MTP layer
+    # dropped with a count.
+    "Qwen3_5MoeForConditionalGeneration": (
+        "tnd.models.qwen3_5_moe", "unwrap_text_config",
     ),
 }
 

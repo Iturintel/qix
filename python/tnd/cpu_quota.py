@@ -300,3 +300,94 @@ def apply_cpu_threads(*, inherited: Optional[Mapping[str, str]] = None,
     if plan.warning:
         logger.warning("%s", plan.warning)
     return plan
+
+
+# ---- the C++ tokenizer pool -------------------------------------------------------
+#
+# `tnd::tokenize::Tokenizer::from_pretrained` (csrc/tokenize/tokenizer.cpp) builds
+# TND_TOKENIZER_POOL independent tokenizer instances: slot 0 decodes, the rest encode.
+# Unset, the C++ side builds 4. A quota below the visible CPUs sizes it here instead.
+
+TOKENIZER_POOL_ENV = "TND_TOKENIZER_POOL"
+# The pool size this module chose, so a re-exec of the same process tells its own
+# earlier choice from an operator's (as CPU_THREADS_ENV does for the OpenMP pools).
+TOKENIZER_POOL_AUTO_ENV = "TND_TOKENIZER_POOL_AUTO"
+# The C++ default when TND_TOKENIZER_POOL is unset (tokenizer.cpp, `int pool = 4`).
+TOKENIZER_POOL_CPP_DEFAULT = 4
+# The C++ side clamps the variable to [1, 64]; the rule stays inside it so the log is true.
+TOKENIZER_POOL_MAX = 64
+# Two slots: one decodes, one encodes. With one, every encode waits on the driver's decode.
+TOKENIZER_POOL_MIN = 2
+# The share of this process's quota (quota / procs) the tokenizer pool may take.
+# UNMEASURED: 0.25 copies CPU_QUOTA_SHARE. Plan 2026-12-10 cell M5 (gpt-oss, 1x H100,
+# CPU quota of 4, 8 and 16 cores) measures it.
+TOKENIZER_QUOTA_SHARE = 0.25
+
+
+@dataclass
+class TokenizerPoolPlan:
+    """What `plan_tokenizer_pool` decided for this process."""
+    size: Optional[int]        # the value to export; None = leave TND_TOKENIZER_POOL as it is
+    reason: str
+    quota_cpus: Optional[float]
+    visible: int
+    procs: int
+
+
+def plan_tokenizer_pool(*, quota_cpus: Optional[float], visible: int, procs: int,
+                        operator_value: Optional[str] = None,
+                        reexec_value: Optional[int] = None) -> TokenizerPoolPlan:
+    """The tokenizer pool size. Pure: no file, no environment.
+
+    ``clamp(floor(quota x TOKENIZER_QUOTA_SHARE / procs), 2, min(visible, 64))`` when the
+    quota is below the visible CPUs. With no binding quota, or an operator value, it
+    returns None and the C++ default (4) or the operator's value stays in force.
+    """
+    binding = quota_cpus if quota_cpus is not None and quota_cpus < visible else None
+    plan = TokenizerPoolPlan(size=None, reason="", quota_cpus=binding, visible=visible,
+                             procs=max(1, int(procs)))
+    if reexec_value is not None:
+        plan.size, plan.reason = reexec_value, "kept from before the re-exec"
+    elif operator_value:
+        plan.reason = f"operator {TOKENIZER_POOL_ENV}={operator_value}"
+    elif binding is None:
+        plan.reason = (f"no CPU quota below the {visible} visible CPUs: C++ default "
+                       f"{TOKENIZER_POOL_CPP_DEFAULT}")
+    else:
+        raw = math.floor(binding * TOKENIZER_QUOTA_SHARE / plan.procs)
+        cap = max(TOKENIZER_POOL_MIN, min(visible, TOKENIZER_POOL_MAX))
+        plan.size = min(cap, max(TOKENIZER_POOL_MIN, raw))
+        plan.reason = (f"quota rule: clamp(floor({binding:g} quota x {TOKENIZER_QUOTA_SHARE:g} "
+                       f"share / {plan.procs} procs) = {raw}, floor {TOKENIZER_POOL_MIN}, cap "
+                       f"min({visible} visible, {TOKENIZER_POOL_MAX})); the share is UNMEASURED "
+                       f"until plan 2026-12-10 cell M5")
+    return plan
+
+
+def apply_tokenizer_pool(*, visible: Optional[int] = None,
+                         env: Optional[MutableMapping[str, str]] = None,
+                         root: str = "/sys/fs/cgroup",
+                         proc_cgroup: str = "/proc/self/cgroup") -> TokenizerPoolPlan:
+    """Plan, export TND_TOKENIZER_POOL for the C++ tokenizer, and log one line.
+    Runs once at startup, before the C++ server builds its tokenizer.
+
+    ``visible`` should be read before ``--cpu-affinity`` pins the process
+    (`visible_cpus`); it defaults to now.
+    """
+    env = os.environ if env is None else env
+    visible = visible_cpus() if visible is None else visible
+    current = (env.get(TOKENIZER_POOL_ENV) or "").strip()
+    ours = (env.get(TOKENIZER_POOL_AUTO_ENV) or "").strip()
+    reexec = int(ours) if ours.isdigit() and int(ours) > 0 and current == ours else None
+    plan = plan_tokenizer_pool(quota_cpus=cpu_quota(root, proc_cgroup), visible=visible,
+                               procs=node_server_procs(env),
+                               operator_value=current or None, reexec_value=reexec)
+    if plan.size is not None:
+        env[TOKENIZER_POOL_ENV] = str(plan.size)
+        env[TOKENIZER_POOL_AUTO_ENV] = str(plan.size)
+    quota = (f"CPU quota {plan.quota_cpus:g}" if plan.quota_cpus is not None else "no binding CPU quota")
+    size = str(plan.size) if plan.size is not None else (current or str(TOKENIZER_POOL_CPP_DEFAULT))
+    logger.info("tokenizer pool: %s instances (%s): %s, %d visible CPUs, %d TND server "
+                "process(es) on this node (%s)", size, plan.reason, quota, plan.visible,
+                plan.procs, NODE_SERVER_PROCS_ENV)
+    return plan

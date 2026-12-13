@@ -300,7 +300,69 @@ public:
     // num_planes == 0 (the default) turns all of this off. No call below then
     // changes anything, and every other path is untouched.
     void enable_window_planes(int32_t num_planes, int32_t window_tokens);
-    bool window_planes_enabled() const { return num_planes_ > 0; }
+    bool window_planes_enabled() const {
+        return num_planes_ > 0 && plane_kind_ == PlaneKind::kWindow;
+    }
+
+    // ---- Plane kinds ( P1) ----
+    //
+    // The plane pool serves one kind of plane, chosen when it is enabled:
+    //  * kWindow (enable_window_planes): a plane holds one block's
+    //    sliding-window K/V (DeepSeek-V4). Running requests hold planes
+    //    (sync_window_planes).
+    //  * kStateCheckpoint (enable_state_checkpoints): a plane holds a hybrid
+    //    model's linear-attention state (Qwen3.5/3.6: conv window and
+    //    recurrent state) as it stood after the last token of its block. No
+    //    request holds one: checkpoint_block attaches a plane to the block a
+    //    prompt chunk or a turn ended at, and the plane waits in the
+    //    cached-plane LRU from that moment. sync_window_planes does nothing.
+    // Both kinds share every other rule of this section, with no second
+    // structure: a prefix hit is cut back to the last block that still has its
+    // plane (window_plane_advance, resume_advance), and a block that is
+    // evicted or reused for new content drops its plane in the same call
+    // (drop_plane). This class only decides which block has which plane; the
+    // model stores the state bytes and copies them (P2).
+    enum class PlaneKind : uint8_t { kWindow = 0, kStateCheckpoint = 1 };
+    PlaneKind plane_kind() const { return plane_kind_; }
+    // Either kind on: a prefix hit must end at a block with a plane.
+    bool planes_enabled() const { return num_planes_ > 0; }
+    bool state_checkpoints_enabled() const {
+        return num_planes_ > 0 && plane_kind_ == PlaneKind::kStateCheckpoint;
+    }
+    // num_planes == 0 turns planes off (as enable_window_planes(0, ...)).
+    // Not allowed with the host tier on: no host path copies a checkpoint yet.
+    void enable_state_checkpoints(int32_t num_planes);
+    // Attach a checkpoint plane to the request's block that ends at token
+    // `num_tokens`: the state the model saves into the returned plane is the
+    // state after exactly `num_tokens` tokens. `num_tokens` must be a positive
+    // multiple of block_size, from accepted tokens only (never a draft
+    // position), and the block must be hashed (cache_full_blocks), or no later
+    // hit can find it. `turn_end`: the checkpoint at the end of a turn, which
+    // the conversation's next turn hits; with plane classes on it waits in the
+    // end class, joins the request's end group at free_request, and retires
+    // with it when the next turn is admitted (retire_end_groups). A block that
+    // already has its plane keeps it (same tokens, same state) and returns it.
+    // Returns the plane id, or -1: checkpoints off, a bad request or position,
+    // an unhashed block, or no plane free or cached (counted as starved).
+    int32_t checkpoint_block(int32_t req_idx, int32_t num_tokens, bool turn_end = false);
+    // Restore side. A request that hit a cached prefix starts at
+    // `num_tokens` (the advance resume_advance returned, a positive multiple
+    // of block_size). Returns the id of the checkpoint plane on the request's
+    // block that ends there, and holds the plane for the request, so no other
+    // request's allocation can take it before the model has copied the state
+    // out of it. The model reads the bytes; this class only answers which
+    // plane. Calling it again for the same block returns the same plane and
+    // holds nothing more. Returns -1, holding nothing, when checkpoints are
+    // off, the request or position is bad, the block is unhashed, or the block
+    // has no plane (counted as a coverage miss: the hit was not cut back to a
+    // checkpoint, or the plane was taken after the cut).
+    int32_t restore_checkpoint(int32_t req_idx, int32_t num_tokens);
+    // Give back the hold restore_checkpoint took, once the state is copied.
+    // The plane returns to the cached-plane LRU, still attached to its block,
+    // so a later request's hit on the same prefix restores it again. Without
+    // this call free_request releases the hold. A no-op for a block the
+    // request does not hold. Returns true when a hold was released.
+    bool release_checkpoint(int32_t req_idx, int32_t num_tokens);
     int32_t num_window_planes() const { return num_planes_; }
     int32_t window_tokens() const { return window_tokens_; }
     // The plane block_id holds, or -1.
@@ -827,6 +889,7 @@ private:
     void lru_remove(int32_t plane);
 
     int32_t num_planes_ = 0;
+    PlaneKind plane_kind_ = PlaneKind::kWindow;
     int32_t window_tokens_ = 0;
     std::vector<int32_t> plane_of_;       // per block, -1 = none
     std::vector<int32_t> plane_block_;    // per plane, the block it is attached to, or -1

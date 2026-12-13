@@ -57,7 +57,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from tnd import session_log
+from tnd import served_gc, session_log
 from tnd.config import _validate_request_size
 from tnd.sampler import SamplingParams
 
@@ -403,10 +403,14 @@ class InferenceWorker:
             or bool(getattr(getattr(runner, "model", None), "handles_spec_verify", False))
         )
 
-        # A3: freeze the static heap (model weights + KV cache + engine were
-        # all constructed before this worker) so the decode loop is never
-        # interrupted by a full gen-2 GC traversal.
-        _freeze_static_heap("InferenceWorker")
+        # A3 + H2: freeze the static heap (model weights + KV cache +
+        # engine were all constructed before this worker), switch automatic
+        # collection off, and collect between steps (`_gc_after_step`) through
+        # the same `IdleCollector` the served path uses. The decode loop is never
+        # interrupted by a collection inside a step.
+        logger.info("%s", served_gc.freeze_after_warm("InferenceWorker"))
+        self._gc_idle = served_gc.IdleCollector()
+        self._gc_steps = 0
 
         self._thread = threading.Thread(
             target=self._drive,
@@ -572,11 +576,9 @@ class InferenceWorker:
         self._thread.join(timeout=timeout if timeout else None)
         # A3: undo the gc.freeze() so this worker's static heap (model + KV
         # cache) becomes collectable again — matters for long-lived processes
-        # that construct/destroy multiple LLMs.
-        try:
-            gc.unfreeze()
-        except Exception:  # noqa: BLE001
-            pass
+        # that construct/destroy multiple LLMs. Also turns automatic collection
+        # back on when `freeze_after_warm` turned it off.
+        served_gc.unfreeze()
 
     # ------------------------------------------------------------------
     # Introspection (cheap, lock-protected snapshots)
@@ -960,6 +962,21 @@ class InferenceWorker:
 
         # Only stash for the next step once the forward succeeded.
         self._last_model_output = model_output
+
+        self._gc_after_step(model_output)
+
+    def _gc_after_step(self, model_output: dict) -> None:
+        """Collect between steps (H2), as `tnd.serve` does.
+
+        The step index advances once per forward step. A step is idle when every
+        row it ran finished. A worker bound to a rank (``rank_ctx``) never counts
+        a step as idle: each rank schedules its own batch, so only the forced
+        index, a function of the step index alone, is the same on every rank."""
+        self._gc_steps += 1
+        fin = model_output.get("finished")
+        idle = (self._rank_ctx is None and fin is not None and len(fin) > 0
+                and bool(np.all(np.asarray(fin))))
+        self._gc_idle.after_step(self._gc_steps, idle)
 
     # ------------------------------------------------------------------
     # #7 spec-decode S5 — propose / verify / accept

@@ -19,7 +19,7 @@ sys.path.insert(0, _HERE)
 pytest.importorskip("torch")
 
 from test_v4_decode_best_fit import make_plan  # noqa: E402
-from tnd.cuda_graph import CUDAGraphRunner  # noqa: E402
+from tnd.cuda_graph import CUDAGraphRunner, decode_graph_ladder_within_slots  # noqa: E402
 
 
 class _Split(Exception):
@@ -116,3 +116,57 @@ def test_drop_marks_releases_the_verify_slot_too():
     assert plan.verify_ring == 9 and plan.verify_pieces() == (1,)
     plan.drop_marks()
     assert calls == [9] and plan.verify_ring == -1
+
+
+class _Replayed(Exception):
+    pass
+
+
+def _runner_missing_3(**kw):
+    """Requested 1..8 with 3, 5, 6, 7; the load recorded 1, 2, 4, 8 only (the planner's slot
+    cap or a failed capture). `_stage_inputs` reports the bucket `run` replays."""
+    r = _runner()
+    r.max_batch_size = 8
+    r.buckets = (1, 2, 3, 4, 5, 6, 7, 8)
+    r._graphs = {b: object() for b in (1, 2, 4, 8)}
+    r._slot_bucket = {0: 1, 1: 2, 2: 4, 3: 8}
+    r._collective_forward = False
+    r._buffers = type("B", (), {"populate": lambda self, *a: None})()
+    r._bitmask_to_copy = lambda *a: None
+
+    def stage(bucket):
+        raise _Replayed(bucket)
+    r._stage_inputs = stage
+    for k, v in kw.items():
+        setattr(r, k, v)
+    return r
+
+
+def test_a_step_replays_the_smallest_captured_bucket_not_the_requested_one():
+    """gpt-oss-120b, 1x H100, 2026-12-08: bucket 3 was requested but never recorded; a
+    3-row step raised "not pre-captured" and ran eager instead of padding to 4."""
+    r = _runner_missing_3()
+    for rows, want in ((3, 4), (4, 4), (5, 8), (1, 1)):
+        with pytest.raises(_Replayed) as e:
+            _run(r, rows, None)
+        assert e.value.args[0] == want, (rows, e.value.args[0])
+
+
+
+def test_the_decode_ladder_keeps_small_rungs_first_and_never_splits_a_rung():
+    """`decode_graph_ladder_within_slots` fills the free recording slots with every rung at or
+    below 128 before any rung above it, even one that would remove more padding (256 here
+    has no recorded neighbour above, so its padding gain is unbounded). Inside a group the
+    rung that removes the most padding comes first, ties to the smaller."""
+    anchors = (1, 2, 4, 8, 128)
+    kept, dropped = decode_graph_ladder_within_slots((3, 5, 6, 7), (256,), anchors, 1)
+    assert (kept, dropped) == ((6,), (3, 5, 7, 256))
+    kept, dropped = decode_graph_ladder_within_slots((3, 5, 6, 7), (256,), anchors, 2)
+    assert (kept, dropped) == ((3, 6), (5, 7, 256))
+    kept, dropped = decode_graph_ladder_within_slots((3,), (256,), anchors, 1)
+    assert (kept, dropped) == ((3,), (256,))
+    for free in (-1, 0, 2, 5, 99):
+        kept, dropped = decode_graph_ladder_within_slots((3, 5, 6, 7), (256,), anchors, free)
+        assert sorted(kept + dropped) == [3, 5, 6, 7, 256], free
+        assert not set(kept) & set(dropped) and list(kept) == sorted(kept), free
+        assert len(kept) == min(max(free, 0), 5), free

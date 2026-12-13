@@ -1739,6 +1739,23 @@ def make_forward_cb(
 
     from tnd._ep_ledger import IDLE as _EP_IDLE, LEDGER as _ep_ledger
 
+    # H2: with automatic collection off after the warm-up freeze
+    # (`served_gc.freeze_after_warm`), the step loop collects between steps.
+    # The step count advances once per step on every rank. A step is idle when
+    # it finished every row it ran, which the replicated batch decides; an EP
+    # convoy step is never idle, because each rank schedules its own batch, so
+    # the convoy collects only at the forced index, the same on every rank.
+    from tnd import served_gc as _served_gc
+    _gc_idle = _served_gc.IdleCollector()
+    _gc_step = [0]
+
+    def _gc_after_step(out, ep_step: bool) -> None:
+        _gc_step[0] += 1
+        fin = out.get("finished") if isinstance(out, dict) else None
+        idle = (not ep_step and fin is not None and len(fin) > 0
+                and bool(np.all(np.asarray(fin))))
+        _gc_idle.after_step(_gc_step[0], idle)
+
     def _raise_oom(batch: dict, summary: str, asked_free=(None, None)):
         """After the except block that caught a CUDA out-of-memory has ended
         (so its traceback, and the failed forward's frames, are gone): drop the
@@ -1795,7 +1812,9 @@ def make_forward_cb(
             try:
                 if _oom_inj is not None:
                     _oom_inj.before(batch)
-                return finish(batch, _forward(batch, sp_dict, output_token_ids))
+                out = finish(batch, _forward(batch, sp_dict, output_token_ids))
+                _gc_after_step(out, batch.get("ep_lockstep") is not None)
+                return out
             except Exception as exc:
                 if is_forward_oom(exc):
                     oom = (forward_oom_summary(batch, exc), forward_oom_bytes(exc))
@@ -1816,6 +1835,7 @@ def make_forward_cb(
             _raise_oom(batch, *oom)
 
         forward_cb.degraded_stats = degraded_stats
+        forward_cb.gc_idle = _gc_idle
         # Under TP, rank 0's publishing wrapper counts a failed publish here
         # too, so the shutdown line cannot read degraded_batches=0 after it.
         forward_cb.record_crash = _record_forward_crash
@@ -1833,6 +1853,8 @@ def make_forward_cb(
             # Per slot: (req_ids, mask) of the launched step's ignore_eos rows,
             # or None (`row_ignore_eos_rows`).
             _no_eos: list = [None, None]
+            # Per slot: whether the launched step was an EP convoy step (H2).
+            _ep_slot: list = [False, False]
             # MTP on the async loop (async_spec_choice, phase A5): the verify rows'
             # EOS rule at collect; None on plain async.
             _spec = _async_step_finisher(proposer, num_spec_tokens, eos_token_ids, runner)
@@ -1843,6 +1865,7 @@ def make_forward_cb(
                 try:
                     # The batch dict is reused next step: keep what collect needs.
                     _no_eos[slot] = row_ignore_eos_rows(batch)
+                    _ep_slot[slot] = batch.get("ep_lockstep") is not None
                     if _spec is not None:
                         _spec[0](batch, slot)
                     if _oom_inj is not None:
@@ -1865,6 +1888,7 @@ def make_forward_cb(
                     runner.forward_collect(slot), _no_eos[slot])
                 if _spec is not None:
                     out = _spec[1](out, slot)
+                _gc_after_step(out, _ep_slot[slot])
                 return out
 
             def set_early_collect(fn) -> bool:
@@ -4239,6 +4263,21 @@ def _v4_prefix_cache_opt_in() -> bool:
     return os.environ.get(_V4_PREFIX_CACHE_ENV, "1") not in ("0", "false", "False")
 
 
+def _model_prefix_caching(model, prefix_caching: bool, explicit_prefix_caching: bool) -> bool:
+    """The prefix-caching bit once the model has had its say. A model that keeps state a
+    prefix-cache hit cannot restore (Qwen3.5/3.6-MoE's linear-attention state:
+    ``prefix_caching_refusal``) turns the default off with one log line, and refuses an
+    explicit ``--prefix-caching``."""
+    why = getattr(model, "prefix_caching_refusal", None)
+    if not why or not prefix_caching:
+        return prefix_caching
+    if explicit_prefix_caching:
+        raise SystemExit(f"--prefix-caching cannot serve {type(model).__name__}: {why}. "
+                         "Drop --prefix-caching.")
+    logger.info("auto-config: prefix caching = off -- %s", why)
+    return False
+
+
 def _resolve_paged_prefill_dependents(
     *,
     has_paged_prefill: bool,
@@ -4679,18 +4718,27 @@ def _estimate_pool_tokens(args, weight_bytes: int, kv_bytes_per_token: int,
 _EXPERT_TENSOR = re.compile(r"\.experts\.\d+\.")
 
 
-def _weight_bytes_per_gpu(headers, ep_size: int = 1, include_mtp: bool = False) -> int:
+def _weight_bytes_per_gpu(headers, ep_size: int = 1, include_mtp: bool = False,
+                          drop_prefixes: tuple = ()) -> int:
     """Bytes of weights ONE GPU holds, from safetensors headers (one dict per file).
 
     Each tensor's size is its byte range in the file (``data_offsets``), so fp8,
     fp4 and their scales count at their real width. Routed-expert tensors
     (``...experts.<i>....``) are split over the expert-parallel ranks; everything
     else is replicated. ``mtp.*`` tensors load only under `TND_V4_MTP=1`.
+
+    ``drop_prefixes``: tensor-name prefixes the loader drops with a count
+    (`model_loader.dropped_tensor_prefixes`): Qwen3.6-35B-A3B's vision tower
+    ``model.visual.`` and its MTP layer. They are never on the GPU, so they are not
+    counted, whatever ``include_mtp`` says.
     """
     dense = experts = 0
+    drop = tuple(drop_prefixes)
     for header in headers:
         for name, t in header.items():
             if name == "__metadata__" or (name.startswith("mtp") and not include_mtp):
+                continue
+            if drop and name.startswith(drop):
                 continue
             b = int(t["data_offsets"][1]) - int(t["data_offsets"][0])
             if _EXPERT_TENSOR.search(name):
@@ -4700,10 +4748,12 @@ def _weight_bytes_per_gpu(headers, ep_size: int = 1, include_mtp: bool = False) 
     return dense + experts // max(1, int(ep_size))
 
 
-def _checkpoint_weight_bytes(model: str, revision, ep_size: int = 1) -> int | None:
+def _checkpoint_weight_bytes(model: str, revision, ep_size: int = 1,
+                             drop_prefixes: tuple = ()) -> int | None:
     """Per-GPU weight bytes of a safetensors checkpoint already on disk (a local
     directory or the Hugging Face cache), read from the file headers alone --
-    no tensor data is read. None when the checkpoint is not found locally."""
+    no tensor data is read. None when the checkpoint is not found locally.
+    ``drop_prefixes``: the tensors the loader drops (`_weight_bytes_per_gpu`)."""
     import glob
     import struct
     try:
@@ -4724,10 +4774,11 @@ def _checkpoint_weight_bytes(model: str, revision, ep_size: int = 1) -> int | No
     if not headers:
         return None
     return _weight_bytes_per_gpu(headers, ep_size,
-                                 include_mtp=os.environ.get("TND_V4_MTP") == "1")
+                                 include_mtp=os.environ.get("TND_V4_MTP") == "1",
+                                 drop_prefixes=drop_prefixes)
 
 
-def _generic_pool_weight_bytes(args, dense_estimate: int) -> tuple:
+def _generic_pool_weight_bytes(args, dense_estimate: int, drop_prefixes: tuple = ()) -> tuple:
     """Per-GPU weight bytes for sizing a non-V4 model's KV pool, and where they came from.
 
     The checkpoint's safetensors headers when they are on disk (the rule the V4
@@ -4742,12 +4793,17 @@ def _generic_pool_weight_bytes(args, dense_estimate: int) -> tuple:
     in the V4 branch; the dense half is counted whole, which only ever asks for fewer
     rows. Fused expert tensors with no per-expert index (gpt-oss) are counted whole
     too, for the same reason.
+
+    ``drop_prefixes``: the tensors the loader drops for this architecture
+    (`model_loader.dropped_tensor_prefixes`). Qwen3.6-35B-A3B on one H100 counted its vision
+    tower and MTP layer (2.58 GB, from the plan's lane F4, not re-measured here) as
+    resident weights, so the pool came out that much too small.
     """
     from tnd.config import ep_world_size, tp_world_size
     ep = max(int(getattr(args, "expert_parallel_size", 1) or 1), ep_world_size())
     tp = max(int(getattr(args, "tensor_parallel_size", 1) or 1), tp_world_size())
     measured = _checkpoint_weight_bytes(args.model, getattr(args, "model_revision", None),
-                                        max(ep, tp))
+                                        max(ep, tp), drop_prefixes)
     if measured:
         return measured, "checkpoint headers"
     return dense_estimate, "dense formula, checkpoint not on disk"
@@ -4870,6 +4926,16 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
             args.model, trust_remote_code=args.trust_remote_code,
             revision=args.model_revision,
         )
+    # The tensors the loader drops for a wrapper architecture (Qwen3.6: vision tower, MTP layer),
+    # read from the top-level config before it is unwrapped: the weight count leaves them out.
+    from tnd.model_loader import dropped_tensor_prefixes
+    dropped_prefixes = dropped_tensor_prefixes(hf)
+    # Qwen3.5/3.6-MoE's wrapper keeps every text field under `text_config` (the loader unwraps
+    # it the same way, `tnd.models.qwen3_5_moe.unwrap_text_config`).
+    from tnd.models.qwen3_5_moe import WRAPPER_ARCH as _Q35_WRAPPER
+    if _Q35_WRAPPER in (getattr(hf, "architectures", None) or ()) and getattr(
+            hf, "text_config", None) is not None:
+        hf = hf.text_config
     # DeepSeek-V4.1 is not a dense model, and its HF adapter drops `compress_ratios` on
     # purpose (`deepseek_v41_serve.hf_config_for`), so the V4 check below cannot see it.
     from tnd.models.deepseek_v41 import is_deepseek_v41
@@ -4886,6 +4952,14 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
     ring = window_ring_layout(hf)
     if ring is not None:
         kv_per_tok = 2 * nkv * hd * 2 * len(ring.full_layers)
+    # Qwen3.5/3.6-MoE: the block pool holds the full-attention layers only; each request slot
+    # also holds the linear layers' state, priced per row below (`hybrid_state_per_row`).
+    hybrid_state_per_row = 0
+    from tnd.models.qwen3_5_moe import (full_attention_layers, is_hybrid_config,
+                                        linear_state_bytes_per_request)
+    if is_hybrid_config(hf):
+        kv_per_tok = 2 * nkv * hd * 2 * full_attention_layers(hf)
+        hybrid_state_per_row = linear_state_bytes_per_request(hf)
     hs = getattr(hf, "hidden_size", 0) or 0
     inter = getattr(hf, "intermediate_size", 0) or 4 * hs
     approx_params = nl * (4 * hs * hs + 3 * hs * inter) + 2 * hs * (getattr(hf, "vocab_size", 0) or 0)
@@ -5202,7 +5276,8 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
         # choice asks how long one decode step streams the weights, and a mixture-of-experts
         # step streams only the active experts. The POOL needs what is resident, which is
         # the checkpoint's real size.
-        pool_weight_bytes, weight_src = _generic_pool_weight_bytes(args, weight_bytes)
+        pool_weight_bytes, weight_src = _generic_pool_weight_bytes(args, weight_bytes,
+                                                                   dropped_prefixes)
         vram = int(prof["vram_gb"] * 1e9)
         pool_tokens = _estimate_pool_tokens(args, pool_weight_bytes, kv_per_tok, vram,
                                             engine_share=True)
@@ -5276,6 +5351,23 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
                         "%.2f GiB at %d rows x %d blocks, held back from the estimate",
                         kv_per_tok, len(ring.full_layers), 2 * nkv * hd * 2 * nl, nl,
                         ring_bytes / 1024**3, ring_rows, ring.ring_blocks(bs_r))
+        if hybrid_state_per_row > 0:
+            # The linear layers' state is memory the blocks do not get: one store row per
+            # request slot (`LinearStateStore`). Each row costs its state plus its expected
+            # context, so the rows come from the pool priced without the state, divided by
+            # both; then the pool is priced again with the state held back.
+            per_row_tokens = exp_len + -(-hybrid_state_per_row // max(1, kv_per_tok))
+            state_rows = (int(args.max_num_seqs) if explicit_max_num_seqs
+                          else max(1, min(row_ceiling, pool_tokens // max(1, per_row_tokens))))
+            state_bytes = state_rows * hybrid_state_per_row
+            pool_tokens = _estimate_pool_tokens(args, pool_weight_bytes + state_bytes,
+                                                kv_per_tok, vram, engine_share=True)
+            rows = min(state_rows, row_ceiling)
+            logger.info("auto-config: linear-attention state %.1f MiB per request slot; "
+                        "%d rows hold %.2f GiB of it outside the KV pool, held back from the "
+                        "estimate; kv=%d B/token on the full-attention layers only",
+                        hybrid_state_per_row / 2**20, state_rows, state_bytes / 1024**3,
+                        kv_per_tok)
         logger.info("auto-config: weights %.2f GiB/GPU (%s), kv=%d B/token, est pool=%d tokens "
                     "(budget share %.3f of the card: %s; the runner measures the real pool at "
                     "start and logs it as `KV pool after the graph captures`), "
@@ -6521,6 +6613,8 @@ def _serve_tnd(args) -> None:
             sizes = tuple(s for s in sizes if s <= probe.rows)
         eff_chunk = publish_auto_prefill_budget(
             args, sizes, ep_convoy=ep_wiring_requested())
+    args.prefix_caching = _model_prefix_caching(
+        _model, args.prefix_caching, explicit_prefix_caching)
     eff_chunk, args.prefix_caching, gate_warnings = (
         _resolve_paged_prefill_dependents(
             has_paged_prefill=has_paged_prefill,
@@ -8711,6 +8805,9 @@ def main(argv: list[str] | None = None) -> None:
     # TND server processes sharing it (TND_NODE_SERVER_PROCS, set by tnd-serve).
     _cpu_quota.apply_cpu_threads(inherited=_thread_env, visible=_visible,
                                  affinity_cpus=len(_pinned) if _pinned else None)
+    # The C++ tokenizer pool (TND_TOKENIZER_POOL) from the same quota, before the
+    # C++ server builds its tokenizer (csrc/server/py_module.cpp).
+    _cpu_quota.apply_tokenizer_pool(visible=_visible)
     _nofile = raise_open_file_limit()
     logger.info("open files: soft %d (was %d), hard %d -- each HTTP stream holds one",
                 _nofile[1], _nofile[0], _nofile[2])

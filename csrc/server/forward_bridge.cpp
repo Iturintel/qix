@@ -30,6 +30,8 @@
 #include "csrc/server/ragged_check.h"
 #include "csrc/core/host_tier_py.h"
 
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -44,6 +46,69 @@ namespace tnd {
 namespace server {
 
 namespace {
+
+// M3: the `gil_hold` phase of python/tnd/step_profile.py.
+// TND_STEP_PROFILE is read once, when the library loads, the same variable
+// tnd.step_profile reads at import. With it unset, each bridge site pays one
+// branch on this constant before the acquire and one in each of GilHoldMark's
+// constructor and destructor: no clock read, no Python call.
+const bool kStepProfile = [] {
+    const char* v = std::getenv("TND_STEP_PROFILE");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}();
+
+using GilClock = std::chrono::steady_clock;
+
+inline GilClock::time_point gil_request_time() {
+    return kStepProfile ? GilClock::now() : GilClock::time_point{};
+}
+
+// Declared right AFTER `py::gil_scoped_acquire`, so its destructor runs while
+// the GIL is still held. It hands STEP_PROFILE.record_gil(site, rows, wait_ms,
+// hold_ms) one acquisition: wait = request to acquired, hold = acquired to
+// this destructor. A failure inside the instrument is swallowed: it never
+// breaks or masks a step.
+class GilHoldMark {
+  public:
+    GilHoldMark(const char* site, GilClock::time_point requested, int32_t rows)
+        : site_(site), requested_(requested), rows_(rows) {
+        if (kStepProfile) acquired_ = GilClock::now();
+    }
+    GilHoldMark(const GilHoldMark&) = delete;
+    GilHoldMark& operator=(const GilHoldMark&) = delete;
+
+    void set_rows(int32_t rows) { rows_ = rows; }
+
+    ~GilHoldMark() {
+        if (!kStepProfile) return;
+        const auto released = GilClock::now();
+        // A pending Python error belongs to the step; do not clobber it.
+        if (PyErr_Occurred() != nullptr) return;
+        using Ms = std::chrono::duration<double, std::milli>;
+        const double wait_ms = Ms(acquired_ - requested_).count();
+        const double hold_ms = Ms(released - acquired_).count();
+        try {
+            // Leaked on purpose: a py::object destroyed at process exit would
+            // need the GIL after the interpreter is gone.
+            static py::object* record_gil = nullptr;
+            if (record_gil == nullptr) {
+                record_gil = new py::object(py::module_::import("tnd.step_profile")
+                                                .attr("STEP_PROFILE")
+                                                .attr("record_gil"));
+            }
+            (*record_gil)(site_, rows_, wait_ms, hold_ms);
+        } catch (py::error_already_set& e) {
+            e.discard_as_unraisable("tnd step profile gil_hold");
+        } catch (...) {
+        }
+    }
+
+  private:
+    const char* site_;
+    GilClock::time_point requested_;
+    GilClock::time_point acquired_{};
+    int32_t rows_;
+};
 
 // Wrap a raw pinned pointer as a numpy array WITHOUT copying or owning the
 // memory. The dummy base keeps pybind from attaching a deleter; the buffer is
@@ -488,7 +553,9 @@ void copy_spec_cut(const py::dict& result, py::ssize_t n, SpecCutOut& cut) {
 int32_t collect_into(const py::object& collect_cb, int32_t slot, uint64_t* out_req_ids,
                      int32_t* out_tokens, bool* out_finished, const RaggedOut* ragged,
                      SpecCutOut* cut = nullptr) {
+    const auto gil_requested = gil_request_time();
     py::gil_scoped_acquire gil;
+    GilHoldMark gil_mark("collect", gil_requested, 0);
     try {
         py::dict result = collect_cb(slot).cast<py::dict>();
         auto req_ids_arr = result["req_ids"].cast<py::array_t<uint64_t>>();
@@ -527,6 +594,7 @@ int32_t collect_into(const py::object& collect_cb, int32_t slot, uint64_t* out_r
             if (result.contains("spec_cut_rows"))
                 copy_spec_cut(result, n, *cut);
         }
+        gil_mark.set_rows(static_cast<int32_t>(n));
         return static_cast<int32_t>(n);
     } catch (py::error_already_set& e) {
         std::string msg = e.what();
@@ -569,7 +637,9 @@ ForwardSampleFn make_python_forward_bridge(py::object forward_cb,
                int32_t* out_accepted_counts, int32_t* out_new_token_ids,
                int32_t* out_new_token_offsets) -> int32_t {
         // The driver released the GIL for engine work; re-acquire it here.
+        const auto gil_requested = gil_request_time();
         py::gil_scoped_acquire gil;
+        GilHoldMark gil_mark("step", gil_requested, batch.num_reqs);
         // Everything below this point touches Python. A failure used to escape
         // as pybind11::error_already_set and, with no catch anywhere between
         // this lambda and ServeLoop's driver thread, reach std::terminate — one
@@ -670,7 +740,9 @@ AsyncForwardFns make_python_async_bridge(py::object launch_cb,
                      const tnd::BatchAssembler::AssembledBatch& batch,
                      const ServerSamplingParams& step, const RowSampling* rows,
                      int32_t slot) {
+        const auto gil_requested = gil_request_time();
         py::gil_scoped_acquire gil;
+        GilHoldMark gil_mark("launch", gil_requested, batch.num_reqs);
         try {
             if (!state->batch.initialized) {
                 state->batch.d = py::dict();

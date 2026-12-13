@@ -749,6 +749,7 @@ void BlockManager::enable_window_planes(int32_t num_planes, int32_t window_token
         if (!e.plane_blocks.empty())
             throw std::logic_error("window planes: enable before any request holds a plane");
     num_planes_ = num_planes;
+    plane_kind_ = PlaneKind::kWindow;  // enable_state_checkpoints sets its kind after
     window_tokens_ = num_planes > 0 ? window_tokens : 0;
     plane_of_.assign(block_hash_hi_.size(), -1);
     plane_block_.assign(num_planes, -1);
@@ -796,6 +797,93 @@ void BlockManager::enable_window_planes(int32_t num_planes, int32_t window_token
     if (tree_on()) reset_tree();
     dead_trimmed_ = trim_cuts_ = trim_cut_blocks_ = 0;
     rebuild_trim_state();
+}
+
+void BlockManager::enable_state_checkpoints(int32_t num_planes) {
+    if (num_planes > 0 && host_on_)
+        throw std::logic_error("state checkpoints: not supported with the host tier on "
+                               "(no host path copies a checkpoint yet)");
+    // The same pool as the window planes. A window of one block keeps the
+    // shared paths' block arithmetic defined; sync_window_planes, the only
+    // reader of the window, does nothing for this kind.
+    enable_window_planes(num_planes, block_size_);
+    plane_kind_ = num_planes > 0 ? PlaneKind::kStateCheckpoint : PlaneKind::kWindow;
+}
+
+int32_t BlockManager::checkpoint_block(int32_t req_idx, int32_t num_tokens, bool turn_end) {
+    if (!state_checkpoints_enabled()) return -1;
+    if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return -1;
+    if (num_tokens <= 0 || num_tokens % block_size_ != 0) return -1;
+    const auto& entry = req_entries_[req_idx];
+    const int32_t i = num_tokens / block_size_ - 1;  // the block the checkpoint ends
+    if (i >= static_cast<int32_t>(entry.blocks.size())) return -1;
+    const int32_t b = entry.blocks[i];
+    // Unhashed: no hit can find this block, so a plane on it would be lost.
+    if (b < 0 || arena_[b].content_hash == 0) return -1;
+    // Turn end: the end class, as a window end plane. free_request puts it in
+    // the request's end group, and the next turn's admission retires the
+    // group (retire_end_groups).
+    const bool as_end = turn_end && plane_classes_ && !protect_active();
+    int32_t p = plane_of_[b];
+    if (p >= 0) {
+        // Same tokens, same state: keep the plane, refresh its place.
+        if (plane_holds_[p] == 0) {
+            plane_cache_remove(p);
+            plane_cache_insert(p, as_end);
+        }
+        return p;
+    }
+    p = take_plane();
+    if (p < 0) {
+        ++plane_starved_;
+        return -1;
+    }
+    // KV tracking: the plane gets new content, written for this request.
+    if (kv_sec_on_) [[unlikely]] sec_note_plane(p, req_idx);
+    plane_of_[b] = p;
+    plane_block_[p] = b;
+    plane_holds_[p] = 0;
+    plane_cache_insert(p, as_end);
+    return p;
+}
+
+int32_t BlockManager::restore_checkpoint(int32_t req_idx, int32_t num_tokens) {
+    if (!state_checkpoints_enabled()) return -1;
+    if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return -1;
+    if (num_tokens <= 0 || num_tokens % block_size_ != 0) return -1;
+    auto& entry = req_entries_[req_idx];
+    const int32_t i = num_tokens / block_size_ - 1;  // the block the state was saved at
+    if (i >= static_cast<int32_t>(entry.blocks.size())) return -1;
+    const int32_t b = entry.blocks[i];
+    if (b < 0 || arena_[b].content_hash == 0) return -1;
+    const int32_t p = plane_of_[b];
+    if (p < 0 || plane_tainted_[p]) {
+        ++plane_coverage_misses_;
+        return -1;
+    }
+    if (std::find(entry.plane_blocks.begin(), entry.plane_blocks.end(), b) !=
+        entry.plane_blocks.end())
+        return p;  // this request already holds it
+    // The plane exists, so hold_plane takes it out of the LRU and counts a hold
+    // without allocating one.
+    hold_plane(b, /*must_exist=*/true, req_idx);
+    entry.plane_blocks.push_back(b);
+    return p;
+}
+
+bool BlockManager::release_checkpoint(int32_t req_idx, int32_t num_tokens) {
+    if (!state_checkpoints_enabled()) return false;
+    if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return false;
+    if (num_tokens <= 0 || num_tokens % block_size_ != 0) return false;
+    auto& entry = req_entries_[req_idx];
+    const int32_t i = num_tokens / block_size_ - 1;
+    if (i >= static_cast<int32_t>(entry.blocks.size())) return false;
+    const int32_t b = entry.blocks[i];
+    auto it = std::find(entry.plane_blocks.begin(), entry.plane_blocks.end(), b);
+    if (b < 0 || it == entry.plane_blocks.end()) return false;
+    entry.plane_blocks.erase(it);
+    release_plane(b, /*keep=*/arena_[b].content_hash != 0);
+    return true;
 }
 
 int32_t BlockManager::plane_of(int32_t block_id) const {
@@ -960,7 +1048,8 @@ void BlockManager::release_plane(int32_t block_id, bool keep, bool end) {
 
 bool BlockManager::sync_window_planes(int32_t req_idx, int32_t num_computed, int32_t num_new,
                                       int32_t prompt_tokens) {
-    if (num_planes_ == 0) return true;
+    // State checkpoints: no request holds a plane (checkpoint_block).
+    if (num_planes_ == 0 || plane_kind_ != PlaneKind::kWindow) return true;
     if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return true;
     auto& entry = req_entries_[req_idx];
     const int32_t W = window_tokens_, bs = block_size_;
@@ -1360,6 +1449,9 @@ void BlockManager::enable_host_tier(int32_t num_host_slots, int32_t max_spill_pe
         throw std::invalid_argument("host tier: max_spill_per_step must be > 0");
     if (num_host_slots > 0 && sliding_window_ > 0)
         throw std::invalid_argument("host tier: not supported with sliding_window > 0");
+    if (num_host_slots > 0 && state_checkpoints_enabled())
+        throw std::invalid_argument("host tier: not supported with state checkpoints "
+                                    "(no host path copies a checkpoint yet)");
     if (!host_copies_.empty())
         throw std::logic_error("host tier: copies are pending; take them before re-enabling");
     host_on_ = num_host_slots > 0;

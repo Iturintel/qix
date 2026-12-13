@@ -579,6 +579,16 @@ public:
         std::lock_guard<std::mutex> lk(engine_mu_);
         return block_mgr_.window_planes_enabled();
     }
+    // Either plane kind (window planes or state checkpoints): the plane pool
+    // is on, so its gauges and counters mean something.
+    bool planes_enabled() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return block_mgr_.planes_enabled();
+    }
+    bool state_checkpoints_enabled() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return block_mgr_.state_checkpoints_enabled();
+    }
 
     // Host tier of the prefix cache (BlockManager::enable_host_tier): call once
     // at startup. num_host_slots == 0 keeps it off. Every non-empty batch then

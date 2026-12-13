@@ -963,6 +963,40 @@ class TheStepTrace(unittest.TestCase):
 
 
 
+class TheHostCostPhasesOfM3(unittest.TestCase):
+    """M3: `plan`, `gil_hold` and `d2h`. The C++ bridge records
+    `gil_hold` through `record_gil`; `plan` and `d2h` go through `record` and
+    `record_kinded` at their call sites."""
+
+    def test_recorded_when_on(self):
+        import tnd.step_profile as sp
+        for name in ("plan", "gil_hold", "d2h"):
+            self.assertIn(f"    {name} ", sp.__doc__)
+        p = StepProfile(enabled=True, every=10**9)
+        p.record_gil("launch", 8, 0.02, 3.5)
+        p.record_gil("collect", 8, 0.01, 1.5)
+        p.record("plan", 8, 0.04)
+        p.record_kinded("d2h", 8, 2.0, "all_decode")
+        self.assertEqual(p.phases(), sorted([
+            "d2h", "d2h_all_decode", "gil_hold", "gil_hold_collect",
+            "gil_hold_launch", "gil_hold_wait", "plan"]))
+        self.assertEqual(p.summary("gil_hold")["n"], 2)
+        self.assertAlmostEqual(p.summary("gil_hold")["mean_ms"], 2.5)
+        self.assertAlmostEqual(p.summary("gil_hold_wait")["mean_ms"], 0.015)
+        self.assertAlmostEqual(p.summary("gil_hold_launch")["mean_ms"], 3.5)
+
+    def test_nothing_recorded_when_off(self):
+        p = StepProfile(enabled=False)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            p.record_gil("step", 8, 0.02, 3.5)
+            p.record("plan", 8, 0.04)
+            p.record_kinded("d2h", 8, 2.0, "all_decode")
+            p.flush()
+        self.assertEqual(p.phases(), [])
+        self.assertEqual(out.getvalue(), "")
+
+
 class TracePathPerCopy(unittest.TestCase):
     """4x B300 replicas (2026-11-24): the four copies of one `tnd-serve` launch share one
     environment, so one TND_STEP_TRACE path had them write one file between them."""

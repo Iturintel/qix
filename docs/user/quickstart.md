@@ -33,8 +33,8 @@ On a machine with only the NVIDIA driver, add the prebuilt kernels before the fi
 `python -m tnd.flashinfer_toolchain prebuilt` prints them for your machine):
 
 ```bash
-uv pip install "flashinfer-python==0.6.13" "flashinfer-cubin==0.6.13"
-uv pip install "flashinfer-jit-cache==0.6.13" --no-index \
+uv pip install "flashinfer-python==0.6.17"
+uv pip install "flashinfer-jit-cache==0.6.17" --no-index \
     --find-links https://flashinfer.ai/whl/cu128/flashinfer-jit-cache/
 ```
 

@@ -1642,15 +1642,23 @@ class GenerationModelRunner(BaseModelRunner):
                         _prep(self._graph_runner.buckets)
                         self._graph_prep_done = True
                     _skip_why = self._warm_decode_graphs(_host)
-                if _skip_why is None:
-                    logger.info(
-                        "CUDA graph warmup complete — pre-captured buckets %s "
-                        "(avoids lazy capture corrupting a live request)",
-                        self._graph_runner.buckets,
-                    )
-                log_gpu_memory("after graph capture")
                 _req = list(self._graph_runner.buckets)
                 _got = list(self._graph_runner.captured_buckets)
+                # What is missing and why, from the capture reports (`missing_bucket_reasons`):
+                # a failed capture, a room refusal, the planner's slot cap.
+                _missing = (self._graph_runner.missing_buckets_text()
+                            if len(_got) < len(_req) else "")
+                if _skip_why is None:
+                    # The CAPTURED buckets: the requested list named sizes that never
+                    # recorded as "pre-captured" (gpt-oss-120b, 1x H100, 2026-12-08).
+                    logger.info(
+                        "CUDA graph warmup complete — pre-captured buckets %s%s "
+                        "(avoids lazy capture corrupting a live request)",
+                        tuple(_got),
+                        f" ({len(_got)} of {len(_req)} requested; "
+                        f"{self._graph_runner.missing_buckets_fate()})" if _missing else "",
+                    )
+                log_gpu_memory("after graph capture")
                 if self._decode_graphs_skipped:
                     logger.info("graph family (decode graphs): recorded rows none -- not "
                                 "recorded on purpose (see the line above); decode steps run "
@@ -1659,12 +1667,11 @@ class GenerationModelRunner(BaseModelRunner):
                 else:
                     logger.info("graph family (decode graphs): recorded rows %s%s",
                                 _got or "none",
-                                f"; capture failed {[b for b in _req if b not in _got]} (see the "
-                                f"warnings above)" if len(_got) < len(_req) else "")
+                                f"; not recorded {_missing}" if _missing else "")
                 # A model that names its own decode path (gpt-oss: graphs or eager, window ring)
                 _report = getattr(self.model, "report_decode_graphs", None)
                 if callable(_report):
-                    _report(_req, _got, self._graph_runner.capture_root_error)
+                    _report(_req, _got, _missing or self._graph_runner.capture_root_error)
                 # A model that graphs its own prefill and decode (DeepSeek-V4: every
                 # decode graph, the runner records none for it) captures those HERE,
                 # once the decode warmup has bound its arenas -- never inside a request.
@@ -3584,6 +3591,11 @@ class GenerationModelRunner(BaseModelRunner):
         _tr = bool(STEP_PROFILE.trace_path)
         _tt0 = time.perf_counter() if _tr else 0.0
         with self._forward_lock:
+            # A model that saves state for an out-of-memory retry drops the previous
+            # step's copies before this step can fail (Qwen3.5/3.6-MoE).
+            _begin = getattr(self.model, "begin_served_step", None)
+            if _begin is not None:
+                _begin()
             # Clock starts inside the lock, as in `forward`: lock wait is a
             # caller property, not a per-row cost of this step.
             _prof = STEP_PROFILE.enabled
@@ -4024,7 +4036,8 @@ class GenerationModelRunner(BaseModelRunner):
         hand slots out: `EngineCore.set_request_slots(True)` /
         `_tnd_server.Server.set_request_slots(True)`, before any request."""
         return (callable(getattr(self.model, "bind_request_slots", None))
-                and bool(getattr(self.model, "spec_slots_available", False)))
+                and (bool(getattr(self.model, "spec_slots_available", False))
+                     or bool(getattr(self.model, "keeps_request_state", False))))
 
     def _serves_pairs(self) -> bool:
         """True when every decode row this server runs is two positions: an MTP pair, or a
@@ -4188,7 +4201,20 @@ class GenerationModelRunner(BaseModelRunner):
         Not priced (the static rule decides, as before the price): no chooser
         (``TND_MIXED_ROUTE`` set, or the split is off), tensor or expert parallelism, a model
         that refuses the choice (`mixed_route_free`), a pool too small for the smallest
-        bucket. A failure is logged and leaves the static rule. One shape is left unpriced,
+        bucket. A failure is logged and leaves the static rule.
+
+        The memory budget. A model that counts its own step transient
+        (``step_transient_bytes``: Qwen3.5/3.6-MoE, whose steps gather each row's
+        linear-attention state and run 256 experts' grouped-GEMM workspace) is never asked to
+        run a step that cannot fit: each walk chunk is cut to the rows that fit in free memory
+        (`mixed_route.walk_rows`), and a shape whose larger route needs more than is free is
+        not run (`mixed_route.shape_bytes`, logged with both numbers). A bucket whose walk or
+        every shape cannot fit is not measured and not cached; its steps take the nearest
+        measured bucket, and with none the static rule decides. 1x H100 NVL held to 80 GB, Qwen3.6-35B-A3B,
+        113 rows, 2026-12-08: the walk's first chunk ran out of memory with 12 MiB free and the
+        whole price fell back. A model without the count runs every shape as before.
+
+        One shape is left unpriced,
         and logged with its reason, when it runs out of memory, when the step refuses
         (a deferred refusal or a select fault, drained after each shape so none reaches a
         served step), or when a pair step would capture a verify graph the load did not."""
@@ -4276,6 +4302,17 @@ class GenerationModelRunner(BaseModelRunner):
 
         walked = [0]
         skipped: list = []
+        # (C, P, D, need, free): shapes the model's own count says cannot fit now; never run
+        no_room: list = []
+        step_bytes = getattr(self.model, "step_transient_bytes", None)
+
+        class _NoRoom(Exception):
+            pass
+
+        def free_now() -> int:
+            torch.cuda.synchronize(dev)
+            torch.cuda.empty_cache()
+            return int(torch.cuda.mem_get_info(dev)[0])
         unpriced: list = []         # (C, P, D, why): shapes left to the static rule, not OOM
         # timed calls per route and shape (after one untimed call): the median is kept
         REPS = 3
@@ -4318,6 +4355,15 @@ class GenerationModelRunner(BaseModelRunner):
             # blocks 0 .. c/bs - 1 (`memory_probe.prompt_batch`, as `_walk_context` does)
             while walked[0] < c:
                 n = min(budget, c - walked[0])
+                if step_bytes is not None:
+                    free = free_now()
+                    fit = mr.walk_rows(step_bytes, n, walked[0], free, bs)
+                    if fit <= 0:
+                        raise _NoRoom(
+                            f"the walk to {c} tokens: one {bs}-token chunk from position "
+                            f"{walked[0]} needs {step_bytes(0, [bs], int(walked[0] > 0)) / 2**20:.0f}"
+                            f" MiB, {free / 2**20:.0f} MiB free beside the KV pool")
+                    n = fit
                 b = mp.prompt_batch(n, walked[0], bs, self.max_blocks_per_seq, vocab, 1)
                 prep(b)
                 self._forward_impl(b, params)
@@ -4348,8 +4394,15 @@ class GenerationModelRunner(BaseModelRunner):
                     # from an empty cache, as the probe measured the margin the pool left:
                     # blocks the shapes before cut for other sizes would leave a large shape
                     # short (`_release_for_prompt_step`)
-                    torch.cuda.synchronize(dev)
-                    torch.cuda.empty_cache()
+                    free = free_now()
+                    if step_bytes is not None:
+                        need = mr.shape_bytes(step_bytes, c, p, dd)["need"]
+                        if need > free:
+                            no_room.append((c, p, dd, need, free))
+                            for r in mr.ROUTES:
+                                row_ms[r].append(None)
+                                row_enq[r].append(None)
+                            continue
                     cur[0] = (c, p, dd)
                     prep(b)
                     got = {}
@@ -4393,6 +4446,12 @@ class GenerationModelRunner(BaseModelRunner):
                     enq[r].append(row_enq[r])
                 used.append(row_d)
             torch.cuda.synchronize(dev)
+            mine = sum(1 for x in no_room if x[0] == c)
+            if mine and all(t is None for r in mr.ROUTES for row in ms[r] for t in row):
+                # nothing fitted: raise rather than return, so the startup cache keeps no
+                # empty table for a later start that has the memory
+                raise _NoRoom(f"no shape of the {c}-token bucket ran: {mine} need more than "
+                              f"the free memory beside the KV pool")
             return {"P": P, "D": D, "ms": ms, "enq_ms": enq, "d_used": used,
                     "timing": f"eager_ms median of {REPS}"}
 
@@ -4405,14 +4464,23 @@ class GenerationModelRunner(BaseModelRunner):
                            if sc.lookup("mixed_route_price", keys[c], code=code,
                                         env_names=env_names, device=self.device)[2] is None]
                 if missing:
-                    walk_to(max(missing))
+                    try:
+                        walk_to(max(missing))
+                    except _NoRoom:
+                        pass        # each bucket's own walk below says which ones cannot run
                 for c in C:
                     def measure(c=c):
                         walk_to(c)          # walked above unless another process wrote first
                         return measure_bucket(c)
-                    buckets[c] = sc.measured(
-                        "mixed_route_price", keys[c], measure, code=code, env_names=env_names,
-                        device=self.device, describe=f"ctx {c}")
+                    try:
+                        buckets[c] = sc.measured(
+                            "mixed_route_price", keys[c], measure, code=code,
+                            env_names=env_names, device=self.device, describe=f"ctx {c}")
+                    except _NoRoom as e:
+                        # this bucket is not measured (nothing cached); the others still are,
+                        # and its steps take the nearest measured bucket, as for a bucket the
+                        # pool cannot hold (no bucket at all: the static rule)
+                        logger.warning("mixed route price: ctx %d not measured (%s)", c, e)
         except Exception as e:  # noqa: BLE001 -- the static rule stays
             logger.warning("mixed route price: failed at shape (C, P, D) = %s (%s: %s); the "
                            "static rule decides", cur[0], type(e).__name__, str(e)[:300])
@@ -4441,6 +4509,12 @@ class GenerationModelRunner(BaseModelRunner):
                                f"last shape (C, P, D) = {cur[0]} "
                                f"({type(broken).__name__}: {str(broken)[:200]}); the CUDA "
                                f"context is unusable") from broken
+        if no_room:
+            logger.warning("mixed route price: %d shapes need more than the free memory beside "
+                           "the pool by the model's own count and were not run (the static "
+                           "rule decides them): %s", len(no_room), ", ".join(
+                               f"C{c}/P{p}/D{d} needs {n / 2**20:.0f} MiB, {f / 2**20:.0f} MiB "
+                               f"free" for c, p, d, n, f in no_room))
         if not buckets:
             return
         table = mr.RoutePrice(buckets)
@@ -4589,6 +4663,11 @@ class GenerationModelRunner(BaseModelRunner):
             self._sync_dbg_on = True
         self._steps_seen = getattr(self, "_steps_seen", 0) + 1
         with self._forward_lock:
+            # A model that saves state for an out-of-memory retry drops the previous
+            # step's copies before this step can fail (Qwen3.5/3.6-MoE).
+            _begin = getattr(self.model, "begin_served_step", None)
+            if _begin is not None:
+                _begin()
             # TND_STEP_PROFILE: wall the whole bridge step — validation,
             # dispatch, model forward, sampler and the `.cpu()` materialization
             # — as the C++ ServeLoop experiences it. Lock WAIT is deliberately
@@ -6243,8 +6322,12 @@ class GenerationModelRunner(BaseModelRunner):
                     "tokens": captured_tokens,
                     "finished": finished_gpu,
                 }
+            # M3 `d2h` phase (step_profile.py): one branch on a flag read at import.
+            _d2h_t0 = time.perf_counter() if STEP_PROFILE.enabled else 0.0
             tokens_np = captured_tokens.cpu().numpy()
             fin_np = captured_finished.cpu().numpy().astype(bool, copy=False)
+            if _d2h_t0:
+                self._record_d2h(num_reqs, _d2h_t0)
             if ignore_eos:
                 fin_np = np.zeros_like(fin_np)
             return {
@@ -6316,6 +6399,9 @@ class GenerationModelRunner(BaseModelRunner):
             return _deferred_out((req_ids, req_indices), (next_tokens, finished),
                                  spec_accept, spec_verify_mask)
 
+        # M3 `d2h` phase (step_profile.py): the blocking copies below, logprobs
+        # included. One branch on a flag read at import.
+        _d2h_t0 = time.perf_counter() if STEP_PROFILE.enabled else 0.0
         if spec_accept is not None:
             out = spec_accept_outputs((req_ids, req_indices), (next_tokens, finished),
                                       spec_verify_mask, spec_accept)
@@ -6338,7 +6424,16 @@ class GenerationModelRunner(BaseModelRunner):
             out["logprobs"] = lp_vals.cpu().numpy()
             out["logprob_ranks"] = lp_ranks.cpu().numpy()
 
+        if _d2h_t0:
+            self._record_d2h(num_reqs, _d2h_t0)
         return out
+
+    def _record_d2h(self, rows: int, t0: float) -> None:
+        """Record one step's `d2h` (step_profile.py), plus its step-kind variant
+        when this step's launch split carries one. Called only with the profile on."""
+        _lsp = getattr(self, "_launch_split", None)
+        STEP_PROFILE.record_kinded("d2h", rows, (time.perf_counter() - t0) * 1e3,
+                                   _lsp.kind if _lsp is not None else None)
 
 
 # Backward-compat alias — existing callers (worker.py, tests that patch

@@ -40,6 +40,33 @@ _ROW = struct.Struct("<iihBBB3x16s")
 assert _STEP.size == 64 and _ENTRY.size == 16 and _ROW.size == 32
 VERIFY_EXPLORED = 8                     # StepPlan.flags bit3
 
+# Recordings per planner family: `kMaxSlots` in csrc/core/graph_planner.h (a slot id fits a
+# uint8 and a slot row is 64 x uint16). The binding does not expose it; a test parses the
+# header so the two cannot drift (tests/test_graph_planner_decode_graphs.py). A family asked
+# for more sizes than this records the first 64 its `load_next` hands out and no more.
+GRAPH_PLANNER_MAX_SLOTS = 64
+
+
+def planner_slot_cap(planner=None) -> int:
+    """Recording slots in one planner family: the planner's own ``max_slots`` when the
+    binding has one, else `GRAPH_PLANNER_MAX_SLOTS`."""
+    v = getattr(planner, "max_slots", None) if planner is not None else None
+    try:
+        v = int(v() if callable(v) else v) if v is not None else 0
+    except (TypeError, ValueError):
+        v = 0
+    return v if v > 0 else GRAPH_PLANNER_MAX_SLOTS
+
+
+def planner_recorded_rows(planner, fam) -> list:
+    """The row count of every slot of family ``fam`` that holds a recording."""
+    out = []
+    for s in range(planner_slot_cap(planner)):
+        r = int(planner.slot_rows(fam, s))
+        if r > 0:
+            out.append(r)
+    return out
+
 
 class Entry:
     """One plan entry: what a step part of n rows does in one family."""
@@ -530,7 +557,8 @@ class LoadReport:
     """What one family's load-time captures did: ``recorded`` [(rows, bytes)],
     ``refused`` [(rows, need bytes, room bytes)], ``failed`` [(rows, error)]."""
 
-    __slots__ = ("name", "recorded", "refused", "failed", "poisoned", "left_open", "note")
+    __slots__ = ("name", "recorded", "refused", "failed", "poisoned", "left_open", "note",
+                 "capped", "cap")
 
     def __init__(self, name: str):
         self.name = name
@@ -542,6 +570,10 @@ class LoadReport:
         # serving (`GraphPlanner.kWhy*`)
         self.left_open: list = []
         self.note = ""
+        # [rows]: sizes never handed out because every recording slot of the family was
+        # taken (`planner_slot_cap`, ``cap``); before 2026-12-08 they were dropped silently
+        self.capped: list = []
+        self.cap = 0
 
     def line(self, fam=None) -> str:
         gib = 2.0 ** 30
@@ -558,6 +590,9 @@ class LoadReport:
                 for r, n, m in sorted(self.refused))
         if self.failed:
             out += "; capture failed " + ", ".join(f"{r} ({e})" for r, e in self.failed)
+        if self.capped:
+            out += (f"; not recorded {sorted(self.capped)} (planner slot cap {self.cap}: "
+                    f"every recording slot of the family is taken)")
         if self.left_open:
             parts = []
             for r, why, sf, bf in sorted(self.left_open):
@@ -602,6 +637,29 @@ def note_recorded(rep: LoadReport, rows: int, nbytes: int) -> None:
     """Add one recorded size to ``rep`` and its bytes to `NEED`."""
     NEED.setdefault(rep.name, {})[int(rows)] = int(nbytes)
     rep.recorded.append((int(rows), int(nbytes)))
+
+
+def note_capped(rep: LoadReport, planner, fam, order) -> None:
+    """Add to ``rep.capped`` the wanted sizes the loop never reached because the family's
+    recording slots ran out (`GraphPlanner::load_next` then hands out nothing and says
+    nothing). A size is counted only when it is neither recorded (now or by an earlier load
+    of the family), refused, failed nor left open, and every slot holds a recording."""
+    if rep.poisoned:
+        return
+    try:
+        held = planner_recorded_rows(planner, fam)
+    except Exception:  # noqa: BLE001 -- a planner without slot_rows: nothing to report
+        return
+    cap = planner_slot_cap(planner)
+    if len(held) < cap:
+        return
+    done = ({int(r) for r, _ in rep.recorded} | {int(w[0]) for w in rep.refused}
+            | {int(r) for r, _ in rep.failed} | {int(w[0]) for w in rep.left_open}
+            | set(held))
+    rest = sorted({int(r) for r, _ in order} - done)
+    if rest:
+        rep.capped = rest
+        rep.cap = cap
 
 
 def capture_at_load(host, fam, name: str, executor, wants, room=None, log=None,
@@ -749,6 +807,7 @@ def capture_at_load(host, fam, name: str, executor, wants, room=None, log=None,
                 reuse.add(rr)
                 planner.want(fam, rr, 1)
     planner.set_kv_bytes(-1)
+    note_capped(rep, planner, fam, order)
     _say(log, rep, rep.line(fam))
     return rep
 
@@ -885,6 +944,7 @@ def _capture_agreed(host, group, fam, executor, order, room, log, rule, reach_fr
             break
     if lead:
         planner.set_kv_bytes(-1)
+        note_capped(rep, planner, fam, order)
     _say(log, rep, rep.line(fam))
     return rep
 
@@ -919,7 +979,7 @@ def _peak_line(planner, fam, executor, rows, log):
 def _say(log, rep: LoadReport, line: str) -> None:
     log = log or logger
     # a size the worth rule left open is a decision, not a fault: info
-    bad = rep.failed or rep.refused or (not rep.recorded and not rep.left_open)
+    bad = rep.failed or rep.refused or rep.capped or (not rep.recorded and not rep.left_open)
     (log.warning if bad else log.info)("%s", line)
 
 

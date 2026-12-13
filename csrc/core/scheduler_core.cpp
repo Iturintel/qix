@@ -1327,6 +1327,9 @@ double SchedulerCore::stay_rounds_in_force_() const {
   // Qwen3 at 32k), so no waiting request became due inside a benchmark
   // window (plan section 14.1). The fair share bound below replaces it.
   // With window planes (V4) it stays the default: fair_share_in_force_().
+  // window_planes_enabled(), not planes_enabled(): the V4 session shapes
+  // measured above are window planes. A state-checkpoint pool (Qwen3.6)
+  // takes the fair share path; whether it should not is UNMEASURED.
   if (fair_active_() && stay_wait_factor_ <= 0.0 &&
       (fair_share_off_() || block_mgr_.window_planes_enabled()) && fair_session_turns_ema_ > 0.0)
     return fair_session_turns_ema_;
@@ -1372,7 +1375,9 @@ bool SchedulerCore::fair_share_in_force_() const {
   // tokens, a whole-session hand-over is what the plan's section 5 measured
   // best, and the replay of section 14.4 costs 10-23 hit points on the V4
   // shapes (lockstep128 96.2 -> 80.3, coding_j8 99.8 -> 76.7). The bound of L
-  // rounds stays there, unchanged.
+  // rounds stays there, unchanged. window_planes_enabled(), not
+  // planes_enabled(): those numbers are V4 window planes; a state-checkpoint
+  // pool (Qwen3.6) is not excluded, and that choice is UNMEASURED.
   return fair_active_() && !fair_share_off_() && fair_finish_gap_ema_ >= 0.0 &&
          stay_wait_factor_ <= 0.0 && stay_rounds_in_force_() <= 0.0 &&
          !block_mgr_.window_planes_enabled();
@@ -2796,6 +2801,9 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
           // stored (the hit's last block has its plane), so a hit stays exact;
           // otherwise recompute from an earlier block boundary.
           // (resume_advance also takes a plane on the host tier.)
+          // State checkpoints (a hybrid model's linear-attention state, the
+          // other plane kind): the same cut, to the last block that has its
+          // checkpoint, so Python never decides where a hit lands.
           advance = block_mgr_.resume_advance(
               req.block_hash_lo.data(), req.block_hash_hi.data(),
               static_cast<int32_t>(req.block_hash_lo.size()), advance);
@@ -2806,8 +2814,9 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
           req.num_computed_tokens = advance;
         }
       } else if (req.num_computed_tokens > 0 &&
-                 block_mgr_.window_planes_enabled()) {
-        // Window planes: this request was fast-forwarded at an earlier step
+                 block_mgr_.planes_enabled()) {
+        // Window planes or state checkpoints (either plane kind): this
+        // request was fast-forwarded at an earlier step
         // that then did not admit it (no budget, or allocate_slots ran short).
         // It holds its hit blocks but not their planes, so another request may
         // have taken the plane its hit ends at since. Start where a plane

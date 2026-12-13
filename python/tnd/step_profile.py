@@ -80,6 +80,37 @@ WHAT IT MEASURES. Call sites record (phase, rows, ms) triples:
     tp_publish       TpPublishingForward.__call__ on TP rank 0: the TCP
                      publish round to follower ranks before the forward runs
                      (rows = sequences in the step).
+
+    M3: three host costs per step that no phase above isolated.
+    plan             FlashInferDecodeRunner.prepare, entry to return: the CSR
+                     build plus FlashInfer's ``wrapper.plan()`` for one decode
+                     step (rows = sequences). Host wall. A plan that reads a
+                     device tensor back (the paths without ``seq_lens_cpu``)
+                     shows the wait for the stream inside it.
+    gil_hold         the C++ forward bridge (csrc/server/forward_bridge.cpp)
+                     holding the GIL: from the moment ``gil_scoped_acquire``
+                     returns to the moment the bridge is about to release it.
+                     It contains the Python callback, so it is
+                     ``bridge_step`` / ``bridge_launch`` / the collect callback
+                     plus the bridge's own dict filling and output parsing.
+                     ``gil_hold_step``, ``gil_hold_launch`` and
+                     ``gil_hold_collect`` split it by bridge site.
+                     ``gil_hold_wait`` is the time ``gil_scoped_acquire`` itself
+                     took: how long the driver thread waited for another
+                     thread to drop the GIL. Rows: the step's sequences (the
+                     collect: the rows it returned). Recorded by
+                     `record_gil`, called from C++ only when
+                     TND_STEP_PROFILE=1 (read once when the library loads).
+    d2h              the blocking device-to-host copies at the end of
+                     ``GenerationModelRunner._forward_impl``: the sampled
+                     tokens and the finished mask (``.cpu()``), and the top-k
+                     logprobs when a request asked for them (rows = sequences).
+                     A ``.cpu()`` waits for the stream, so d2h holds the wait
+                     for the step's device work, not only the copy of a few
+                     hundred bytes. Also recorded per step kind
+                     (``d2h_<kind>``) when the launch split knows it. The
+                     deferred path (``materialize=False``) copies in its caller
+                     and records nothing here.
     graph_replay_gpu device time of one decode CUDA-graph replay
                      (python/tnd/cuda_graph.py), bracketed by CUDA events and
                      read one step later so the mark costs no sync. Rows =
@@ -757,6 +788,17 @@ class StepProfile:
         self.record(phase, rows, ms)
         if kind:
             self.record(f"{phase}_{kind}", rows, ms)
+
+    def record_gil(self, site: str, rows: int, wait_ms: float, hold_ms: float) -> None:
+        """One GIL acquisition by the C++ forward bridge (``site`` is ``step``,
+        ``launch`` or ``collect``): ``gil_hold`` and ``gil_hold_<site>`` get
+        ``hold_ms``, ``gil_hold_wait`` gets ``wait_ms``. One Python call per
+        acquisition, so the bridge pays one call, not three."""
+        if not self.enabled:
+            return
+        self.record("gil_hold", rows, hold_ms)
+        self.record("gil_hold_" + site, rows, hold_ms)
+        self.record("gil_hold_wait", rows, wait_ms)
 
     def begin_launch(self, rows: int, kind: str | None = None) -> LaunchSplit | None:
         """A `LaunchSplit` for one ``forward_launch``, or None when off."""

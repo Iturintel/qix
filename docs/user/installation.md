@@ -1,6 +1,6 @@
 # Installation
 
-Every way to get qix (qix) onto a machine. Each one needs an NVIDIA GPU and its driver; FlashInfer's kernels need
+Every way to get qix onto a machine. Each one needs an NVIDIA GPU and its driver; FlashInfer's kernels need
 a CUDA toolkit with nvcc, or FlashInfer's prebuilt kernels (the "Machine" row under [Install the wheel](#install-the-wheel)).
 
 | Channel | What you run | What you get | Page |
@@ -13,7 +13,7 @@ a CUDA toolkit with nvcc, or FlashInfer's prebuilt kernels (the "Machine" row un
 | Cloud images and recipes | a VM image, or a recipe per cloud | a GPU VM with qix installed. Both run the container image, so they wait for it | [cloud-images.md](cloud-images.md), [cloud-recipes.md](cloud-recipes.md) |
 | Build from source | CMake, or `pip install .` | a build you can change, or one against another `torch` | [build-from-source.md](build-from-source.md) |
 
-What is published today: the wheel on PyPI (`iturai-qix` 0.1.0 and 0.1.2, for Python 3.10 and 3.12) and the
+What is published today: the wheel on PyPI (`iturai-qix` 0.1.0, 0.1.2 and 0.1.3, for Python 3.10 and 3.12; 0.1.3 is the newest) and the
 install script. The Linux packages and the container image are not published yet, and Kubernetes, the cloud images
 and the cloud recipes all run that image. Each of their pages says so at the top.
 
@@ -99,8 +99,8 @@ What the wheel needs and brings:
 
 | | |
 |---|---|
-| Machine | Linux on x86_64 with glibc 2.28 or newer (the wheel's tag is `manylinux_2_28_x86_64`), an NVIDIA GPU, its driver, a C and C++ compiler and the Python headers (Triton builds a small C launcher with them; FlashInfer compiles C++). A CUDA toolkit with `nvcc`, or FlashInfer's prebuilt kernels: `flashinfer-jit-cache` at the installed `flashinfer-python` version, from https://flashinfer.ai/whl/cu128 (the Linux packages install it; see [Serving with the driver only](#serving-with-the-driver-only)). The wheel keeps `flashinfer-python` below 0.6.18, the newest release with prebuilt cu128 kernels (0.6.17 on 2026-12-03), so pip installs 0.6.17. On a machine without nvcc, add the kernels: `uv pip install "flashinfer-jit-cache==0.6.17" --index-url https://flashinfer.ai/whl/cu128`. FlashInfer 0.7 is not supported yet: PyPI `iturai-qix` 0.1.2 has the cap, but 0.1.0 has none and installs 0.7, so with 0.1.0 pin `"flashinfer-python>=0.6.13,<0.6.18"` beside it, or install 0.1.2 |
-| Python | 3.10 or 3.12: the PyPI releases (0.1.0, 0.1.2) have one wheel file for each. 3.11 and 3.13 wheels come with the next release. Not 3.14: `torch` 2.8.0 has no 3.14 wheel |
+| Machine | Linux on x86_64 with glibc 2.28 or newer (the wheel's tag is `manylinux_2_28_x86_64`), an NVIDIA GPU, its driver, a C and C++ compiler and the Python headers (Triton builds a small C launcher with them; FlashInfer compiles C++). A CUDA toolkit with `nvcc`, or FlashInfer's prebuilt kernels: `flashinfer-jit-cache` at the installed `flashinfer-python` version, from https://flashinfer.ai/whl/cu128 (the Linux packages install it; see [Serving with the driver only](#serving-with-the-driver-only)). The wheel keeps `flashinfer-python` below 0.6.18, the newest release with prebuilt cu128 kernels (0.6.17 on 2026-12-03), so pip installs 0.6.17. On a machine without nvcc, add the kernels: `uv pip install "flashinfer-jit-cache==0.6.17" --no-index --find-links https://flashinfer.ai/whl/cu128/flashinfer-jit-cache/`. FlashInfer 0.7 is not supported yet: PyPI `iturai-qix` 0.1.2 and 0.1.3 have the cap, but 0.1.0 has none and installs 0.7, so with 0.1.0 pin `"flashinfer-python>=0.6.13,<0.6.18"` beside it, or install 0.1.3 |
+| Python | 3.10 or 3.12: the PyPI releases (0.1.0, 0.1.2, 0.1.3) have one wheel file for each. 3.11 and 3.13 wheels come with the next release. Not 3.14: `torch` 2.8.0 has no 3.14 wheel |
 | `torch` | `2.8.0`, installed with the wheel. The CUDA library in the wheel loads only against the `torch` release it was built with |
 | Other packages installed with it | `flashinfer-python`, `transformers`, `huggingface_hub`, `safetensors`, `numpy` |
 | GPUs it has code for | compute capability 8.0, 8.9, 9.0, 10.0 and 10.3: A100, L40S, H100 and H200, B200, B300 |
@@ -135,15 +135,19 @@ packages:
 | `flashinfer-jit-cache` | The compiled kernels, one build per CUDA version (`+cu128`, `+cu129`, `+cu130`). Version 0.6.13+cu128 holds 562: batch decode and prefill for head sizes 64, 128 and 256 with fp16, bf16 and fp8 KV cache, MLA, sampling, norm, rope, the MoE and GEMM families | FlashInfer's own index, `https://flashinfer.ai/whl/cu<NNN>/`. Not on PyPI, so the wheel cannot depend on it |
 | `flashinfer-cubin` | Precompiled TensorRT-LLM kernel files. Without it FlashInfer downloads them at first use, which needs network, not a compiler | PyPI. 0.6.13 is its newest release |
 
-With the wheel's `torch` 2.8.0 (CUDA 12.8), install both into the same environment:
+The wheel installs `flashinfer-python` 0.6.17. With its `torch` 2.8.0 (CUDA 12.8), add the kernels of the same
+version to the same environment:
 
 ```bash
-uv pip install "flashinfer-python==0.6.13" "flashinfer-cubin==0.6.13"
-uv pip install "flashinfer-jit-cache==0.6.13" --no-index \
+uv pip install "flashinfer-python==0.6.17"
+uv pip install "flashinfer-jit-cache==0.6.17" --no-index \
     --find-links https://flashinfer.ai/whl/cu128/flashinfer-jit-cache/
 ```
 
-In a venv made with `python -m venv`, write `pip install` for `uv pip install`.
+In a venv made with `python -m venv`, write `pip install` for `uv pip install`. `flashinfer-cubin` is left out:
+its newest release is 0.6.13, FlashInfer refuses a cubin of another version, and without it FlashInfer downloads
+those files at first use. On two B200s with release 0.1.3 (2026-12-10) the second line cut a first start from
+107 s to 83 s and FlashInfer compiled nothing; that machine also had `nvcc`.
 
 `flashinfer-jit-cache` must carry the same version as `flashinfer-python`; FlashInfer refuses to
 start otherwise. On a B300 (compute capability 10.3) take the `cu129` index instead: its build has
@@ -183,8 +187,9 @@ Other run-time compilers on the serving path:
   It needs no toolkit. The NVRTC that `torch` 2.8.0 installs is from CUDA 12.8 and does not know the B300
   (`sm_103`), and `torch` pins it exactly, so the wheel cannot require a newer one. On a B300, a model that
   calls one of these ops (`exp2`, `erfc`, `lgamma`, `prod`, `special.*`) stops. `qix-doctor` warns
-  about it (the `NVRTC` row), and `qix-doctor --fix` installs one that knows the B300. By hand:
-  `pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps`.
+  about it (the `NVRTC` row), and `qix-doctor --fix` installs one that knows the B300. Both come with the
+  release after 0.1.3: the `qix-doctor` of 0.1.3 has no `NVRTC` row and no `--fix`, and passes a B300 that has
+  the fault. By hand, on any release: `pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps`.
 
 Not verified: no GPU machine without a CUDA toolkit has served from the wheel yet. The kernel list
 above was read from the `flashinfer-jit-cache` 0.6.13+cu128 wheel's file list, and the start-up
@@ -198,7 +203,7 @@ the real `flashinfer-python` 0.6.13 `JitSpec` on a CPU machine, not on a GPU.
 | OS | Linux, x86_64 | The packaged build targets Linux on x86_64. No file in the open tree checks the platform. |
 | CMake | 3.22.1 or newer for the CMake build; 3.24 or newer and below 4 for `pip install .` | `CMakeLists.txt:1` (`cmake_minimum_required`); `pyproject.toml:9` |
 | C++ compiler | C++17 | `CMakeLists.txt:4` (`CMAKE_CXX_STANDARD 17`) |
-| Python | 3.10 or newer | `pyproject.toml` (`requires-python = ">=3.10"`). No file in the open tree sets an upper bound. The next release builds wheels for 3.10 to 3.13 (the `classifiers` in `pyproject.toml`); the published 0.1.0 and 0.1.2 have 3.10 and 3.12 only; a source build on a newer Python needs a `torch` that supports it. |
+| Python | 3.10 or newer | `pyproject.toml` (`requires-python = ">=3.10"`). No file in the open tree sets an upper bound. The next release builds wheels for 3.10 to 3.13 (the `classifiers` in `pyproject.toml`); the published 0.1.0, 0.1.2 and 0.1.3 have 3.10 and 3.12 only; a source build on a newer Python needs a `torch` that supports it. |
 | Rust (`cargo`) | any recent stable toolchain | `CMakeLists.txt` builds tokenizers-cpp, which compiles its Rust code with `cargo`. Needed for a build from source only; the wheel carries the built library. |
 | pybind11 | any version CMake finds through `python -m pybind11 --cmakedir`; 2.12 or newer for `pip install .` | `CMakeLists.txt:1495-1509`; `pyproject.toml:11`. Without it the Python bindings and the HTTP server are not built. |
 | CUDA toolkit | optional; see below | `CMakeLists.txt:81-121` |
@@ -337,5 +342,5 @@ finds. `qix-doctor --model <id>` also says whether the checkpoint fits the GPUs.
 | A second server on the same host stops at start on a port bind | both servers count their internal ports from the same `MASTER_PORT` ([trusted-network.md](trusted-network.md)) | give each server its own `--port` and its own `MASTER_PORT` |
 | The server stops with an out-of-memory error while it loads | the weights and the KV pool do not fit this GPU | use a GPU with more memory, or more GPUs; `qix-serve --dry-run` prints the plan first |
 | On a B300 the server stops at start-up with `ptxas fatal : Value 'sm_103a' is not defined for option 'gpu-name'` | release 0.1.0 does not install an assembler that knows the B300 | upgrade to 0.1.2 or newer (`pip install -U iturai-qix`), or add the package by hand: `pip install "nvidia-cuda-nvcc-cu12==12.9.*"` |
-| On a B300 the server stops with an NVRTC error (`NVRTC_ERROR_INVALID_OPTION`, `invalid value for --gpu-architecture`), or `qix-doctor` warns on its `NVRTC` row | `torch` 2.8.0 installs NVRTC 12.8, which does not know the B300 | `qix-doctor --fix`, or `pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps`; then start the server again |
+| On a B300 the server stops with an NVRTC error (`NVRTC_ERROR_INVALID_OPTION`, `invalid value for --gpu-architecture`), or `qix-doctor` warns on its `NVRTC` row | `torch` 2.8.0 installs NVRTC 12.8, which does not know the B300 | `pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps`, then start the server again. `qix-doctor --fix` does the same from the release after 0.1.3 |
 | The first start takes minutes | the server loads the weights and records CUDA graphs before it listens | wait for the `TND server listening` line ([quickstart.md](quickstart.md)) |
