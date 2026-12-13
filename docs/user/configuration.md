@@ -168,6 +168,11 @@ Rules are tried in order, and the first whose `when` holds decides
 | `env` | environment variables the rule sets for the rank |
 | `decisions` | more `key = value -- reason` lines to log |
 
+Set `TND_AUTOCONFIG_REPORT_FILE` to export the resolved auto-config report as JSON.
+A single process writes to the configured path. Multi-rank launches use the launcher's
+unique slot, so `report.json` becomes `report.rank0.json`, `report.rank1.json`, and so on.
+Each file is replaced atomically. A failed export logs a warning and serving continues.
+
 A profile may also carry `refuse_without_gpu` (the text used when no GPU is visible), `notes`
 (log lines with their own `when`), and `extra_checkpoint_quant`.
 

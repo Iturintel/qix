@@ -6,7 +6,10 @@ operator, the DEB launcher, a systemd unit, or `tnd-serve` for a rank it started
 start-up, `log_report` writes:
 
 - one `auto-config: override ...` line per variable or flag in force that auto-config did not choose;
-- one `auto-config: resolved {json}` line with the final settings and where each came from.
+- one `auto-config: resolved {json}` line with the final settings and where each came from;
+- when `TND_AUTOCONFIG_REPORT_FILE` (or `log_report`'s `report_path` argument) names a path, the
+  same resolved object as standalone JSON at that path, for tools that read a file instead of
+  scraping the log.
 
 A benchmark contract reads those lines and asserts the choices instead of pinning them. This module
 never refuses a launch, never changes a value and never raises. It imports no torch.
@@ -24,7 +27,10 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
+import tempfile
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 logger = logging.getLogger(__name__)
@@ -33,6 +39,10 @@ logger = logging.getLogger(__name__)
 #: thread and allocator variables that change speed.
 _SNAPSHOT_PATTERN = re.compile(r"^(TND_|FLASHINFER_|CUTE_DSL_|NCCL_)")
 _SNAPSHOT_EXTRA = frozenset({"PYTORCH_CUDA_ALLOC_CONF", "OMP_NUM_THREADS", "MKL_NUM_THREADS"})
+
+#: Where `log_report` writes the resolved object as standalone JSON when set. Report plumbing:
+#: it changes no setting, so it is `PLACEMENT`, never an override.
+REPORT_FILE_ENV = "TND_AUTOCONFIG_REPORT_FILE"
 
 #: Variables that place or connect a process, not tune it. They are reported under `placement`,
 #: never as overrides. `TND_NODE_ROUTER_COPY_PIDS` is the one name `launch.cpp` sets that the
@@ -49,10 +59,12 @@ PLACEMENT = frozenset({
     "TND_PLUGIN_CONFIG",
     # `rank_commands` / `exec_single`: which layout the process serves in, how many processes
     # share its router, and the GPU family the launcher probed (`tnd.layout_config`).
-    "TND_SERVE_LAYOUT", "TND_SERVE_RANKS", "TND_SERVE_GPU_FAMILY",
+    "TND_SERVE_LAYOUT", "TND_SERVE_RANKS", "TND_SERVE_SLOT", "TND_SERVE_GPU_FAMILY",
     # Adds each reason's evidence to the auto-config lines and changes no setting
     # (`tnd.layout_config.EVIDENCE_ENV`).
     "TND_AUTOCONFIG_EVIDENCE",
+    # Where `log_report` exports the resolved object as JSON; changes no setting.
+    "TND_AUTOCONFIG_REPORT_FILE",
 })
 
 #: Flags that say what to serve and where, never how fast. Not overrides.
@@ -162,9 +174,9 @@ def _jsonable(v: Any) -> Any:
     return str(v)
 
 
-def resolved_line(args: Any, env: Mapping[str, str], ovr: list[tuple[str, Optional[str], str]],
-                  resolved: Optional[Mapping[str, Any]] = None) -> str:
-    """``auto-config: resolved {json}`` with keys sorted and no spaces.
+def resolved_object(args: Any, env: Mapping[str, str], ovr: list[tuple[str, Optional[str], str]],
+                    resolved: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    """The machine-readable record of what the engine runs with.
 
     The object holds ``schema`` (1), ``settings`` (each ``{"value", "source"}``), ``overrides``
     (each ``{"name", "value", "kind"}``) and ``placement`` (the `PLACEMENT` variables of ``env``).
@@ -182,13 +194,21 @@ def resolved_line(args: Any, env: Mapping[str, str], ovr: list[tuple[str, Option
     for name in _ENV_SETTINGS:
         settings[name] = {"value": _jsonable(env.get(name)),
                           "source": "operator" if name in forced else "auto"}
-    obj = {
+    return {
         "schema": 1,
         "settings": settings,
         "overrides": [{"name": n, "value": _jsonable(v), "kind": k} for n, v, k in ovr],
         "placement": {k: str(env[k]) for k in sorted(PLACEMENT) if k in env},
     }
-    return "auto-config: resolved " + json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def resolved_line(args: Any, env: Mapping[str, str], ovr: list[tuple[str, Optional[str], str]],
+                  resolved: Optional[Mapping[str, Any]] = None) -> str:
+    """``auto-config: resolved {json}`` with keys sorted and no spaces.
+
+    The payload is `resolved_object`; see there for the object's shape and sources."""
+    return "auto-config: resolved " + json.dumps(
+        resolved_object(args, env, ovr, resolved), sort_keys=True, separators=(",", ":"))
 
 
 def override_line(name: str, value: Optional[str], kind: str) -> str:
@@ -200,14 +220,58 @@ def override_line(name: str, value: Optional[str], kind: str) -> str:
 
 
 def log_report(args: Any, env: Mapping[str, str], snap: Optional[Mapping[str, str]],
-               argv: Optional[Iterable[str]], resolved: Optional[Mapping[str, Any]] = None) -> None:
-    """Log the override lines, then the resolved line. ``snap`` None (no `main()` ran) reports
+               argv: Optional[Iterable[str]], resolved: Optional[Mapping[str, Any]] = None,
+               report_path: Optional[str] = None) -> None:
+    """Log the override lines, then the resolved line, and, when a path is set, write the same
+    resolved object to it as standalone JSON. Multi-rank launches insert the launcher slot
+    before the file extension, and each export replaces its destination atomically.
+
+    The path is ``report_path`` when given, else `TND_AUTOCONFIG_REPORT_FILE` from ``env`` (the
+    module never reads the process environment itself). ``snap`` None (no `main()` ran) reports
     no environment overrides; ``argv`` None reports no flag overrides. A failure logs one warning
     and returns."""
     try:
         ovr = overrides(snap or {}, list(argv or ()))
         for name, value, kind in ovr:
             logger.info("%s", override_line(name, value, kind))
-        logger.info("%s", resolved_line(args, env, ovr, resolved))
+        obj = resolved_object(args, env, ovr, resolved)
+        logger.info("%s", "auto-config: resolved " + json.dumps(
+            obj, sort_keys=True, separators=(",", ":")))
     except Exception as exc:  # the report must never stop a launch
         logger.warning("auto-config: resolved report not written: %s: %s", type(exc).__name__, exc)
+        return
+    path = report_path or str(env.get(REPORT_FILE_ENV, "") or "")
+    if not path:
+        return
+    try:
+        destination = Path(path)
+        ranks = int(env.get("TND_SERVE_RANKS", "1"))
+        if ranks > 1:
+            # A launch slot is unique even when EP rank numbers repeat across groups.
+            slot = int(env.get("TND_SERVE_SLOT", ""))
+            if not 0 <= slot < ranks:
+                raise ValueError("TND_SERVE_SLOT is outside the launched rank range")
+            destination = destination.with_name(
+                f"{destination.stem}.rank{slot}{destination.suffix}")
+        _write_report_file(destination, obj)
+    except Exception as exc:  # a failed export must never stop a launch either
+        logger.warning("auto-config: report file %s not written: %s: %s",
+                       path, type(exc).__name__, exc)
+
+
+def _write_report_file(destination: Path, obj: Mapping[str, Any]) -> None:
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=destination.parent,
+            prefix=f".{destination.name}.", delete=False,
+        ) as fh:
+            temp = Path(fh.name)
+            json.dump(obj, fh, sort_keys=True, indent=1)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temp, destination)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
