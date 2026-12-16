@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://pypi.org/project/iturai-qix/"><img alt="PyPI" src="https://img.shields.io/pypi/v/iturai-qix?label=pypi"></a>
-  <a href="https://pypi.org/project/iturai-qix/#files"><img alt="Python 3.10 | 3.12" src="https://img.shields.io/badge/python-3.10%20%7C%203.12-blue"></a>
+  <a href="https://pypi.org/project/iturai-qix/#files"><img alt="Python 3.10 to 3.13" src="https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue"></a>
   <a href="https://pypistats.org/packages/iturai-qix"><img alt="downloads" src="https://img.shields.io/pypi/dm/iturai-qix"></a>
   <a href="https://github.com/Iturintel/qix/releases"><img alt="release" src="https://img.shields.io/github/v/release/Iturintel/qix"></a>
   <a href="https://github.com/Iturintel/qix/blob/main/LICENSE"><img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
@@ -64,7 +64,7 @@ You need:
 - a CUDA toolkit with `nvcc`, or FlashInfer's prebuilt kernels (see installation.md). Without one of them a model that
   uses FlashInfer refuses to start, because FlashInfer would have to compile its attention kernels. With only the driver, install the prebuilt
   kernels: [docs/user/installation.md](docs/user/installation.md#serving-with-the-driver-only);
-- Python 3.10 or 3.12, the versions PyPI has wheels for. Wheels for 3.11 and 3.13 come with the next release.
+- Python 3.10, 3.11, 3.12 or 3.13, the versions PyPI has wheels for (release 0.1.3).
 
 ```bash
 uv venv --python 3.12 && source .venv/bin/activate
@@ -78,12 +78,25 @@ the wheel and its dependencies into a cached environment, then runs the server:
 uvx --python 3.12 --from iturai-qix qix-serve --model Qwen/Qwen2.5-7B-Instruct
 ```
 
-`--python` takes 3.10 or 3.12.
+`--python` takes 3.10, 3.11, 3.12 or 3.13.
 
 On Linux x86_64, one command installs qix with its own `uv` and Python 3.12, and can add a systemd service:
 `curl -fsSL https://raw.githubusercontent.com/Iturintel/qix/main/deploy/install/install.sh | sh`
-([docs/user/install-script.md](https://github.com/Iturintel/qix/blob/main/docs/user/install-script.md)). The container image and the Linux packages are not
-published yet.
+([docs/user/install-script.md](https://github.com/Iturintel/qix/blob/main/docs/user/install-script.md)).
+
+Other ways to install release 0.1.3, each run on an NVIDIA L4 on 2026-12-16:
+
+- the container image: `docker run --gpus all -p 127.0.0.1:8000:8000 -v qix:/cache ghcr.io/iturintel/qix:0.1.3-cu12 <model>`
+  ([docs/user/container.md](https://github.com/Iturintel/qix/blob/main/docs/user/container.md));
+- `.deb` and `.rpm` packages on the [v0.1.3 release](https://github.com/Iturintel/qix/releases/tag/v0.1.3)
+  ([docs/user/linux-packages.md](https://github.com/Iturintel/qix/blob/main/docs/user/linux-packages.md));
+- Kubernetes, with the Helm chart or one manifest
+  ([docs/user/kubernetes.md](https://github.com/Iturintel/qix/blob/main/docs/user/kubernetes.md));
+- a Google Cloud VM image, family `qix` in project `iturai-qix-images`
+  ([docs/user/cloud-images.md](https://github.com/Iturintel/qix/blob/main/docs/user/cloud-images.md)).
+
+A plain `pip install` or `uvx` start compiles FlashInfer's kernels on first use, so it needs `g++`, not only `gcc`. With
+`gcc` alone the start stops with `cannot execute 'cc1plus'`.
 
 The wheel installs `qix-serve` and pulls the exact `torch` release it was built against. To build from source
 instead, see [docs/user/build-from-source.md](https://github.com/Iturintel/qix/blob/main/docs/user/build-from-source.md). The full install guide, with a
