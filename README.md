@@ -55,52 +55,225 @@ More runs, and the two scripts to measure your own server: [benchmarks/](https:/
 
 ## Install
 
-You need:
-- Linux on x86_64;
-- an NVIDIA GPU and its driver;
-- a C and C++ compiler and the Python headers (`apt-get install g++ python3-dev` on Debian and Ubuntu; `g++`
-  brings `gcc` with it). Triton builds a small C launcher with them at first use, and FlashInfer compiles C++: with
-  `gcc` alone it stops with a `cc1plus` error;
-- a CUDA toolkit with `nvcc`, or FlashInfer's prebuilt kernels (see installation.md). Without one of them a model that
-  uses FlashInfer refuses to start, because FlashInfer would have to compile its attention kernels. With only the driver, install the prebuilt
-  kernels: [docs/user/installation.md](docs/user/installation.md#serving-with-the-driver-only);
-- Python 3.10, 3.11, 3.12 or 3.13, the versions PyPI has wheels for (release 0.1.3).
+Pick a way to run qix and open it. Each block can be copied and run as it is. Each one serves
+`Qwen/Qwen2.5-7B-Instruct` on port 8000; swap in any [supported model](#models-and-gpus). The **Needs** line lists what
+the machine must have before you start. Every channel needs Linux on x86_64 and an NVIDIA GPU from Ampere (A100, A10)
+onward. When the server is up, test it with the request in the [Quickstart](#quickstart).
+
+Each channel marked *ran* started release 0.1.3 and answered a request on an NVIDIA L4 on 2026-12-16.
+
+<details>
+<summary><b>Docker</b>: one command, everything in the image (<i>ran</i>)</summary>
+
+**Needs:** Docker, the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
+and NVIDIA driver 575 or later. The image is about 10 GB; Python, PyTorch, CUDA, the compilers and FlashInfer's
+kernels are inside it.
+
+```bash
+docker run --gpus all -p 127.0.0.1:8000:8000 -v qix:/cache \
+  ghcr.io/iturintel/qix:0.1.3-cu12 Qwen/Qwen2.5-7B-Instruct
+```
+
+The volume `qix` keeps the model and the tuned kernels, so the second start is faster. For a gated model add
+`-e HF_TOKEN=<token>`. Docker Compose, settings and upgrades: [docs/user/container.md](https://github.com/Iturintel/qix/blob/main/docs/user/container.md).
+</details>
+
+<details>
+<summary><b>Kubernetes with Helm</b> (<i>ran</i>)</summary>
+
+**Needs:** a cluster with a GPU node and the
+[NVIDIA device plugin](https://github.com/NVIDIA/k8s-device-plugin) (or the GPU Operator), so that pods can ask for
+`nvidia.com/gpu`; Helm 3; a volume of 100 GB or more for the model cache. On a cluster that runs the NVIDIA runtime
+through a RuntimeClass (k3s, for example), add `--set runtimeClassName=nvidia`.
+
+```bash
+git clone https://github.com/Iturintel/qix.git && cd qix
+helm install qix deploy/helm/qix --set model=Qwen/Qwen2.5-7B-Instruct
+kubectl get pods -l app.kubernetes.io/instance=qix -w      # wait for Ready
+kubectl port-forward service/qix 8000:8000
+```
+
+Gated models, several GPUs and node selection: [docs/user/kubernetes.md](https://github.com/Iturintel/qix/blob/main/docs/user/kubernetes.md).
+</details>
+
+<details>
+<summary><b>Kubernetes without Helm</b>: one manifest (<i>ran</i>)</summary>
+
+**Needs:** the same cluster as for Helm, without Helm.
+
+```bash
+kubectl apply -f https://raw.githubusercontent.com/Iturintel/qix/main/deploy/k8s/qix.yaml
+kubectl port-forward service/qix 8000:8000
+```
+
+To serve another model, download the file and change `QIX_MODEL` in the ConfigMap at its top.
+</details>
+
+<details>
+<summary><b>Install script</b>: qix with its own Python, and a systemd service if you want one (<i>ran</i>)</summary>
+
+**Needs:** the NVIDIA driver, `curl` and a C compiler (`gcc`). The script brings its own `uv` and Python 3.12 and
+installs FlashInfer's prebuilt kernels, so no CUDA toolkit is needed.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Iturintel/qix/main/deploy/install/install.sh | sh
+qix-serve --model Qwen/Qwen2.5-7B-Instruct
+```
+
+Options, the systemd service and uninstalling: [docs/user/install-script.md](https://github.com/Iturintel/qix/blob/main/docs/user/install-script.md).
+</details>
+
+<details>
+<summary><b>apt or dnf</b>: <code>.deb</code> and <code>.rpm</code> packages with a systemd service (<i>ran</i>, <code>.deb</code>)</summary>
+
+**Needs:** the NVIDIA driver and about 10 GB of disk under `/opt/qix`. The packages carry their own Python, PyTorch,
+CUDA libraries and FlashInfer's prebuilt kernels.
+
+Ubuntu or Debian:
+
+```bash
+v=0.1.3
+for p in qix qix-runtime-cu12-torch qix-runtime-cu12-dnn qix-runtime-cu12-libs qix-flashinfer-cu12; do
+  curl -fLO "https://github.com/Iturintel/qix/releases/download/v$v/${p}_$v-1_amd64.deb"
+done
+sudo apt install ./qix*_"$v"-1_amd64.deb
+qix-serve --model Qwen/Qwen2.5-7B-Instruct
+```
+
+RHEL, Rocky, Alma or Fedora:
+
+```bash
+v=0.1.3
+for p in qix qix-runtime-cu12-torch qix-runtime-cu12-dnn qix-runtime-cu12-libs qix-flashinfer-cu12; do
+  curl -fLO "https://github.com/Iturintel/qix/releases/download/v$v/$p-$v-1.x86_64.rpm"
+done
+sudo dnf install ./qix*-"$v"-1.x86_64.rpm
+qix-serve --model Qwen/Qwen2.5-7B-Instruct
+```
+
+To run it as a service instead: set `QIX_MODEL` in `/etc/qix/qix.env`, then `sudo systemctl enable --now qix`.
+The files are split in five because GitHub refuses a release file over 2 GiB:
+[docs/user/linux-packages.md](https://github.com/Iturintel/qix/blob/main/docs/user/linux-packages.md).
+</details>
+
+<details>
+<summary><b>pip or uv</b>: into your own Python environment (<i>ran</i>)</summary>
+
+**Needs:** the most of any channel:
+- Python 3.10, 3.11, 3.12 or 3.13 (the versions PyPI has wheels for);
+- a C and C++ compiler and the Python headers: `sudo apt-get install g++ python3-dev` on Debian and Ubuntu. Triton
+  builds a small C launcher at first use, and FlashInfer compiles C++. With `gcc` alone the start stops with
+  `cannot execute 'cc1plus'`;
+- a CUDA toolkit with `nvcc`, or FlashInfer's prebuilt kernels
+  ([driver only](https://github.com/Iturintel/qix/blob/main/docs/user/installation.md#serving-with-the-driver-only)).
 
 ```bash
 uv venv --python 3.12 && source .venv/bin/activate
 uv pip install iturai-qix          # or: pip install iturai-qix
+qix-serve --model Qwen/Qwen2.5-7B-Instruct
 ```
 
-Or start the server with one line and no environment to manage. [uv](https://docs.astral.sh/uv/) fetches Python 3.12,
-the wheel and its dependencies into a cached environment, then runs the server:
+Or one line with no environment to manage. [uv](https://docs.astral.sh/uv/) fetches Python, the wheel and its
+dependencies into a cached environment:
 
 ```bash
 uvx --python 3.12 --from iturai-qix qix-serve --model Qwen/Qwen2.5-7B-Instruct
 ```
 
-`--python` takes 3.10, 3.11, 3.12 or 3.13.
+The wheel pulls the exact `torch` release it was built against. Common problems are listed in a table in
+[docs/user/installation.md](https://github.com/Iturintel/qix/blob/main/docs/user/installation.md); to build from source see
+[docs/user/build-from-source.md](https://github.com/Iturintel/qix/blob/main/docs/user/build-from-source.md).
+</details>
 
-On Linux x86_64, one command installs qix with its own `uv` and Python 3.12, and can add a systemd service:
-`curl -fsSL https://raw.githubusercontent.com/Iturintel/qix/main/deploy/install/install.sh | sh`
-([docs/user/install-script.md](https://github.com/Iturintel/qix/blob/main/docs/user/install-script.md)).
+<details>
+<summary><b>Google Cloud</b>: a ready VM image (<i>ran</i>)</summary>
 
-Other ways to install release 0.1.3, each run on an NVIDIA L4 on 2026-12-16:
+**Needs:** a Google Cloud project with GPU quota and the `gcloud` CLI. The public image family `qix` in project
+`iturai-qix-images` holds the driver, Docker and the qix container. It starts qix at boot.
 
-- the container image: `docker run --gpus all -p 127.0.0.1:8000:8000 -v qix:/cache ghcr.io/iturintel/qix:0.1.3-cu12 <model>`
-  ([docs/user/container.md](https://github.com/Iturintel/qix/blob/main/docs/user/container.md));
-- `.deb` and `.rpm` packages on the [v0.1.3 release](https://github.com/Iturintel/qix/releases/tag/v0.1.3)
-  ([docs/user/linux-packages.md](https://github.com/Iturintel/qix/blob/main/docs/user/linux-packages.md));
-- Kubernetes, with the Helm chart or one manifest
-  ([docs/user/kubernetes.md](https://github.com/Iturintel/qix/blob/main/docs/user/kubernetes.md));
-- a Google Cloud VM image, family `qix` in project `iturai-qix-images`
-  ([docs/user/cloud-images.md](https://github.com/Iturintel/qix/blob/main/docs/user/cloud-images.md)).
+```bash
+gcloud compute instances create qix-1 --zone us-central1-a --machine-type g2-standard-8 \
+  --image-family qix --image-project iturai-qix-images --boot-disk-size 200GB \
+  --maintenance-policy TERMINATE --metadata user-data=QIX_MODEL=Qwen/Qwen2.5-7B-Instruct
 
-A plain `pip install` or `uvx` start compiles FlashInfer's kernels on first use, so it needs `g++`, not only `gcc`. With
-`gcc` alone the start stops with `cannot execute 'cc1plus'`.
+# wait for the "qix: READY" line on the serial console (2 to 3 minutes for a small model)
+gcloud compute instances get-serial-port-output qix-1 --zone us-central1-a | grep 'qix:'
 
-The wheel installs `qix-serve` and pulls the exact `torch` release it was built against. To build from source
-instead, see [docs/user/build-from-source.md](https://github.com/Iturintel/qix/blob/main/docs/user/build-from-source.md). The full install guide, with a
-table of common problems, is [docs/user/installation.md](https://github.com/Iturintel/qix/blob/main/docs/user/installation.md).
+# qix listens on the VM's 127.0.0.1; reach it through an SSH tunnel
+gcloud compute ssh qix-1 --zone us-central1-a -- -L 8000:localhost:8000
+```
+
+`g2-standard-8` has one L4. When a zone has no L4 left, try another zone. Settings:
+[docs/user/cloud-images.md](https://github.com/Iturintel/qix/blob/main/docs/user/cloud-images.md). An AWS AMI and an Azure
+image can be built from the same Packer template
+([deploy/cloud-images](https://github.com/Iturintel/qix/blob/main/deploy/cloud-images/README.md)); none is published yet.
+</details>
+
+<details>
+<summary><b>Vast.ai</b>: a rented GPU by the hour (<i>ran</i>)</summary>
+
+**Needs:** a Vast.ai account with credit and the `vastai` CLI (`pip install vastai`, then `vastai set api-key <key>`).
+
+```bash
+# the cheapest L40S with a direct port; note the offer id
+vastai search offers 'gpu_name=L40S num_gpus=1 disk_space>=200 direct_port_count>=1' -o 'dph'
+
+vastai create instance <offer id> --image ghcr.io/iturintel/qix:0.1.3-cu12 --disk 200 \
+  --env '-p 8000:8000 -e QIX_MODEL=Qwen/Qwen2.5-7B-Instruct -e QIX_HOST=0.0.0.0 -e QIX_PORT=8000 -e QIX_CACHE_DIR=/cache/qix -e HF_HOME=/cache/huggingface' \
+  --args
+
+vastai show instance <instance id>        # the public <ip>:<port> mapped to 8000
+vastai destroy instance <instance id> -y  # stop paying
+```
+
+Keep `--args` last. **The mapped port is open to the internet** and qix has no authentication. To keep the server
+private, use SSH mode and a tunnel:
+[deploy/recipes/vast](https://github.com/Iturintel/qix/blob/main/deploy/recipes/vast/README.md).
+</details>
+
+<details>
+<summary><b>RunPod</b>: a rented GPU by the hour</summary>
+
+**Needs:** a RunPod account with credit, an API key in `RUNPOD_API_KEY`, and `jq`.
+
+```bash
+API=https://api.runpod.io/v2; AUTH="Authorization: Bearer $RUNPOD_API_KEY"
+
+POD=$(curl -s $API/pods -H "$AUTH" -H 'Content-Type: application/json' -d '{
+  "name": "qix", "image": "ghcr.io/iturintel/qix:0.1.3-cu12", "disk": 30,
+  "mounts": {"persistent": {"size": 200, "path": "/cache"}}, "ports": ["8000/http"],
+  "gpu": {"id": "NVIDIA L40S", "count": 1, "minCudaVersion": "12.9"},
+  "env": {"QIX_MODEL": "Qwen/Qwen2.5-7B-Instruct", "QIX_HOST": "0.0.0.0", "QIX_PORT": "8000",
+          "QIX_CACHE_DIR": "/cache/qix", "HF_HOME": "/cache/huggingface"}
+}' | jq -r .id)
+
+curl -s https://$POD-8000.proxy.runpod.net/health     # 200 once the model has loaded
+curl -s -X DELETE $API/pods/$POD -H "$AUTH"          # stop paying
+```
+
+The proxy URL is public and qix has no authentication. This block follows RunPod's REST API v2 schema; it has not yet
+run against a live account. The template form: [deploy/recipes/runpod](https://github.com/Iturintel/qix/blob/main/deploy/recipes/runpod/README.md).
+</details>
+
+<details>
+<summary><b>SkyPilot, Modal, Hugging Face Inference Endpoints</b></summary>
+
+**Needs:** an account on that service; for SkyPilot, a cloud it can reach.
+
+```bash
+git clone https://github.com/Iturintel/qix.git && cd qix
+
+# SkyPilot: the cheapest of L40S, A100 or H100 on any cloud you have set up
+sky launch -c qix deploy/recipes/skypilot/qix.yaml --env QIX_MODEL=Qwen/Qwen2.5-7B-Instruct
+
+# Modal: a serverless endpoint
+QIX_MODEL=Qwen/Qwen2.5-7B-Instruct modal deploy deploy/recipes/modal/qix_modal.py
+```
+
+Hugging Face Inference Endpoints: a custom container `ghcr.io/iturintel/qix:0.1.3-cu12`, port 8000, health route
+`/health`, `QIX_MODEL=/repository`. These three have not yet run on their own services:
+[docs/user/cloud-recipes.md](https://github.com/Iturintel/qix/blob/main/docs/user/cloud-recipes.md).
+</details>
 
 ## Quickstart
 
