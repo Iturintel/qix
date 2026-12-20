@@ -149,9 +149,11 @@ class TestTpShardDims(unittest.TestCase):
         self.assertIn("num_attention_heads", str(ctx.exception))
 
     def test_kv_head_indivisibility_aborts(self):
-        # H divides, H_kv does not: 32 % 8 == 0 but 4 % 8 != 0.
-        cfg = qwen25_7b_config(num_attention_heads=32, num_key_value_heads=4)
-        with _TpEnv(8, 0):
+        # H divides, H_kv neither divides by the world nor divides it: 28 % 4 == 0, but
+        # 6 % 4 != 0 and 4 % 6 != 0. (32 heads and 4 KV heads at 8 now replicate: see
+        # TestKvHeadReplication.)
+        cfg = qwen25_7b_config(num_key_value_heads=6)
+        with _TpEnv(4, 0):
             with self.assertRaises(RuntimeError) as ctx:
                 tp_shard_dims(cfg)
         self.assertIn("num_key_value_heads", str(ctx.exception))
@@ -216,6 +218,69 @@ class TestTpShardDims(unittest.TestCase):
             self.assertFalse(tp_wiring_requested())
         with _TpEnv(1):
             self.assertTrue(tp_wiring_requested())
+
+
+def qwen25_3b_config(**overrides) -> types.SimpleNamespace:
+    """Qwen2.5-3B dims: 16 query heads over 2 KV heads (audit MC-2 / RT-6)."""
+    cfg = dict(hidden_size=2048, num_attention_heads=16, num_key_value_heads=2, head_dim=128,
+               intermediate_size=11008, vocab_size=151936, num_hidden_layers=36)
+    cfg.update(overrides)
+    return types.SimpleNamespace(**cfg)
+
+
+class TestKvHeadReplication(unittest.TestCase):
+    """A world above the KV-head count gives each rank one whole KV head, head
+    ``rank * H_kv // world`` (vLLM's scheme). Before 2026-12-16 the shard refused it, so
+    Qwen2.5-3B at TP 4 never started."""
+
+    def test_tp4_with_two_kv_heads_replicates(self):
+        cfg = qwen25_3b_config()
+        heads_per_group = cfg.num_attention_heads // cfg.num_key_value_heads
+        for rank, want in enumerate((0, 0, 1, 1)):
+            with self.subTest(rank=rank), _TpEnv(4, rank):
+                tp = tp_shard_dims(cfg)
+                self.assertEqual((tp.num_heads, tp.num_kv_heads), (4, 1))
+                self.assertTrue(tp.kv_replicated)
+                self.assertEqual(tp.kv_head_lo, want)
+                # Every query head this rank holds groups with the KV head it holds.
+                for h in range(rank * tp.num_heads, (rank + 1) * tp.num_heads):
+                    self.assertEqual(h // heads_per_group, tp.kv_head_lo)
+
+    def test_split_kv_heads_are_not_replicated(self):
+        with _TpEnv(2, 1):
+            tp = tp_shard_dims(qwen25_7b_config())
+        self.assertFalse(tp.kv_replicated)
+        self.assertEqual(tp.kv_head_lo, 2)
+
+    def test_k_and_v_rows_take_the_replicated_head(self):
+        cfg = qwen25_3b_config()
+        w = indexed_rows(2 * 128, 8)
+        b = torch.arange(2 * 128, dtype=torch.float32)
+        for rank, head in enumerate((0, 0, 1, 1)):
+            with self.subTest(rank=rank), _TpEnv(4, rank):
+                tp = tp_shard_dims(cfg)
+            for role in ("k", "v"):
+                got = shard_tensor("layers.0.self_attn.qkv_proj.weight", role, w, tp)
+                torch.testing.assert_close(got, w[head * 128:(head + 1) * 128])
+            got_b = shard_tensor("layers.0.self_attn.qkv_proj.bias", "k", b, tp)
+            torch.testing.assert_close(got_b, b[head * 128:(head + 1) * 128])
+            # The query rows still split four ways.
+            q = indexed_rows(16 * 128, 8)
+            torch.testing.assert_close(
+                shard_tensor("layers.0.self_attn.qkv_proj.weight", "q", q, tp),
+                q[rank * 4 * 128:(rank + 1) * 4 * 128])
+
+    def test_a_kv_tensor_of_the_wrong_extent_still_aborts(self):
+        with _TpEnv(4, 0):
+            tp = tp_shard_dims(qwen25_3b_config())
+        with self.assertRaisesRegex(RuntimeError, "2 KV heads x head_dim 128"):
+            shard_tensor("layers.0.self_attn.qkv_proj.weight", "k", indexed_rows(4 * 128, 8), tp)
+
+    def test_tp3_is_refused_where_three_does_not_divide_the_heads(self):
+        # vLLM refuses it too: 3 splits neither 16 query heads nor 2 KV heads.
+        with _TpEnv(3, 0):
+            with self.assertRaisesRegex(RuntimeError, "num_attention_heads"):
+                tp_shard_dims(qwen25_3b_config())
 
 
 class TestShardTensor(unittest.TestCase):

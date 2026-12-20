@@ -11,12 +11,13 @@ namespace {
 constexpr uint64_t kH200MinMemoryBytes = 100ull << 30;
 }  // namespace
 
-std::string NodeProbe::gpu_family() const {
-  if (gpus.empty()) return "none";
-  std::string name = gpus.front().name;
+namespace {
+
+std::string family_of(const GpuInfo &g) {
+  std::string name = g.name;
   std::transform(name.begin(), name.end(), name.begin(),
                  [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-  const int maj = gpus.front().cc_major, min = gpus.front().cc_minor;
+  const int maj = g.cc_major, min = g.cc_minor;
   // GH200 is a Hopper die on a Grace host with its own memory layout, and its
   // name contains "H200". It has no profile row yet, so it must not borrow the
   // H200 one. This test runs before the H200 name match for that reason.
@@ -31,8 +32,43 @@ std::string NodeProbe::gpu_family() const {
   // reports a bare "NVIDIA GPU", or a variant such as H800). Split by memory:
   // H100 is 80 GiB and H100 NVL 94 GiB, H200 is 141 GiB, so 100 GiB separates
   // them with margin on both sides. An unknown memory (0) reads as h100.
-  if (maj == 9) return gpus.front().memory_bytes >= kH200MinMemoryBytes ? "h200" : "h100";
+  if (maj == 9) return g.memory_bytes >= kH200MinMemoryBytes ? "h200" : "h100";
   return "other";
+}
+
+}  // namespace
+
+std::string NodeProbe::gpu_family() const {
+  if (gpus.empty()) return "none";
+  const std::string first = family_of(gpus.front());
+  for (const auto &g : gpus)
+    if (family_of(g) != first) return "other";
+  return first;
+}
+
+bool NodeProbe::every_gpu_family_in(const std::vector<std::string> &families) const {
+  if (gpus.empty()) return false;
+  for (const auto &g : gpus)
+    if (std::find(families.begin(), families.end(), family_of(g)) == families.end()) return false;
+  return true;
+}
+
+const GpuInfo *NodeProbe::smallest_gpu() const {
+  const GpuInfo *best = nullptr;
+  for (const auto &g : gpus)
+    if (best == nullptr || g.memory_bytes < best->memory_bytes) best = &g;
+  return best;
+}
+
+uint64_t NodeProbe::min_gpu_memory_bytes() const {
+  const GpuInfo *g = smallest_gpu();
+  return g == nullptr ? 0 : g->memory_bytes;
+}
+
+bool NodeProbe::gpus_differ() const {
+  for (const auto &g : gpus)
+    if (g.name != gpus.front().name || g.memory_bytes != gpus.front().memory_bytes) return true;
+  return false;
 }
 
 std::string NodeProbe::describe() const {
@@ -47,6 +83,12 @@ std::string NodeProbe::describe() const {
   std::string out = buf;
   if (g.nvlink_active_links >= 0) out += ", NVLink " + std::to_string(g.nvlink_active_links) + " links";
   out += ")";
+  if (gpus_differ()) {
+    const GpuInfo &s = *smallest_gpu();
+    std::snprintf(buf, sizeof(buf), "; smallest %s (%.0f GiB)", s.name.c_str(),
+                  static_cast<double>(s.memory_bytes) / (1ull << 30));
+    out += buf;
+  }
   if (host_mem_available_bytes) {
     std::snprintf(buf, sizeof(buf), ", host %.0f GiB available",
                   static_cast<double>(*host_mem_available_bytes) / (1ull << 30));

@@ -22,7 +22,7 @@ call to the OpenAI-compatible API.
 1. **Run with uvx.** Setup installs `uv`. The command runs `qix-serve` from the `iturai-qix` package without a
    separate install step:
    `uvx --python 3.12 --from iturai-qix qix-serve --model "<model id>"`.
-2. **Use Docker.** It runs the `ghcr.io/iturintel/qix:latest` image with the model in `QIX_MODEL` and one named
+2. **Use Docker.** It runs the `ghcr.io/iturintel/qix:0.1.3-cu12` image with the model in `QIX_MODEL` and one named
    volume, `qix`, at `/cache` (the same `-v qix:/cache` as docs/user/container.md; the Hugging Face cache and the qix start-up cache both live there). The image runs
    as uid 1000. A named volume starts owned by that user. A host folder bind-mounted there would not: when the folder
    does not exist, dockerd creates it owned by root, and the image's entrypoint exits 73 because it cannot write it.
@@ -74,9 +74,9 @@ python3 -m pytest -q tests/test_package_hf_local_app.py
 **The upstream pull request is not opened until the owner signs off.** Nobody forks `huggingface/huggingface.js` or
 opens a pull request there before that. Three facts must be true first:
 
-1. `iturai-qix` is on PyPI, so the `uvx` line works for anyone. Done: 0.1.0 and 0.1.2 are published.
-2. `ghcr.io/iturintel/qix:latest` is public and starts a model given only `QIX_MODEL`. Not done: the image is not
-   published yet.
+1. `iturai-qix` is on PyPI, so the `uvx` line works for anyone. Done: 0.1.0, 0.1.2 and 0.1.3 are published.
+2. `ghcr.io/iturintel/qix:0.1.3-cu12` is public and starts a model given only `QIX_MODEL`. Done: on 2026-12-16 the
+   image, started by Docker Compose with only `QIX_MODEL` set, served Qwen/Qwen2.5-0.5B-Instruct on one NVIDIA L4.
 3. The `Iturintel/qix` repository is public. Done: it is public since 2026-12-01, and the documentation site
    (`https://iturintel.github.io/qix/`, the button's `docsUrl`) has answered since 2026-12-02.
 

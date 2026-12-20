@@ -81,19 +81,21 @@ The CUDA build compiles many kernel files. On a small machine, lower the job cou
 ## CUDA architectures
 
 When you do not pass `-DCMAKE_CUDA_ARCHITECTURES` (or set the `CUDAARCHS` environment variable),
-`tnd_resolve_cuda_architectures` in `cmake/TndPackagingContracts.cmake:21-46` picks the list from
-the toolkit version:
+`tnd_resolve_cuda_architectures` in `cmake/TndPackagingContracts.cmake` builds the same list the
+release packages ship, minus what the toolkit cannot emit:
 
 | CUDA toolkit | Architectures built |
 |---|---|
-| below 12.8 | `70;75;80;86;89;90` |
-| 12.8 | `70;75;80;86;89;90;100` |
-| 12.9 up to 13.0 | `70;75;80;86;89;90;100;103` |
-| 13.0 or newer | `75;80;86;89;90;100;103` (CUDA 13 dropped sm_70) |
+| below 12.8 | `80;89;90` |
+| 12.8 | `80;89;90;100;120` |
+| 12.9 or newer | `80;89;90;100;103;120` |
 
+- `80` is A100. It also runs on 8.6 cards (RTX 30-series, A10, A40).
+- `89` is L4, L40S and the RTX 40-series.
 - `90` is Hopper (H100, H200).
 - `100` is B200 and GB200.
 - `103` is B300 and GB300. It is a separate target from `100`.
+- `120` is the RTX 50-series and the RTX PRO 6000 Blackwell.
 
 An explicit list is used as given. It may carry an `a` or `f` suffix (`90a`, `100f`) for
 architecture-specific instructions; CMake meta-values such as `native` or `all` are refused
@@ -164,7 +166,7 @@ strings -a /tmp/libtnd_paged_cuda.so | grep -c moe_grouped_gemm_w4a16_sm90   # 0
 Measured on the clean 2x B200 machine of the CUDA build section, 2026-12-08: the `pip wheel` command
 took 400 s and wrote a 23 MB wheel, and the check printed 6.
 
-Only the prebuilt wheels (Python 3.10 and 3.12) are built with this flag. `pip install` from the
+Only the prebuilt wheels are built with this flag: Python 3.10 to 3.13 for release 0.1.3, and 3.10 and 3.12 before it. `pip install` from the
 source distribution, or on another Python version, builds with the CMake defaults and has no
 gpt-oss kernel unless you set `CMAKE_ARGS` as above. An activated conda environment with its
 compiler packages also exports `CMAKE_ARGS` (an install prefix, find-root modes); `setup.py` passes

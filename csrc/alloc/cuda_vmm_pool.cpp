@@ -28,6 +28,28 @@ int cu_to_errno(CUresult rc) {
     }
 }
 
+// cuMemGetInfo answers for the CURRENT context's device and fails with
+// CUDA_ERROR_INVALID_CONTEXT (201) when no context is current: after cuInit(0)
+// alone, as in a bare test binary, there is none. Ask with this
+// device's primary context pushed, then pop it. Inside torch the primary
+// context is already alive, so the retain only bumps its reference count.
+CUresult device_mem_info(int device, std::size_t* free_bytes, std::size_t* total_bytes) {
+    CUdevice dev = 0;
+    CUresult rc = cuDeviceGet(&dev, device);
+    if (rc != CUDA_SUCCESS) return rc;
+    CUcontext ctx = nullptr;
+    rc = cuDevicePrimaryCtxRetain(&ctx, dev);
+    if (rc != CUDA_SUCCESS) return rc;
+    rc = cuCtxPushCurrent(ctx);
+    if (rc == CUDA_SUCCESS) {
+        rc = cuMemGetInfo(free_bytes, total_bytes);
+        CUcontext popped = nullptr;
+        cuCtxPopCurrent(&popped);
+    }
+    cuDevicePrimaryCtxRelease(dev);
+    return rc;
+}
+
 CUmemAllocationProp make_prop(int device) {
     CUmemAllocationProp prop{};
     prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -76,7 +98,7 @@ int CudaVmmPool::init(const Config& cfg) {
     std::size_t reserve = cfg_.reserve_bytes;
     if (reserve == 0) {
         std::size_t free_bytes = 0, total_bytes = 0;
-        rc = cuMemGetInfo(&free_bytes, &total_bytes);
+        rc = device_mem_info(cfg_.device, &free_bytes, &total_bytes);
         if (rc != CUDA_SUCCESS) return cu_to_errno(rc);
         reserve = (free_bytes * 85u) / 100u;
     }

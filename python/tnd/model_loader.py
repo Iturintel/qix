@@ -15,12 +15,13 @@ from tnd.models import get_model_class, get_text_tower_unwrap
 from tnd.config import (
     TpShard,
     ep_expert_shard,
-    expert_fp8_resident,
+    expert_fp8_resident_env,
+    expert_fp8_resident_for,
     moe_ep_hybrid,
     tp_shard_dims,
     tp_wiring_requested,
 )
-from tnd.kernels.fp8_moe_quant import Fp8ExpertResidency
+from tnd.kernels.fp8_moe_quant import FP8_MOE_BLOCK, Fp8ExpertResidency, _is_routed_moe
 from tnd.kernels.int4_moe_quant import Int4ExpertResidency
 
 if TYPE_CHECKING:
@@ -511,10 +512,17 @@ _TP_COL_SUFFIXES = ("o_proj.weight", "down_proj.weight")
 _TP_VOCAB_SUFFIXES = ("embed_tokens.weight", "lm_head.weight")
 # Row-parallel like `_TP_ROW_ROLES`, but keyed on the KEY rather than a fuse
 # role: `kv_b_proj` is not part of any q/k/v fusion, so it never carries one.
-_TP_MLA_ROW_SUFFIXES = ("kv_b_proj.weight", "q_b_proj.weight")
-# Per-head row width for each MLA `_b_proj`, as models/deepseek.py builds them:
+_TP_MLA_ROW_SUFFIXES = ("kv_b_proj.weight", "q_b_proj.weight", "self_attn.q_proj.weight")
+# Per-head row width for each MLA query/KV projection, as models/deepseek.py builds them:
 #   kv_b_proj = Linear(kv_lora_rank, H * (P + V))
 #   q_b_proj  = Linear(q_lora_rank,  H * (P + R))
+#   q_proj    = Linear(hidden,       H * (P + R))   -- no q_lora_rank (DeepSeek-V2-Lite)
+# A model with no `q_lora_rank` projects the query straight from the hidden state,
+# with the same per-head layout as q_b_proj. MLA builds no fused qkv, so this
+# q_proj carries no fuse role and only a key rule can slice it. Without one,
+# DeepSeek-V2-Lite at TP=2 refused to load: "expected (1536, 2048), got
+# (3072, 2048)" (2x RTX PRO 6000, 2026-12-16;). A non-MLA q_proj is
+# fused into qkv_proj with role "q" and takes the role branch first.
 # Shared P, different second term -- so one cannot be derived from the other,
 # and a rule that covers only kv_b_proj leaves q_b_proj unsharded. GLM-5.2-FP8
 # at TP=8: q_b_proj arrived (16384, 2048) against a (2048, 2048) parameter,
@@ -522,6 +530,7 @@ _TP_MLA_ROW_SUFFIXES = ("kv_b_proj.weight", "q_b_proj.weight")
 _TP_MLA_ROW_PARTS = {
     "kv_b_proj.weight": ("qk_nope_head_dim", "v_head_dim"),
     "q_b_proj.weight": ("qk_nope_head_dim", "qk_rope_head_dim"),
+    "self_attn.q_proj.weight": ("qk_nope_head_dim", "qk_rope_head_dim"),
 }
 
 
@@ -613,6 +622,24 @@ def shard_tensor(
     world, rank = tp.world, tp.rank
 
     moe_width = _moe_width(tnd_key, tp)
+
+    if fuse_role in ("k", "v") and tp.num_kv_heads_global is not None:
+        # K and V rows go by KV head. Split (world divides the KV heads): this rank's
+        # `num_kv_heads` heads from `rank * num_kv_heads`. Replicated (world > KV heads, audit
+        # MC-2): one whole head, `rank * H_kv // world`, shared with world / H_kv ranks
+        # (`TpShard.kv_head_lo`; vLLM's scheme). The bias, a k/v role too, follows the same rows.
+        local = tp.kv_size
+        expected = tp.num_kv_heads_global * tp.head_dim
+        if weight.shape[0] != expected:
+            raise RuntimeError(
+                f"TP shard of {tnd_key!r} (role {fuse_role!r}): expected "
+                f"{expected} rows ({tp.num_kv_heads_global} KV heads x head_dim "
+                f"{tp.head_dim}) from the config geometry, checkpoint has "
+                f"{weight.shape[0]}. Refusing to slice a tensor the model "
+                "config does not describe."
+            )
+        lo = tp.kv_head_lo * tp.head_dim
+        return weight[lo:lo + local]
 
     if fuse_role in _TP_ROW_ROLES:
         local = _tp_role_rows(fuse_role, tp, moe_width)
@@ -1585,8 +1612,17 @@ def _scale_suffix_for(config: "PretrainedConfig") -> str | None:
 class _Fp8BlockQuant:
     """Parsed view of an HF block-FP8 ``quantization_config``."""
 
-    def __init__(self, block_size: tuple[int, int], modules_to_not_convert) -> None:
+    def __init__(
+        self, block_size: tuple[int, int], modules_to_not_convert,
+        fmt: str = "e4m3",
+    ) -> None:
         self.block_rows, self.block_cols = block_size
+        self.fmt = fmt
+        # `quantization_config.scale_fmt` (DeepSeek-V4: "ue8m0"); None for HF block-FP8.
+        self.scale_fmt: str | None = None
+        # The load's `(on, reason)` for FP8-resident experts. Set once by the
+        # loader, read by `_log_fp8_block_plan` so the log states the real decision.
+        self.expert_residency: tuple[bool, str] | None = None
         self.modules_to_not_convert = tuple(modules_to_not_convert)
 
     def is_converted(self, hf_key: str) -> bool:
@@ -1630,10 +1666,16 @@ def _fp8_block_quant_config(config: PretrainedConfig) -> _Fp8BlockQuant | None:
             f"Unsupported fp8 fmt {fmt!r}: dequant-on-load supports e4m3/e5m2 "
             "block FP8 only."
         )
-    return _Fp8BlockQuant(
+    parsed = _Fp8BlockQuant(
         (int(block[0]), int(block[1])),
         getter("modules_to_not_convert", None) or (),
+        fmt,
     )
+    # DeepSeek-V4 declares `scale_fmt: "ue8m0"` and names its scales `.scale`, not
+    # `_scale_inv`; `Fp8ExpertResidency.fill` reads only `_scale_inv`, so the auto
+    # residency rule (`expert_fp8_resident_for`) must see it and stay off.
+    parsed.scale_fmt = getter("scale_fmt", None)
+    return parsed
 
 
 def _dequant_fp8_block(
@@ -1746,6 +1788,12 @@ def _install_blockfp8_linear(
 
     payload = store.get(hf_key)
     scale = store.get(hf_key + _FP8_SCALE_SUFFIX)
+    if scale is not None and getattr(scale, "dtype", None) in (
+        torch.bfloat16, torch.float16,
+    ):
+        # Qwen3.6-35B-A3B-FP8 stores the block scale in bf16. The upcast is
+        # exact; the eligibility check stays fp32-only so ue8m0 is rejected.
+        scale = scale.to(torch.float32)
     ok, why = blockfp8_linear_eligible(payload, scale)
     if not ok:
         logger.debug("dense fp8-resident: %s not eligible (%s)", tnd_key, why)
@@ -1863,35 +1911,64 @@ def _materialize_weight(
     )
 
 
+def _expert_fp8_residency_decision(model, fp8q) -> tuple[bool, str]:
+    """Decide FP8-resident routed experts for THIS load, and say why.
+
+    Starts from ``expert_fp8_resident_for(fp8q)`` (explicit env, else the
+    native block-FP8 [128,128] e4m3 rule). When that is an AUTO "on", the model
+    is checked before ``Fp8ExpertResidency`` can raise on it:
+
+      * no routed ``DeepseekMoE`` module with an ``nn.ModuleList`` of experts
+        (a dense FP8 model): residency would only warn and no-op, so stay off;
+      * an expert dim (2*I, K, I) that does not tile the 128x128 grid, or
+        inconsistent expert shapes: the auto rule falls back to the dequantized
+        load. Since 2026-12-16 ``Fp8ExpertResidency`` zero-pads an off-block
+        expert width (I, 704 -> 768 on DeepSeek-V2-Lite at TP=2;).
+        Auto stays off there because the padded FP8 experts are slower than
+        bf16 at the real width at both ends of the batch range. Measured
+        2026-12-17 on one RTX PRO 6000 (E=64, top-6, K=2048; script in PR
+        #1283): W8A16 took 59 us vs 19 us at 1 token, and 1.3-1.9x the bf16
+        time at 1,024-4,096 tokens. The node throttled from heat, so treat the
+        ratios as rough. An explicit flag
+        gets the padding.
+
+    An explicit ``TND_EXPERT_FP8_RESIDENT=1`` skips both checks and keeps the
+    loud errors of ``Fp8ExpertResidency`` (the operator asked for it).
+    """
+    on, reason = expert_fp8_resident_for(fp8q)
+    if not on or expert_fp8_resident_env() is not None:
+        return on, reason
+    moes = [(n, m) for n, m in model.named_modules() if _is_routed_moe(m)]
+    if not moes:
+        return False, "auto: no routed MoE module with per-expert Linears in this model"
+    for name, mod in moes:
+        ref = mod.experts[0]
+        two_i, k = ref.gate_up_proj.weight.shape
+        kd, i = ref.down_proj.weight.shape
+        if any(d % FP8_MOE_BLOCK for d in (two_i, k, i)) or kd != k or two_i != 2 * i:
+            return False, (
+                f"auto: expert dims of {name!r} (w1 [{two_i}, {k}], w2 [{kd}, {i}]) "
+                f"do not tile the {FP8_MOE_BLOCK}x{FP8_MOE_BLOCK} grid"
+            )
+    return True, reason
+
+
 def _log_fp8_block_plan(fp8q) -> None:
     """Log what this load will ACTUALLY do with a block-FP8 checkpoint.
 
-    This line used to read "dequantizing converted weights on load — validation
-    path, ~2x memory vs FP8-resident" unconditionally, because it was emitted as
-    soon as `_fp8_block_quant_config` returned non-None -- BEFORE
-    `expert_fp8_resident()` / `dense_fp8_resident()` were consulted a few lines
-    later. So it announced the validation path even when residency was on.
-
-    Why that is worth a fix rather than a shrug: residency has no other INFO-level
-    signal, so this line is the only thing an operator can read to tell the two
-    paths apart, and it said the wrong one. Diagnosing a GLM-5.2 load on 8xB300
-    (2026-09-04) was spent grepping for this string to decide whether
-    TND_EXPERT_FP8_RESIDENT=1 had taken effect; it had, and the log denied it. The
-    physical signal -- ~88 GiB/GPU resident against ~176 dequantised -- was the
-    only reliable evidence.
-
-    Reports each half separately because they are independent flags: experts and
-    dense linears can be resident or not in any combination.
-    """
-    # `dense_fp8_resident` is imported here rather than at module scope, matching
-    # `_dense_fp8_resident_active` above -- module-scope only carries
-    # `expert_fp8_resident`, so referencing the dense reader globally is a
-    # NameError at the first block-FP8 load.
+    The line once read "dequantizing converted weights on load -- validation
+    path" unconditionally, before `expert_fp8_resident()` was consulted, and
+    denied a resident GLM-5.2 load (8xB300, 2026-09-04). It now reports the
+    loader's own expert decision, `fp8q.expert_residency` (an `(on, reason)`
+    from `_expert_fp8_residency_decision`), else the config-only rule. Experts
+    and dense linears are reported separately: their flags are independent."""
     from tnd.config import dense_fp8_resident
 
-    experts = ("FP8-resident (e4m3 payload + fp32 block scales)"
-               if expert_fp8_resident()
-               else "dequantized on load (validation path, ~2x memory)")
+    decision = getattr(fp8q, "expert_residency", None)
+    on, reason = decision if decision is not None else expert_fp8_resident_for(fp8q)
+    experts = (f"FP8-resident (e4m3 payload + fp32 block scales; {reason})"
+               if on
+               else f"dequantized on load (validation path, ~2x memory; {reason})")
     dense = ("FP8-resident" if dense_fp8_resident()
              else "dequantized on load (~2x memory)")
     logger.info(
@@ -2038,17 +2115,21 @@ def _is_v4_indexer_key(hf_key: str) -> bool:
     """True iff ``hf_key`` is a V4 lightning-indexer checkpoint tensor.
 
     Matches ``layers.N.attn.indexer.{wq_b,weights_proj,compressor.wkv,
-    compressor.wgate,compressor.ape,compressor.norm}`` (DeepSeek-native
-    naming) or the older ``model.layers.N.self_attn.indexer.*`` form.
-    V4 indexer tensors are remapped by ``_v4_remap_key`` and loaded through
-    the normal parameter walk; this function prevents GLM-5.2 flat
-    ``indexer.weight``/``indexer.bias`` keys from being classified as
-    deliberate skips when ``TND_ENABLE_DSA`` is set.
+    compressor.wgate,compressor.ape,compressor.norm}``: the DeepSeek-native
+    naming, the only form ``_v4_remap_key`` remaps (no ``model.`` prefix,
+    ``attn`` not ``self_attn``). V4 indexer tensors load through the normal
+    parameter walk, so they are never a deliberate skip.
+
+    GLM-5.2 names its indexer ``model.layers.N.self_attn.indexer.*`` and shares
+    two suffixes with V4 (``wq_b.weight``, ``weights_proj.weight``). Before the
+    prefix check those two were taken for V4 keys and dropped without a count:
+    the tiny GLM-5.2 checkpoint of
+    ``test_model_loader_fp8.py::test_roundtrip_pow2_exact_sharded`` logged 6
+    skipped indexer tensors where it holds 10.
     """
-    for suffix in _V4_INDEXER_KEY_SUFFIXES:
-        if hf_key.endswith(suffix) and ".indexer." in hf_key:
-            return True
-    return False
+    if not (hf_key.startswith("layers.") and ".attn.indexer." in hf_key):
+        return False
+    return any(hf_key.endswith(suffix) for suffix in _V4_INDEXER_KEY_SUFFIXES)
 
 def dropped_tensor_prefixes(config) -> tuple[str, ...]:
     """Checkpoint tensor-name prefixes a text-only load of ``config`` drops, or ``()``.
@@ -2338,7 +2419,11 @@ def _load_sharded_safetensors(
     fp8q = _fp8_block_quant_config(config)
     v4_quant = _is_v4_quant(config)
     scale_suffix = _scale_suffix_for(config)
+    # One decision per load (explicit env, else the native block-FP8 rule),
+    # shared by the log line and the residency builder below.
+    fp8_res_on, fp8_res_reason = _expert_fp8_residency_decision(model, fp8q)
     if fp8q is not None:
+        fp8q.expert_residency = (fp8_res_on, fp8_res_reason)
         _log_fp8_block_plan(fp8q)
 
     # EP Phase 0: with TND_EP_WORLD_SIZE > 1 this rank loads only its local
@@ -2349,13 +2434,13 @@ def _load_sharded_safetensors(
     # (plan rule 1 + the EP shard-then-quantize ordering, rule 9).
     tp = _tp_shard_for_loader(config)
 
-    # FP8-resident MoE experts (TND_EXPERT_FP8_RESIDENT, default OFF): routed-expert fragments
+    # FP8-resident MoE experts (auto for native block-FP8 [128,128]; TND_EXPERT_FP8_RESIDENT overrides): routed-expert fragments
     # land in the pre-allocated e4m3 SoA stacks (shard-then-quantize — the EP
     # rewrite above has already selected the local shard) instead of bf16
-    # parameters. None with the flag off ⇒ the walk below is byte-identical.
+    # parameters. None when residency is off ⇒ the walk below is byte-identical.
     fp8_res = (
         Fp8ExpertResidency(model, device, fp8q, tp)
-        if expert_fp8_resident() else None
+        if fp8_res_on else None
     )
 
     # int4-resident MoE experts. Not a flag: a pack-quantized checkpoint has
@@ -2557,7 +2642,11 @@ def _load_single_safetensors(
     fp8q = _fp8_block_quant_config(config)
     v4_quant = _is_v4_quant(config)
     scale_suffix = _scale_suffix_for(config)
+    # One decision per load (explicit env, else the native block-FP8 rule),
+    # shared by the log line and the residency builder below.
+    fp8_res_on, fp8_res_reason = _expert_fp8_residency_decision(model, fp8q)
     if fp8q is not None:
+        fp8q.expert_residency = (fp8_res_on, fp8_res_reason)
         _log_fp8_block_plan(fp8q)
 
     # EP Phase 0: same expert sharding as the sharded walk above.
@@ -2567,11 +2656,11 @@ def _load_single_safetensors(
     # (plan rule 1 + the EP shard-then-quantize ordering, rule 9).
     tp = _tp_shard_for_loader(config)
 
-    # FP8-resident MoE experts: same seam as the sharded walk (flag default
-    # OFF — None ⇒ byte-identical below).
+    # FP8-resident MoE experts: same seam and decision as the sharded walk
+    # (None ⇒ byte-identical below).
     fp8_res = (
         Fp8ExpertResidency(model, device, fp8q, tp)
-        if expert_fp8_resident() else None
+        if fp8_res_on else None
     )
 
     # int4-resident MoE experts. Not a flag: a pack-quantized checkpoint has
@@ -2698,13 +2787,13 @@ def _load_via_hf(
     # EP Phase 0: same expert sharding as the safetensors walks above.
     ep_world, ep_rank_, ep_n_local = _ep_expert_shard_for_loader(config)
 
-    # FP8-resident MoE experts: same seam as the safetensors walks (flag
-    # default OFF — None ⇒ byte-identical below). This fallback has no block
-    # config (``from_pretrained`` materializes dequantized weights), so the
-    # residency builder always takes the quantize-at-load branch here.
+    # FP8-resident MoE experts: same seam as the safetensors walks. This
+    # fallback has no block config (``from_pretrained`` materializes dequantized
+    # weights), so only an explicit TND_EXPERT_FP8_RESIDENT=1 turns residency
+    # on here (quantize-at-load); the native-checkpoint auto rule needs fp8q.
     fp8_res = (
         Fp8ExpertResidency(model, device, None)
-        if expert_fp8_resident() else None
+        if expert_fp8_resident_for(None)[0] else None
     )
 
     # A pack-quantized checkpoint CANNOT come through this door.

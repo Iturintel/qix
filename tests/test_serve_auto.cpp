@@ -115,11 +115,12 @@ const Decision *find(const ServingPlan &p, const std::string &key) {
 // ---- profile selection ------------------------------------------------------
 
 TEST(ServeAutoProfile, ShippedProfilesLoad) {
-  ASSERT_EQ(profiles().size(), 4u);  // sorted by file name
+  ASSERT_EQ(profiles().size(), 5u);  // sorted by file name
   EXPECT_EQ(profiles()[0].name(), "deepseek-v4-flash");
   EXPECT_EQ(profiles()[1].name(), "deepseek-v41-flash");
   EXPECT_EQ(profiles()[2].name(), "dense-one-gpu");
   EXPECT_EQ(profiles()[3].name(), "moe-hopper");
+  EXPECT_EQ(profiles()[4].name(), "qwen3_5-moe-hopper");
 }
 
 TEST(ServeAutoProfile, V4FlashSelectsItsProfile) {
@@ -326,8 +327,16 @@ TEST(ServeAutoProfileFile, UnknownKeysAndMissingEvidenceAreErrors) {
   bad["rules"][0].erase("reason");
   EXPECT_THROW(ServingProfile::from_json(bad, "t"), std::runtime_error);
   bad = base;
-  bad["rules"][0]["layout"] = "tp";
+  bad["rules"][0]["layout"] = "pp";
   EXPECT_THROW(ServingProfile::from_json(bad, "t"), std::runtime_error);
+  bad = base;
+  bad["rules"][0]["layout"] = "tp";
+  EXPECT_NO_THROW(ServingProfile::from_json(bad, "t"));  // tp takes its width from the model
+  bad["rules"][0]["max_group"] = 4;
+  EXPECT_THROW(ServingProfile::from_json(bad, "t"), std::runtime_error);
+  bad = base;
+  bad["rules"][0]["when"] = {{"copy_fits_smallest_gpu", false}};
+  EXPECT_THROW(ServingProfile::from_json(bad, "t"), std::runtime_error);  // true or absent
   bad = base;
   bad["rules"][0]["layout"] = "ep";
   EXPECT_THROW(ServingProfile::from_json(bad, "t"), std::runtime_error);  // ep needs max_group
@@ -527,7 +536,7 @@ TEST(ServeAutoAssume, ParsesFamilyAndCount) {
 }
 
 TEST(ServeAutoAssume, RefusesWhatItCannotRead) {
-  for (const char *spec : {"", "b200", "x4", "b200x", "b200x0", "b200x17", "b200x-1", "b200x4x", "l4x2", "B200x4"}) {
+  for (const char *spec : {"", "b200", "x4", "b200x", "b200x0", "b200x17", "b200x-1", "b200x4x", "t4x2", "B200x4", "rtx5090"}) {
     std::string why;
     EXPECT_FALSE(assumed_node(spec, &why).has_value()) << spec;
     EXPECT_NE(why.find("--assume-node"), std::string::npos) << spec << ": " << why;
@@ -1355,6 +1364,58 @@ TEST(ServeAutoMoe, GptOss120bGetsALayoutPerHopperNode) {
             "replicas");
 }
 
+// Qwen3.6-35B-A3B (hybrid linear-attention MoE). The multimodal checkpoint nests the text tower
+// under text_config and names the wrapper class, so the profile matches that name too.
+const json kQwen36 = {{"model_type", "qwen3_5_moe"},
+                      {"architectures", {"Qwen3_5MoeForConditionalGeneration"}},
+                      {"text_config",
+                       {{"model_type", "qwen3_5_moe_text"},
+                        {"num_hidden_layers", 40},
+                        {"hidden_size", 2048},
+                        {"num_experts", 256},
+                        {"moe_intermediate_size", 512}}}};
+
+// Before F1 a Qwen3.6 config matched no profile and fell to the built-in one process. The profile
+// names it on every Hopper and Blackwell node, and no rule reads the weight estimate (the fit check
+// does: ServeAutoFit.Qwen36HybridIsFitCheckedWithItsLinearState). Since 2026-12-17 a node of 2 or more of those GPUs runs one copy per GPU
+// behind the node router, instead of one process with the other GPUs idle.
+TEST(ServeAutoMoe, Qwen36HybridGetsItsOwnProfileAndOneCopyPerGpu) {
+  for (const GpuInfo *g : {&kH100, &kH200}) {
+    const auto one = resolve_plan(profiles(), node(*g, 1), facts(kQwen36, "Qwen/Qwen3.6-35B-A3B"));
+    EXPECT_EQ(one.profile, "qwen3_5-moe-hopper");
+    EXPECT_EQ(one.layout, "single");
+    EXPECT_TRUE(one.args.empty());  // no flag is set for the operator
+    EXPECT_FALSE(one.refusal);
+    const auto four = resolve_plan(profiles(), node(*g, 4), facts(kQwen36, "Qwen/Qwen3.6-35B-A3B"));
+    EXPECT_EQ(four.profile, "qwen3_5-moe-hopper");
+    EXPECT_EQ(four.layout, "replicas");
+    EXPECT_EQ(four.gpus_used(), 4);
+    EXPECT_FALSE(four.refusal);
+    EXPECT_TRUE(four.args.empty());  // still no flag for the operator
+  }
+  // One B200 or B300 has its own single-GPU rule (UNMEASURED: no Qwen3.6 run on Blackwell), so the
+  // plan names the profile and the layout through a rule and not through the "no rule matches" default.
+  for (const GpuInfo *g : {&kB200, &kB300}) {
+    const auto one = resolve_plan(profiles(), node(*g, 1), facts(kQwen36, "Qwen/Qwen3.6-35B-A3B"));
+    EXPECT_EQ(one.profile, "qwen3_5-moe-hopper");
+    EXPECT_EQ(one.layout, "single");
+    EXPECT_FALSE(one.refusal);
+    ASSERT_NE(find(one, "layout"), nullptr);
+    EXPECT_EQ(find(one, "layout")->reason.find("no rule of profile"), std::string::npos);
+    EXPECT_NE(find(one, "layout")->reason.find("UNMEASURED"), std::string::npos);
+    const auto four = resolve_plan(profiles(), node(*g, 4), facts(kQwen36, "Qwen/Qwen3.6-35B-A3B"));
+    EXPECT_EQ(four.layout, "replicas");
+    EXPECT_EQ(four.gpus_used(), 4);
+  }
+  // The text-only class name matches too, and Qwen3-MoE keeps its own profile.
+  json text_only = kQwen36;
+  text_only["architectures"] = {"Qwen3_5MoeForCausalLM"};
+  EXPECT_EQ(resolve_plan(profiles(), node(kH200, 1), facts(text_only, "Qwen/Qwen3.6-35B-A3B")).profile,
+            "qwen3_5-moe-hopper");
+  EXPECT_EQ(resolve_plan(profiles(), node(kH200, 1), facts(kQwen3_235B_FP8, "Qwen/Qwen3-235B-A22B-FP8")).profile,
+            "moe-hopper");
+}
+
 TEST(ServeAutoMoe, Qwen3MoeIsMatchedAndQwen3DenseGetsTheDenseProfile) {
   const auto big = resolve_plan(profiles(), node(kH200, 4), facts(kQwen3_235B_FP8, "Qwen/Qwen3-235B-A22B-FP8"));
   EXPECT_EQ(big.profile, "moe-hopper");
@@ -1382,10 +1443,16 @@ TEST(ServeAutoMoe, BlackwellReplicatesOtherGpusKeepOneProcessAndUnknownSizeIsNot
   const auto b200 = resolve_plan(profiles(), node(kB200, 4), facts(kQwen3_30B, "Qwen/Qwen3-30B-A3B"));
   EXPECT_EQ(b200.profile, "moe-hopper");
   EXPECT_EQ(b200.layout, "replicas");
+  // Since 2026-12-16 (audit AC-4) a copy that fits the smallest card of another family is replicated:
+  // 61 GB + 4.9 GB headroom + 0.8 GB of minimum KV fit a 96 GiB RTX PRO 6000.
   const auto other = resolve_plan(profiles(), node(kOther, 4), facts(kQwen3_30B, "Qwen/Qwen3-30B-A3B"));
-  EXPECT_EQ(other.layout, "single");
-  ASSERT_NE(find(other, "layout"), nullptr);
-  EXPECT_NE(find(other, "layout")->reason.find("no measured MoE rule"), std::string::npos);
+  EXPECT_EQ(other.layout, "replicas");
+  EXPECT_EQ(other.group_size, 4);
+  EXPECT_FALSE(other.refusal.has_value());
+  const auto one = resolve_plan(profiles(), node(kOther, 1), facts(kQwen3_30B, "Qwen/Qwen3-30B-A3B"));
+  EXPECT_EQ(one.layout, "single");
+  ASSERT_NE(find(one, "layout"), nullptr);
+  EXPECT_NE(find(one, "layout")->reason.find("no measured MoE rule"), std::string::npos);
   json bare = {{"model_type", "gpt_oss"}, {"architectures", {"GptOssForCausalLM"}}, {"num_local_experts", 128}};
   const auto unknown = resolve_plan(profiles(), node(kH200, 4), facts(bare, "x"));
   EXPECT_EQ(unknown.layout, "ep");  // not replicas: the weights are unknown
@@ -1407,6 +1474,534 @@ TEST(ServeAutoConfig, ExpertCountUnderEveryNameAndMoeWeightEstimate) {
   json bf16 = kGptOss120B;
   bf16.erase("quantization_config");
   EXPECT_GT(facts(bf16).approx_weight_bytes, 3 * facts(kGptOss120B).approx_weight_bytes);
+}
+
+// ---- the pre-load fit check (audit AC-1, MC-1(a), AC-8, AC-2 and AC-7 messages) -----------------
+//
+// A model that cannot fit one GPU used to be planned as `single`, and the rank died with a CUDA
+// out-of-memory traceback during load. The planner now refuses first, with the numbers. These
+// nodes are built the way `--assume-node` builds one: a GPU name, its NVML total and its compute
+// capability, no probe.
+
+namespace {
+
+json qwen3_dense(int layers, int hidden, int inter, int heads, int kv_heads, bool tied) {
+  return {{"model_type", "qwen3"},           {"architectures", {"Qwen3ForCausalLM"}},
+          {"num_hidden_layers", layers},     {"hidden_size", hidden},
+          {"intermediate_size", inter},      {"num_attention_heads", heads},
+          {"num_key_value_heads", kv_heads}, {"head_dim", 128},
+          {"vocab_size", 151936},            {"tie_word_embeddings", tied}};
+}
+// Public config.json fields of each model.
+const json kQwen3_8B = qwen3_dense(36, 4096, 12288, 32, 8, false);   // 16.38e9 B bf16
+const json kQwen3_4B = qwen3_dense(36, 2560, 9728, 32, 8, true);     // 8.04e9 B
+const json kQwen3_06B = qwen3_dense(28, 1024, 3072, 16, 8, true);    // 1.19e9 B
+// NVML totals of the consumer cards (MiB as NVML reports them).
+const GpuInfo kRtx5090{"NVIDIA GeForce RTX 5090", 32607ull << 20, 12, 0};
+const GpuInfo kRtx5080{"NVIDIA GeForce RTX 5080", 16303ull << 20, 12, 0};
+const GpuInfo kRtx5060Ti8{"NVIDIA GeForce RTX 5060 Ti", 8151ull << 20, 12, 0};
+
+bool has(const std::optional<std::string> &text, const std::string &part) {
+  return text && text->find(part) != std::string::npos;
+}
+
+}  // namespace
+
+TEST(ServeAutoFit, TheEstimateAndTheKvBytesMatchTheModels) {
+  EXPECT_NEAR(static_cast<double>(facts(kQwen3_8B).approx_weight_bytes), 16.38e9, 0.05e9);
+  EXPECT_NEAR(static_cast<double>(facts(kQwen3_4B).approx_weight_bytes), 8.04e9, 0.05e9);
+  EXPECT_NEAR(static_cast<double>(facts(kQwen3_06B).approx_weight_bytes), 1.19e9, 0.05e9);
+  // 36 layers x 2 x 8 kv heads x 128 x 2 B: the number python/tnd/serve.py prices the pool with.
+  EXPECT_EQ(facts(kQwen3_8B).kv_bytes_per_token, 147456u);
+  // A bf16 checkpoint is held as it is.
+  EXPECT_EQ(resident_weight_bytes(facts(kQwen3_8B)), facts(kQwen3_8B).approx_weight_bytes);
+}
+
+TEST(ServeAutoFit, Qwen3_8BOnA16GbCardIsRefusedWithTheNumbers) {
+  const auto plan = resolve_plan(profiles(), node(kRtx5080, 1), facts(kQwen3_8B, "Qwen/Qwen3-8B"));
+  EXPECT_EQ(plan.profile, "dense-one-gpu");
+  EXPECT_EQ(plan.layout, "single");  // the layout line keeps its format; the refusal follows it
+  ASSERT_TRUE(plan.refusal.has_value());
+  const std::string &r = *plan.refusal;
+  EXPECT_TRUE(has(r, "Qwen/Qwen3-8B does not fit one NVIDIA GeForce RTX 5080")) << r;
+  EXPECT_TRUE(has(r, "weights 16.38 GB")) << r;
+  EXPECT_TRUE(has(r, "headroom 2.00 GB")) << r;
+  EXPECT_TRUE(has(r, "1.21 GB (512 blocks x 16 tokens x 147456 B/token)")) << r;
+  EXPECT_TRUE(has(r, "over the card's 17.09 GB")) << r;
+  EXPECT_TRUE(has(r, "Layouts tried: single GPU, and one copy per GPU (replicas)")) << r;
+  EXPECT_TRUE(has(r, "Tensor parallelism: needs 2 or more GPUs; this node has 1.")) << r;
+  EXPECT_FALSE(has(r, "--quantization")) << r;
+  // Two such cards: a copy fits neither, so the weights are split over both (audit AC-3).
+  const auto two = resolve_plan(profiles(), node(kRtx5080, 2), facts(kQwen3_8B, "Qwen/Qwen3-8B"));
+  EXPECT_FALSE(two.refusal.has_value()) << *two.refusal;
+  EXPECT_EQ(two.layout, "tp");
+}
+
+TEST(ServeAutoFit, OnlineQuantizationIsNamedAsNoHelp) {
+  ModelFacts f = facts(kQwen3_8B, "Qwen/Qwen3-8B");
+  f.load = load_options_from({"--model", "Qwen/Qwen3-8B", "--quantization", "fp8_e4m3fn"},
+                             [](const char *) -> const char * { return nullptr; });
+  EXPECT_EQ(f.load.quantization, "fp8_e4m3fn");
+  const auto plan = resolve_plan(profiles(), node(kRtx5080, 1), f);
+  EXPECT_TRUE(has(plan.refusal, "--quantization fp8_e4m3fn does not lower this")) << *plan.refusal;
+  EXPECT_TRUE(has(plan.refusal, "after the full bf16 load")) << *plan.refusal;
+}
+
+TEST(ServeAutoFit, Qwen3_4BOnAn8GbCardIsRefusedAndQwen3_06BRuns) {
+  const auto big = resolve_plan(profiles(), node(kRtx5060Ti8, 1), facts(kQwen3_4B, "Qwen/Qwen3-4B"));
+  ASSERT_TRUE(big.refusal.has_value());
+  EXPECT_TRUE(has(big.refusal, "weights 8.04 GB")) << *big.refusal;
+  const auto small = resolve_plan(profiles(), node(kRtx5060Ti8, 1), facts(kQwen3_06B, "Qwen/Qwen3-0.6B"));
+  EXPECT_FALSE(small.refusal.has_value()) << *small.refusal;
+  EXPECT_EQ(small.layout, "single");
+  const Decision *fit = find(small, "fit");
+  ASSERT_NE(fit, nullptr);
+  EXPECT_NE(fit->value.find(" of 8.55 GB"), std::string::npos) << fit->value;
+}
+
+// AC-8: a 5090 beside an 8 GB card. Sized from the first GPU, Qwen3-4B read as 24% of 32 GB and was
+// planned as two replicas; the copy on the 8 GB card died at load. Replicas are now sized from the
+// smallest card, so Qwen3-4B is not planned as replicas. A single process runs on the first GPU
+// (cuda:0), so it is checked against the 5090 and runs there.
+TEST(ServeAutoFit, AMixedRigSizesReplicasFromItsSmallestCardAndSingleFromItsFirst) {
+  NodeProbe mixed;
+  mixed.gpus = {kRtx5090, kRtx5060Ti8};
+  EXPECT_EQ(mixed.min_gpu_memory_bytes(), kRtx5060Ti8.memory_bytes);
+  EXPECT_TRUE(mixed.gpus_differ());
+  EXPECT_NE(mixed.describe().find("; smallest NVIDIA GeForce RTX 5060 Ti (8 GiB)"), std::string::npos)
+      << mixed.describe();
+  const auto four_b = resolve_plan(profiles(), mixed, facts(kQwen3_4B, "Qwen/Qwen3-4B"));
+  EXPECT_EQ(four_b.layout, "single");
+  EXPECT_FALSE(four_b.refusal.has_value()) << *four_b.refusal;
+  ASSERT_NE(find(four_b, "fit"), nullptr);
+  EXPECT_NE(find(four_b, "fit")->reason.find("the first, NVIDIA GeForce RTX 5090"), std::string::npos)
+      << find(four_b, "fit")->reason;
+  // A model that fits the small card still gets a copy on each.
+  const auto tiny = resolve_plan(profiles(), mixed, facts(kQwen3_06B, "Qwen/Qwen3-0.6B"));
+  EXPECT_EQ(tiny.layout, "replicas");
+  EXPECT_FALSE(tiny.refusal.has_value());
+  // GPUs of two families match no family's rule.
+  NodeProbe hopper_mix;
+  hopper_mix.gpus = {kH100, kH200};
+  EXPECT_EQ(hopper_mix.gpu_family(), "other");
+  EXPECT_EQ(node(kH200, 4).gpu_family(), "h200");
+}
+
+// The reviewer's case (2026-12-16): Qwen3-14B (29.5e9 B) on [5090, 8 GB]. Replicas are refused by the
+// 60% rule, the plan is single, and the single process on the 5090 needs 29.5 + 2.0 + 1.34 = 32.9 GB of
+// 34.19. An earlier draft of this check read the 8 GB card for `single` and refused it.
+TEST(ServeAutoFit, Qwen3_14BOnA5090Beside8GbRunsSingleOnThe5090) {
+  NodeProbe mixed;
+  mixed.gpus = {kRtx5090, kRtx5060Ti8};
+  const json qwen3_14b = qwen3_dense(40, 5120, 17408, 40, 8, false);
+  EXPECT_NEAR(static_cast<double>(facts(qwen3_14b).approx_weight_bytes), 29.5e9, 0.1e9);
+  const auto plan = resolve_plan(profiles(), mixed, facts(qwen3_14b, "Qwen/Qwen3-14B"));
+  EXPECT_EQ(plan.layout, "single");
+  EXPECT_FALSE(plan.refusal.has_value()) << *plan.refusal;
+  ASSERT_NE(find(plan, "fit"), nullptr);
+  EXPECT_NE(find(plan, "fit")->value.find(" of 34.19 GB"), std::string::npos) << find(plan, "fit")->value;
+}
+
+// Weights under 60% of the 8 GB card pass the replicas rule, but the copy there has no room for the
+// minimum KV pool. The plan falls back to one process on the 5090 and says the other GPU is idle.
+TEST(ServeAutoFit, ReplicasThatDoNotFitTheSmallestCardFallBackToSingleOnTheFirst) {
+  NodeProbe mixed;
+  mixed.gpus = {kRtx5090, kRtx5060Ti8};
+  // 40 layers, 16 KV heads: 4.98e9 B of weights (<= 0.6 x 8.55e9) and 327,680 B/token of KV.
+  const json mha = qwen3_dense(40, 2048, 6144, 16, 16, true);
+  const ModelFacts f = facts(mha, "x/mha-2b");
+  ASSERT_LE(static_cast<double>(f.approx_weight_bytes), 0.6 * static_cast<double>(kRtx5060Ti8.memory_bytes));
+  ASSERT_FALSE(check_fit(kRtx5060Ti8, f).fits);
+  ASSERT_TRUE(check_fit(kRtx5090, f).fits);
+  const auto plan = resolve_plan(profiles(), mixed, f);
+  EXPECT_EQ(plan.layout, "single");
+  EXPECT_EQ(plan.gpus_used(), 1);
+  EXPECT_FALSE(plan.refusal.has_value()) << *plan.refusal;
+  const Decision *last_layout = nullptr;
+  for (const auto &d : plan.decisions)
+    if (d.key == "layout") last_layout = &d;
+  ASSERT_NE(last_layout, nullptr);
+  EXPECT_EQ(last_layout->value, "single GPU");
+  EXPECT_NE(last_layout->reason.find("does not fit the smallest, NVIDIA GeForce RTX 5060 Ti"), std::string::npos)
+      << last_layout->reason;
+  EXPECT_NE(last_layout->reason.find("1 GPU(s) left idle"), std::string::npos) << last_layout->reason;
+  // Two 8 GB cards: no larger first GPU to fall back to. A copy fits neither, so the weights are split
+  // over both: 2.49 + 2.00 + 1.34 = 5.83 GB per card of 8.55.
+  const auto two = resolve_plan(profiles(), node(kRtx5060Ti8, 2), f);
+  EXPECT_FALSE(two.refusal.has_value()) << *two.refusal;
+  EXPECT_EQ(two.layout, "tp");
+  EXPECT_EQ(two.group_size, 2);
+}
+
+// The 8 GB card first: the single process would run on it. Refused, and the message says the 5090
+// can be put first.
+TEST(ServeAutoFit, ASmallFirstCardIsRefusedAndTheLargerOneIsNamed) {
+  NodeProbe mixed;
+  mixed.gpus = {kRtx5060Ti8, kRtx5090};
+  const auto plan = resolve_plan(profiles(), mixed, facts(kQwen3_4B, "Qwen/Qwen3-4B"));
+  ASSERT_TRUE(plan.refusal.has_value());
+  EXPECT_TRUE(has(plan.refusal, "does not fit one NVIDIA GeForce RTX 5060 Ti")) << *plan.refusal;
+  EXPECT_TRUE(has(plan.refusal, "a single process runs on the first visible GPU")) << *plan.refusal;
+  EXPECT_TRUE(has(plan.refusal, "CUDA_VISIBLE_DEVICES can put the NVIDIA GeForce RTX 5090")) << *plan.refusal;
+}
+
+TEST(ServeAutoFit, Qwen3_30B_A3BOnA32GbCardIsRefused) {
+  const auto plan = resolve_plan(profiles(), node(kRtx5090, 1), facts(kQwen3_30B, "Qwen/Qwen3-30B-A3B"));
+  EXPECT_EQ(plan.profile, "moe-hopper");
+  ASSERT_TRUE(plan.refusal.has_value());
+  EXPECT_TRUE(has(plan.refusal, "Expert parallelism: profile moe-hopper plans it on no GPU")) << *plan.refusal;
+  // Its block-FP8 [128, 128] checkpoint keeps the experts fp8 with no flag, as the loader does
+  // (python/tnd/config.py:expert_fp8_resident_for); TND_EXPERT_FP8_RESIDENT=0 dequantizes them to bf16.
+  json fp8 = kQwen3_30B;
+  fp8["quantization_config"] = {{"quant_method", "fp8"}, {"weight_block_size", {128, 128}}};
+  const ModelFacts f = facts(fp8, "Qwen/Qwen3-30B-A3B-FP8");
+  EXPECT_LT(f.approx_weight_bytes, 32e9);
+  EXPECT_LT(resident_weight_bytes(f), 35e9);
+  ModelFacts bf16 = f;
+  bf16.load = load_options_from({}, [](const char *n) -> const char * {
+    return std::string(n) == "TND_EXPERT_FP8_RESIDENT" ? "0" : nullptr;
+  });
+  EXPECT_GT(resident_weight_bytes(bf16), 60e9);
+  const auto bf16_plan = resolve_plan(profiles(), node(kRtx5090, 1), bf16);
+  ASSERT_TRUE(bf16_plan.refusal.has_value());
+  EXPECT_TRUE(has(bf16_plan.refusal, "fp8 checkpoint held as bf16")) << *bf16_plan.refusal;
+  EXPECT_TRUE(has(bf16_plan.refusal, "TND_EXPERT_FP8_RESIDENT=1")) << *bf16_plan.refusal;
+}
+
+// The invariant: every plan that served on H100 / H200 / B200 / B300 still plans the same way.
+TEST(ServeAutoFit, DatacenterPlansAreUnchanged) {
+  EXPECT_FALSE(resolve_plan(profiles(), node(kH100, 1), facts(kQwen32B, "Qwen/Qwen2.5-32B")).refusal);
+  EXPECT_FALSE(resolve_plan(profiles(), node(kH100, 1), facts(kQwen3_30B, "Qwen/Qwen3-30B-A3B")).refusal);
+  EXPECT_FALSE(resolve_plan(profiles(), node(kH100, 1), facts(kGptOss120B, "openai/gpt-oss-120b")).refusal);
+  EXPECT_FALSE(resolve_plan(profiles(), node(kB200, 1), facts(kQwen3_8B, "Qwen/Qwen3-8B")).refusal);
+  // EP plans and the V4 profiles are not fit-checked here.
+  EXPECT_FALSE(resolve_plan(profiles(), node(kH200, 4), facts(kQwen3_235B_FP8, "x")).refusal);
+  EXPECT_FALSE(plan_for(kB200, 4).refusal);
+  // A hybrid with its linear_* fields missing, or an unknown size, is not checked, and the log says so.
+  const auto hybrid = resolve_plan(profiles(), node(kH100, 1), facts(kQwen36, "Qwen/Qwen3.6-35B-A3B"));
+  ASSERT_NE(find(hybrid, "fit"), nullptr);
+  EXPECT_EQ(find(hybrid, "fit")->value, "not checked");
+}
+
+// Qwen3.6-35B-A3B-FP8 with every field the hybrid count reads (the public config.json's text tower).
+// The count follows python/tnd/models/qwen3_x_moe.py layer by layer: the block-FP8 [128, 128]
+// experts stay fp8 with no flag (python/tnd/config.py:expert_fp8_resident_for), the KV lives on
+// the 10 full-attention layers, and each request row holds 61.9 MiB of linear state.
+TEST(ServeAutoFit, Qwen36HybridIsFitCheckedWithItsLinearState) {
+  json types = json::array();
+  for (int i = 0; i < 40; ++i) types.push_back(i % 4 == 3 ? "full_attention" : "linear_attention");
+  json cfg = kQwen36;
+  cfg["quantization_config"] = {{"quant_method", "fp8"}, {"weight_block_size", {128, 128}}, {"fmt", "e4m3"}};
+  auto &t = cfg["text_config"];
+  t["num_attention_heads"] = 16;
+  t["num_key_value_heads"] = 2;
+  t["head_dim"] = 256;
+  t["vocab_size"] = 248320;
+  t["shared_expert_intermediate_size"] = 512;
+  t["linear_num_key_heads"] = 16;
+  t["linear_num_value_heads"] = 32;
+  t["linear_key_head_dim"] = 128;
+  t["linear_value_head_dim"] = 128;
+  t["linear_conv_kernel_dim"] = 4;
+  t["layer_types"] = types;
+  const ModelFacts f = facts(cfg, "Qwen/Qwen3.6-35B-A3B-FP8");
+  EXPECT_EQ(f.linear_state_bytes_per_request, 64880760u);  // the Python rule's 61.9 MiB
+  EXPECT_EQ(f.kv_bytes_per_token, 20480u);                 // 10 full-attention layers
+  EXPECT_TRUE(f.fp8_block_128_e4m3);
+  // FP8 experts plus bf16 dense, router and embeddings: near the 37.5 GB checkpoint.
+  EXPECT_GT(resident_weight_bytes(f), 36e9);
+  EXPECT_LT(resident_weight_bytes(f), 39e9);
+  for (int n : {1, 4}) {
+    const auto plan = resolve_plan(profiles(), node(kH100, n), f);
+    EXPECT_FALSE(plan.refusal);
+    EXPECT_EQ(plan.layout, n == 1 ? "single" : "replicas");
+    ASSERT_NE(find(plan, "fit"), nullptr);
+    EXPECT_NE(find(plan, "fit")->reason.find("linear state"), std::string::npos) << find(plan, "fit")->reason;
+  }
+  // TND_EXPERT_FP8_RESIDENT=0 doubles the experts; a 32 GB card is then refused with the state named.
+  ModelFacts bf16 = f;
+  bf16.load = load_options_from({}, [](const char *n) -> const char * {
+    return std::string(n) == "TND_EXPERT_FP8_RESIDENT" ? "0" : nullptr;
+  });
+  EXPECT_GT(resident_weight_bytes(bf16), 68e9);
+  const auto small = resolve_plan(profiles(), node(kRtx5090, 1), f);
+  ASSERT_TRUE(small.refusal.has_value());
+  EXPECT_TRUE(has(small.refusal, "the linear state of 3 request rows")) << *small.refusal;
+}
+
+TEST(ServeAutoFit, ACpuOnlyHostIsToldItIsNotSupported) {
+  EXPECT_TRUE(has(resolve_plan(profiles(), NodeProbe{}, facts(kQwen3_06B, "Qwen/Qwen3-0.6B")).refusal,
+                  "CPU-only hosts are not supported"));
+  // A model with no profile, too.
+  json mamba = {{"model_type", "mamba"}, {"architectures", {"MambaForCausalLM"}}};
+  const auto plan = resolve_plan(profiles(), NodeProbe{}, facts(mamba, "x/mamba"));
+  EXPECT_EQ(plan.profile, "default");
+  EXPECT_TRUE(has(plan.refusal, "CPU-only hosts are not supported"));
+}
+
+// ---- tensor parallelism and the absolute replica test (audit AC-3, AC-5, MC-1(b), MC-2, RT-5) ----
+//
+// On GPUs outside H100 / H200 / B200 / B300 a dense model gets one copy per GPU when the copy, the
+// headroom and the smallest KV pool fit the smallest card; else the narrowest tensor-parallel group
+// that splits the model and fits; else a refusal that lists every width tried. Nodes come from
+// `assumed_node`, the parser behind `tnd-serve --dry-run --assume-node`.
+
+namespace {
+
+NodeProbe assumed(const std::string &spec) {
+  std::string why;
+  auto n = assumed_node(spec, &why);
+  EXPECT_TRUE(n.has_value()) << why;
+  return n ? *n : NodeProbe{};
+}
+
+const json kLlama31_8B = {{"model_type", "llama"},          {"architectures", {"LlamaForCausalLM"}},
+                          {"num_hidden_layers", 32},        {"hidden_size", 4096},
+                          {"intermediate_size", 14336},     {"num_attention_heads", 32},
+                          {"num_key_value_heads", 8},       {"vocab_size", 128256}};  // 16.06e9 B
+json qwen25_3b() {
+  json j = qwen2(36, 2048, 11008, 16, 2);  // 2 KV heads
+  j["vocab_size"] = 151936;
+  j["tie_word_embeddings"] = true;
+  return j;
+}
+
+}  // namespace
+
+TEST(ServeAutoTp, AssumedSmallGpuNodesMatchTheHandBuiltOnes) {
+  const NodeProbe n = assumed("rtx5080x2");
+  ASSERT_EQ(n.gpu_count(), 2);
+  EXPECT_EQ(n.gpus[0].memory_bytes, kRtx5080.memory_bytes);
+  EXPECT_EQ(n.gpu_family(), "other");
+  EXPECT_EQ(assumed("l4x4").gpus[0].name, "NVIDIA L4");
+  EXPECT_EQ(assumed("a100-80x2").gpu_count(), 2);
+  EXPECT_EQ(assumed("rtx5090x16").gpu_count(), 16);
+}
+
+TEST(ServeAutoTp, Qwen3_8BOnTwo16GbCardsIsTp2) {
+  const auto plan = resolve_plan(profiles(), assumed("rtx5080x2"), facts(kQwen3_8B, "Qwen/Qwen3-8B"));
+  EXPECT_EQ(plan.profile, "dense-one-gpu");
+  ASSERT_FALSE(plan.refusal.has_value()) << *plan.refusal;
+  EXPECT_EQ(plan.layout, "tp");
+  EXPECT_EQ(plan.group_size, 2);
+  EXPECT_EQ(plan.groups, 1);
+  EXPECT_TRUE(plan.needs_group_launch());
+  const Decision *layout = find(plan, "layout");
+  ASSERT_NE(layout, nullptr);
+  EXPECT_EQ(layout->value, "1 TP group(s) of 2 ranks, rank 0 serves HTTP");
+  EXPECT_NE(layout->reason.find("widths tried: 2 (needs 10.79 GB per GPU of 17.09 GB)"), std::string::npos)
+      << layout->reason;
+  // 16.38 / 2 + 2.00 + 0.60 (4 of 8 KV heads) = 10.79 GB.
+  const Decision *fit = find(plan, "fit");
+  ASSERT_NE(fit, nullptr);
+  EXPECT_EQ(fit->value, "10.79 GB of 17.09 GB per GPU");
+  EXPECT_EQ(find(plan, "kv-heads"), nullptr);  // 8 KV heads split 4 + 4
+  // Four such cards: two TP2 groups behind the router.
+  const auto four = resolve_plan(profiles(), assumed("rtx5080x4"), facts(kQwen3_8B, "Qwen/Qwen3-8B"));
+  EXPECT_EQ(four.layout, "tp");
+  EXPECT_EQ(four.group_size, 2);
+  EXPECT_EQ(four.groups, 2);
+  EXPECT_EQ(four.gpus_used(), 4);
+  // Four 8 GB cards: TP2 needs 10.79 GB per card, so the narrowest fit is TP4.
+  const auto small = resolve_plan(profiles(), assumed("rtx5060ti8x4"), facts(kQwen3_8B, "Qwen/Qwen3-8B"));
+  EXPECT_EQ(small.layout, "tp");
+  EXPECT_EQ(small.group_size, 4);
+}
+
+TEST(ServeAutoTp, Qwen25_7BOnThree16GbCardsIsTp2WithOneIdle) {
+  const auto plan = resolve_plan(profiles(), assumed("rtx5080x3"), facts(kQwen7B, "Qwen/Qwen2.5-7B"));
+  ASSERT_FALSE(plan.refusal.has_value()) << *plan.refusal;
+  EXPECT_EQ(plan.layout, "tp");
+  EXPECT_EQ(plan.group_size, 2);
+  EXPECT_EQ(plan.groups, 1);
+  EXPECT_EQ(plan.gpus_used(), 2);
+  ASSERT_NE(find(plan, "layout"), nullptr);
+  EXPECT_NE(find(plan, "layout")->value.find("1 GPU(s) idle"), std::string::npos) << find(plan, "layout")->value;
+  // 28 heads: no group of 3.
+  EXPECT_NE(tp_width_blocker(facts(kQwen7B), 3).find("28 query heads % 3 = 1"), std::string::npos);
+}
+
+TEST(ServeAutoTp, SmallModelsThatFitOneCardAreReplicated) {
+  const auto tiny = resolve_plan(profiles(), assumed("rtx5060ti8x4"), facts(kQwen3_06B, "Qwen/Qwen3-0.6B"));
+  EXPECT_EQ(tiny.layout, "replicas");
+  EXPECT_EQ(tiny.group_size, 4);
+  // AC-5: 16.06 + 2.00 + 1.07 = 19.13 GB of an L4's 24.15. The 60% cut planned one process.
+  const auto l4 = resolve_plan(profiles(), assumed("l4x4"), facts(kLlama31_8B, "meta-llama/Llama-3.1-8B"));
+  EXPECT_EQ(l4.layout, "replicas");
+  EXPECT_EQ(l4.group_size, 4);
+  EXPECT_FALSE(l4.refusal.has_value());
+  ASSERT_NE(find(l4, "fit"), nullptr);
+  EXPECT_EQ(find(l4, "fit")->value, "19.13 GB of 24.15 GB");
+}
+
+TEST(ServeAutoTp, Qwen3_30B_A3BOnFour32GbCardsIsRefusedNamingEveryLayout) {
+  const auto plan = resolve_plan(profiles(), assumed("rtx5090x4"), facts(kQwen3_30B, "Qwen/Qwen3-30B-A3B"));
+  EXPECT_EQ(plan.profile, "moe-hopper");
+  ASSERT_TRUE(plan.refusal.has_value());
+  EXPECT_TRUE(has(plan.refusal, "Layouts tried: single GPU, and one copy per GPU (replicas)")) << *plan.refusal;
+  EXPECT_TRUE(has(plan.refusal, "Tensor parallelism: profile moe-hopper has no rule for it.")) << *plan.refusal;
+  // The same model fits an A100-80 with room for KV: one copy per GPU.
+  EXPECT_EQ(resolve_plan(profiles(), assumed("a100-80x2"), facts(kQwen3_30B, "Qwen/Qwen3-30B-A3B")).layout,
+            "replicas");
+}
+
+TEST(ServeAutoTp, ADenseModelNoWidthFitsIsRefusedWithEveryWidthTried) {
+  const auto plan = resolve_plan(profiles(), assumed("rtx5060ti8x2"), facts(kQwen14B, "Qwen/Qwen2.5-14B"));
+  ASSERT_TRUE(plan.refusal.has_value());
+  EXPECT_TRUE(has(plan.refusal, "Tensor parallelism: widths tried, each rank on the smallest GPU")) << *plan.refusal;
+  EXPECT_TRUE(has(plan.refusal, "2 (needs ")) << *plan.refusal;
+  EXPECT_TRUE(has(plan.refusal, "none fits.")) << *plan.refusal;
+}
+
+TEST(ServeAutoTp, KvHeadReplicationAcceptsWidthsAboveTheKvHeads) {
+  const ModelFacts f = facts(qwen25_3b(), "Qwen/Qwen2.5-3B");
+  EXPECT_EQ(f.num_key_value_heads, 2);
+  EXPECT_EQ(tp_width_blocker(f, 4), "");  // 4 % 2 == 0: each rank holds one KV head
+  EXPECT_EQ(tp_width_blocker(f, 2), "");
+  EXPECT_FALSE(tp_width_blocker(f, 3).empty());  // 16 heads % 3
+  // One rank of four holds one of the two KV heads, so its minimum pool is half the model's.
+  const FitCheck one = check_fit(kRtx5060Ti8, f), four = check_tp_fit(kRtx5060Ti8, f, 4);
+  EXPECT_EQ(four.min_kv * 2, one.min_kv);
+  EXPECT_EQ(four.weights, (one.weights + 3) / 4);
+  // The operator's --layout tp --group-size 4 is accepted; a width the heads refuse is not.
+  const auto op = resolve_operator_layout(profiles(), assumed("rtx5060ti8x4"), f, "tp", 4, 1);
+  EXPECT_FALSE(op.refusal.has_value()) << *op.refusal;
+  EXPECT_EQ(op.layout, "tp");
+  EXPECT_EQ(op.gpus_used(), 4);
+  const auto three = resolve_operator_layout(profiles(), assumed("rtx5060ti8x4"), f, "tp", 3, 1);
+  EXPECT_TRUE(has(three.refusal, "--layout tp --group-size 3 cannot split")) << three.refusal.value_or("");
+  EXPECT_TRUE(has(three.refusal, "Widths that split it: 2, 4.")) << three.refusal.value_or("");
+}
+
+TEST(ServeAutoTp, TpAutoTakesTheWidestWidthThatSplitsTheModel) {
+  EXPECT_EQ(largest_tp_width(3, facts(kLlama31_8B)), 2);  // 32 heads, 8 KV heads: 3 splits neither
+  EXPECT_EQ(largest_tp_width(4, facts(kLlama31_8B)), 4);
+  EXPECT_EQ(largest_tp_width(8, facts(kQwen7B)), 4);      // 28 heads: 8 does not divide them
+  EXPECT_EQ(largest_tp_width(4, facts(qwen25_3b())), 4);  // KV heads replicated
+  EXPECT_EQ(largest_tp_width(3, facts(kLlama)), 3);       // unknown geometry: the loader decides
+}
+
+// The invariant: the datacenter families keep their 60% rule and never get a TP plan.
+TEST(ServeAutoTp, DatacenterFamiliesNeverGetATpPlan) {
+  for (const GpuInfo &g : {kH100, kH200, kB200, kB300})
+    for (int n : {2, 4})
+      for (const json &cfg : {kQwen7B, kQwen14B, kQwen32B, kQwen3_8B})
+        EXPECT_NE(resolve_plan(profiles(), node(g, n), facts(cfg, "m")).layout, "tp") << g.name << " x" << n;
+}
+
+// A rig of two datacenter families (H100 + H200, B200 + B300) is `other` to gpu_family(), but it
+// keeps the rules written for those cards, as before 2026-12-16: the 60% replica cut, else one
+// process, and never a TP plan. The absolute replica test and the TP rule are for nodes with an
+// RTX, L4 or A100 card in them.
+TEST(ServeAutoTp, AMixedDatacenterRigKeepsTheDatacenterRules) {
+  NodeProbe hopper;
+  hopper.gpus = {kH100, kH200};
+  NodeProbe blackwell;
+  blackwell.gpus = {kB200, kB300};
+  NodeProbe with_rtx;
+  with_rtx.gpus = {kH100, kOther};
+  EXPECT_EQ(hopper.gpu_family(), "other");
+  EXPECT_TRUE(hopper.every_gpu_family_in({"h100", "h200", "b200", "b300"}));
+  EXPECT_TRUE(blackwell.every_gpu_family_in({"h100", "h200", "b200", "b300"}));
+  EXPECT_FALSE(with_rtx.every_gpu_family_in({"h100", "h200", "b200", "b300"}));
+  EXPECT_FALSE(NodeProbe{}.every_gpu_family_in({"h100"}));
+  // Llama-3.1-70B (141.1 GB): no card holds a copy. One process, not a TP2 group over H100 + H200.
+  const json llama70b = {{"model_type", "llama"},       {"architectures", {"LlamaForCausalLM"}},
+                         {"num_hidden_layers", 80},     {"hidden_size", 8192},
+                         {"intermediate_size", 28672},  {"num_attention_heads", 64},
+                         {"num_key_value_heads", 8},    {"vocab_size", 128256}};
+  EXPECT_NEAR(static_cast<double>(facts(llama70b).approx_weight_bytes), 141.1e9, 0.5e9);
+  EXPECT_EQ(resolve_plan(profiles(), hopper, facts(llama70b, "m")).layout, "single");
+  // Qwen2.5-32B (65.5 GB) fits the H100 with the minimum KV pool but is over 60% of it: single,
+  // not the 2 replicas the absolute test would give.
+  EXPECT_EQ(resolve_plan(profiles(), hopper, facts(kQwen32B, "m")).layout, "single");
+  // Qwen2.5-7B (15.2 GB) is under 60% of the H100: replicas, from the datacenter rule.
+  const auto small = resolve_plan(profiles(), hopper, facts(kQwen7B, "m"));
+  EXPECT_EQ(small.layout, "replicas");
+  ASSERT_NE(find(small, "layout"), nullptr);
+  EXPECT_NE(find(small, "layout")->reason.find("at most 60%"), std::string::npos) << find(small, "layout")->reason;
+  for (const json &cfg : {kQwen7B, kQwen14B, kQwen32B, kQwen3_8B, llama70b}) {
+    EXPECT_NE(resolve_plan(profiles(), hopper, facts(cfg, "m")).layout, "tp");
+    EXPECT_NE(resolve_plan(profiles(), blackwell, facts(cfg, "m")).layout, "tp");
+  }
+  // Qwen3-30B-A3B (61 GB bf16) on H100 + H200: one process, as before (no rule for the pair).
+  const auto moe = resolve_plan(profiles(), hopper, facts(kQwen3_30B, "Qwen/Qwen3-30B-A3B"));
+  EXPECT_EQ(moe.layout, "single");
+  ASSERT_NE(find(moe, "layout"), nullptr);
+  EXPECT_NE(find(moe, "layout")->reason.find("two families"), std::string::npos) << find(moe, "layout")->reason;
+  EXPECT_EQ(resolve_plan(profiles(), blackwell, facts(kQwen3_30B, "Qwen/Qwen3-30B-A3B")).layout, "single");
+  // An H100 beside an RTX PRO 6000 takes the absolute test: a copy of Qwen2.5-32B fits the 80 GB card.
+  EXPECT_EQ(resolve_plan(profiles(), with_rtx, facts(kQwen32B, "m")).layout, "replicas");
+}
+
+TEST(ServeAutoArgv, OneTpGroupBindsThePublicAddressOnRankZeroAndNeedsNoRouter) {
+  GroupSpec s;
+  s.layout = "tp";
+  s.group_size = 2;
+  s.groups = 1;
+  s.host = "0.0.0.0";
+  s.port = 8000;
+  s.rank_cmd = {"r"};
+  s.serve_args = {"--model", "m"};
+  s.gpu_ids = {"0", "1", "2"};
+  s.log_dir = "/tmp";
+  EXPECT_FALSE(needs_router(s));
+  const auto ranks = rank_commands(s);
+  ASSERT_EQ(ranks.size(), 2u);
+  EXPECT_EQ(flag_value(ranks[0].argv, "--host"), std::optional<std::string>("0.0.0.0"));
+  EXPECT_EQ(flag_value(ranks[0].argv, "--port"), std::optional<std::string>("8000"));
+  EXPECT_EQ(flag_value(ranks[1].argv, "--host"), std::optional<std::string>("127.0.0.1"));
+  for (int r = 0; r < 2; ++r) {
+    EXPECT_EQ(ranks[r].env.at("CUDA_VISIBLE_DEVICES"), "0,1");  // every rank sees the group's GPUs
+    EXPECT_EQ(flag_value(ranks[r].argv, "--tensor-parallel-size"), std::optional<std::string>("2"));
+    EXPECT_EQ(flag_value(ranks[r].argv, "--tp-rank"), std::optional<std::string>(std::to_string(r)));
+    EXPECT_EQ(flag_value(ranks[r].argv, "--tp-master-port"), std::optional<std::string>("29500"));
+    EXPECT_EQ(ranks[r].env.at("TND_TP_RANK"), std::to_string(r));
+    EXPECT_EQ(ranks[r].env.at(kServeLayoutEnv), "tp");
+    EXPECT_EQ(ranks[r].name, "rank" + std::to_string(r));
+  }
+  EXPECT_THROW(router_command(s, ranks), std::invalid_argument);
+}
+
+TEST(ServeAutoArgv, TwoTpGroupsPutRankZeroOfEachBehindTheRouter) {
+  GroupSpec s;
+  s.layout = "tp";
+  s.group_size = 2;
+  s.groups = 2;
+  s.rank_cmd = {"r"};
+  s.router = "router";
+  s.gpu_ids = {"0", "1", "2", "3"};
+  s.log_dir = "/tmp";
+  ASSERT_TRUE(needs_router(s));
+  const auto ranks = rank_commands(s);
+  ASSERT_EQ(ranks.size(), 4u);
+  EXPECT_EQ(ranks[2].env.at("CUDA_VISIBLE_DEVICES"), "2,3");
+  EXPECT_EQ(ranks[3].env.at("CUDA_VISIBLE_DEVICES"), "2,3");
+  EXPECT_EQ(flag_value(ranks[3].argv, "--tp-master-port"), std::optional<std::string>("29510"));
+  EXPECT_EQ(ranks[0].env.at(kServeRanksEnv), "2");  // two schedulers share the sessions
+  const auto router = router_command(s, ranks);
+  EXPECT_EQ(flag_value(router.argv, "--upstreams"),
+            std::optional<std::string>("http://127.0.0.1:18000,http://127.0.0.1:18002"));
+  EXPECT_EQ(flag_value(router.argv, "--on-dead"), std::optional<std::string>("fail"));
+}
+
+TEST(ServeAutoArgv, AnOperatorTpSizeStartsTheGroupUnlessThisIsAlreadyARank) {
+  const auto none = [](const char *) -> const char * { return nullptr; };
+  std::string why;
+  EXPECT_EQ(operator_tp_group({"--model", "m", "--tp", "2"}, none, &why), std::optional<int>(2));
+  EXPECT_EQ(operator_tp_group({"--tensor-parallel-size=4"}, none, &why), std::optional<int>(4));
+  EXPECT_EQ(operator_tp_group({"--tp", "auto"}, none, &why), std::optional<int>(0));
+  EXPECT_FALSE(operator_tp_group({"--tp", "1"}, none, &why).has_value());
+  EXPECT_FALSE(operator_tp_group({"--tp", "2", "--tp-rank", "0"}, none, &why).has_value());
+  const auto rank_env = [](const char *n) -> const char * {
+    return std::string(n) == "TND_TP_WORLD_SIZE" ? "2" : nullptr;
+  };
+  EXPECT_FALSE(operator_tp_group({"--tp", "2"}, rank_env, &why).has_value());
+  EXPECT_TRUE(why.empty());
+  EXPECT_FALSE(operator_tp_group({"--tp", "two"}, none, &why).has_value());
+  EXPECT_NE(why.find("positive integer or auto"), std::string::npos);
+  EXPECT_EQ(strip_tp_size_flags({"--model", "m", "--tp", "2", "--tensor-parallel-size=2", "--port", "1"}),
+            (std::vector<std::string>{"--model", "m", "--port", "1"}));
 }
 
 // ---- a checkpoint the loader cannot read ------------------------
@@ -1843,4 +2438,29 @@ exec sleep 60
   EXPECT_NE(out.find("settings: HF_TOKEN set (value not printed)"), std::string::npos) << out;
   EXPECT_EQ(out.find("hf_secret_test"), std::string::npos) << out;
   EXPECT_TRUE(fs::is_directory(dir_ / "cache"));
+}
+
+// An operator's --tp 2 (audit AC-3): tnd-serve starts both ranks, rank 0 on the public port, every
+// rank seeing both GPUs, no router. Before 2026-12-16 it exec'd one process that waited for a rank 1
+// nobody started.
+TEST_F(ServeAutoBinary, AnOperatorTpSizeStartsEveryRankAndRankZeroTakesThePort) {
+  start({"--", "--model", "m", "--tp", "2", "--port", "8000"}, "0,1");
+  wait_files(2);
+  EXPECT_EQ(text("rank_8000.env"), "gpu=0,1 child=1 master=29500 ep=unset\n");
+  EXPECT_EQ(text("rank_18001.env"), "gpu=0,1 child=1 master=29500 ep=unset\n");
+  const auto a1 = lines("rank_18001.args");
+  EXPECT_EQ(flag_value(a1, "--tp-rank"), std::optional<std::string>("1"));
+  EXPECT_EQ(flag_value(a1, "--tensor-parallel-size"), std::optional<std::string>("2"));
+  EXPECT_EQ(std::count(a1.begin(), a1.end(), "--tp"), 0);  // the operator's flag is replaced
+  EXPECT_FALSE(fs::exists(dir_ / "router.args"));
+  ::kill(pid_, SIGTERM);
+  EXPECT_EQ(wait_exit(40), kExitOk);
+  const std::string out = text("serve.out");
+  EXPECT_NE(out.find("-> layout tp"), std::string::npos) << out;
+  EXPECT_NE(out.find("TP rank 0 on 127.0.0.1:8000"), std::string::npos) << out;
+}
+
+TEST_F(ServeAutoBinary, ADeadTpRankEndsTheLaunchWith9) {
+  start({"--layout", "tp", "--group-size", "2", "--", "--model", "m", "--port", "8000"}, "0,1", "18001");
+  EXPECT_EQ(wait_exit(40), kExitDied);
 }

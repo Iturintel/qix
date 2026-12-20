@@ -183,8 +183,12 @@ void answer_queue_refusal(httplib::Response &res, const char *code, const std::s
   j["error"]["waited_ms"] = r.waited_ms;
   j["error"]["requests_ahead"] = r.requests_ahead;
   j["error"]["retry_after_ms"] = r.retry_after_ms;
-  if (r.queue_cap != 0)
+  if (r.queue_cap != 0) {
     j["error"]["queue_cap"] = r.queue_cap;
+    j["error"]["kv_blocks_waiting"] = r.blocks_waiting;
+    j["error"]["kv_blocks_needed"] = r.blocks_needed;
+    j["error"]["kv_blocks_held"] = r.blocks_held;
+  }
   res.status = 503;
   res.set_header("Retry-After", std::to_string((r.retry_after_ms + 999) / 1000));
   res.set_content(j.dump(), "application/json");
@@ -219,8 +223,10 @@ void answer_queue_full(httplib::Response &res, const QueueRefusal &r) {
     answer_queue_refusal(
         res, "queue_full",
         std::to_string(r.requests_ahead) + " requests are waiting and the queue holds at most " +
-            std::to_string(r.queue_cap) +
-            " (the sessions the KV pool holds at the per-sequence cap); the request was not queued",
+            std::to_string(r.queue_cap) + ": their prompts and max_tokens need " +
+            std::to_string(r.blocks_waiting) + " of the KV pool's " + std::to_string(r.blocks_held) +
+            " blocks and this request needs " + std::to_string(r.blocks_needed) +
+            "; the request was not queued",
         r);
     return;
   }
@@ -248,6 +254,20 @@ void answer_grammar_timeout(httplib::Response &res, const std::string &message,
   r.waited_ms = now > deadline.start_ns ? (now - deadline.start_ns) / 1000000ull : 0;
   r.retry_after_ms = std::max<uint64_t>(r.waited_ms, deadline.budget_ms);
   answer_queue_refusal(res, "grammar_compile_timeout", message, r);
+}
+
+// The prompt plus max_tokens does not fit this engine (ServeLoop::length_refusal):
+// HTTP 400, invalid_request_error, the reason as the message, as vLLM answers a
+// request past its maximum context length.
+void answer_too_long(httplib::Response &res, const std::string &why) {
+  json j = error_json("this request does not fit this engine: " +
+                          (why.empty() ? std::string("the prompt plus max_tokens is too long")
+                                       : why) +
+                          "; shorten the prompt or lower max_tokens",
+                      "invalid_request_error");
+  j["error"]["code"] = "prompt_too_long";
+  res.status = 400;
+  res.set_content(j.dump(), "application/json");
 }
 
 // A stream's status line goes out before its first chunk, so a stream that
@@ -742,13 +762,7 @@ int HttpServer::prepare_and_bind() {
   // NOTE for metrics: the accept-queue wait in front of this pool is exactly
   // the interval TTFT/E2E exclude. It is load-dependent and the pool size does
   // not bound it — see the handler-entry contract below.
-  size_t http_threads = 256;
-  if (const char *env = std::getenv("TND_SERVER_HTTP_THREADS")) {
-    char *end = nullptr;
-    unsigned long v = std::strtoul(env, &end, 10);
-    if (end != env && v > 0)
-      http_threads = static_cast<size_t>(v);
-  }
+  const size_t http_threads = static_cast<size_t>(http_worker_threads());
   // Size the EVENTS queues from the running config. With no EVENTS
   // provider the call returns at its first branch and usage_events_ stays false.
   //   - HTTP and admin threads: this pool.
@@ -1234,6 +1248,7 @@ int HttpServer::prepare_and_bind() {
     std::shared_ptr<SseSink> sse_sink;
     std::shared_ptr<CollectingSink> collect_sink;
     int prompt_tokens = 0;
+    int max_new_tokens = 0; // after the DEGRADE cap: what the driver checks
     std::string id, model;
     // A thinking reply: DeepSeek-V4 in thinking mode ("reasoning</think>answer",
     // dsv4_reply_view) or a Jinja template with a `<think>` block
@@ -1280,6 +1295,18 @@ int HttpServer::prepare_and_bind() {
       if (idc.max_tokens_cap != 0 && sp.max_new_tokens > 0 &&
           static_cast<uint32_t>(sp.max_new_tokens) > idc.max_tokens_cap) [[unlikely]]
         sp.max_new_tokens = static_cast<int>(idc.max_tokens_cap); // DEGRADE (admission.h)
+      // Prompt plus max_tokens past what this engine can hold is a 400 here,
+      // before submit, so a stream gets it before its first byte. Without this
+      // the driver refused it later with "prompt_too_long" and the client got
+      // 200. ServeLoop::length_refusal is the driver's own check.
+      max_new_tokens = sp.max_new_tokens;
+      if (const std::string why = loop_.length_refusal(static_cast<int64_t>(tokens.size()),
+                                                       sp.max_new_tokens);
+          !why.empty()) {
+        record_pre_submit_failure(TerminalSlot::kFailed400);
+        answer_too_long(res, why);
+        return;
+      }
       // Hermes tags that are special tokens would be stripped before the
       // parser saw them (vLLM Hermes2ProToolParser.adjust_request).
       // A V4 tool request keeps them too: the DSML markup may be special.
@@ -1583,6 +1610,12 @@ int HttpServer::prepare_and_bind() {
         answer_queue_timeout(res, collect_sink->refusal);
         return;
       }
+      if (collect_sink->finish_reason == "prompt_too_long") {
+        // The driver refused it at admission. The pre-submit check above makes
+        // this unreachable from HTTP; it stays so a refusal is never a 200.
+        answer_too_long(res, loop_.length_refusal(prompt_tokens, max_new_tokens));
+        return;
+      }
       if (collect_sink->finish_reason == "error") {
         // The forward ran out of GPU memory twice for this request
         // (ServeLoop::recover_forward_oom_); the server is still serving.
@@ -1752,14 +1785,47 @@ int HttpServer::prepare_and_bind() {
     std::shared_ptr<SseSink> sse_sink;
     std::shared_ptr<CollectingSink> collect_sink;
     int prompt_tokens = 0;
+    int max_new_tokens = 0; // after the DEGRADE cap: what the driver checks
     std::string id, model;
     try {
       TND_MAYBE_FAIL(FailStage::kTokenize);
-      std::vector<int32_t> tokens = tok_.encode(cr.prompt);
+      std::vector<int32_t> tokens =
+          cr.has_prompt_token_ids ? std::move(cr.prompt_token_ids) : tok_.encode_prompt(cr.prompt);
+      // An empty prompt is never scheduled, so the request would wait forever
+      // and hold its client (and, at the queue head, other requests). A token
+      // id past the vocabulary would index past the embedding table.
+      std::string bad;
+      if (tokens.empty())
+        bad = "'prompt' cannot be empty";
+      const int vocab = loop_.mask_vocab_size();
+      for (const int32_t t : tokens)
+        if (vocab > 0 && t >= vocab) {
+          bad = "'prompt' token id " + std::to_string(t) + " is outside the vocabulary (" +
+                std::to_string(vocab) + " ids)";
+          break;
+        }
+      if (!bad.empty()) {
+        record_pre_submit_failure(TerminalSlot::kFailed400);
+        res.status = 400;
+        res.set_content(error_json(bad, "invalid_request_error").dump(), "application/json");
+        return;
+      }
       ServerSamplingParams sp = cr.to_sampling_params();
       if (idc.max_tokens_cap != 0 && sp.max_new_tokens > 0 &&
           static_cast<uint32_t>(sp.max_new_tokens) > idc.max_tokens_cap) [[unlikely]]
         sp.max_new_tokens = static_cast<int>(idc.max_tokens_cap); // DEGRADE (admission.h)
+      // Prompt plus max_tokens past what this engine can hold is a 400 here,
+      // before submit, so a stream gets it before its first byte. Without this
+      // the driver refused it later with "prompt_too_long" and the client got
+      // 200. ServeLoop::length_refusal is the driver's own check.
+      max_new_tokens = sp.max_new_tokens;
+      if (const std::string why = loop_.length_refusal(static_cast<int64_t>(tokens.size()),
+                                                       sp.max_new_tokens);
+          !why.empty()) {
+        record_pre_submit_failure(TerminalSlot::kFailed400);
+        answer_too_long(res, why);
+        return;
+      }
       prompt_tokens = static_cast<int>(tokens.size());
       id = next_id("cmpl-");
       model = model_id_;
@@ -1910,6 +1976,12 @@ int HttpServer::prepare_and_bind() {
         answer_queue_timeout(res, collect_sink->refusal);
         return;
       }
+      if (collect_sink->finish_reason == "prompt_too_long") {
+        // The driver refused it at admission. The pre-submit check above makes
+        // this unreachable from HTTP; it stays so a refusal is never a 200.
+        answer_too_long(res, loop_.length_refusal(prompt_tokens, max_new_tokens));
+        return;
+      }
       if (collect_sink->finish_reason == "error") {
         // The forward ran out of GPU memory twice for this request
         // (ServeLoop::recover_forward_oom_); the server is still serving.
@@ -1938,18 +2010,17 @@ int HttpServer::prepare_and_bind() {
   if (registered != kRouteCount) // a table row with no handler
     throw std::logic_error("http_server: " + std::to_string(registered) + " routes registered, " +
                            std::to_string(static_cast<size_t>(kRouteCount)) + " in the table");
-  bound_port_ = (port_ == 0) ? srv_->bind_to_any_port(host_)
-                             : (srv_->bind_to_port(host_, port_) ? port_ : -1);
+  bound_port_ = tnd::http::bind_server(*srv_, host_, port_, &bind_error_);
   return bound_port_;
 }
 
 void HttpServer::listen_after_bind() { srv_->listen_after_bind(); }
 
 void HttpServer::listen() {
-  // Signature unchanged, so py_module.cpp is untouched. prepare_and_bind()
-  // returning IS the synchronisation a test needs — no sleep.
+  // prepare_and_bind() returning IS the synchronisation a test needs — no
+  // sleep. A second call returns the port Server::serve already bound.
   if (prepare_and_bind() < 0)
-    return;
+    throw std::runtime_error(bind_error_);
   listen_after_bind();
 }
 

@@ -57,6 +57,11 @@ SLACK_MS = 9.0
 # off; `unfreeze` turns it back on only then.
 _DISABLED_BY_FREEZE = False
 
+# How many callers froze and have not yet unfrozen. `gc` is process-wide, so two
+# `InferenceWorker`s share one collector: the first to close must not turn automatic
+# collection back on while the second still serves.
+_FREEZE_OWNERS = 0
+
 
 def freeze_after_warm(label: str, env=None) -> str:
     """Collect once, then move every live object to the permanent generation.
@@ -68,7 +73,8 @@ def freeze_after_warm(label: str, env=None) -> str:
     if env.get("TND_DISABLE_GC_FREEZE", "0") == "1":
         return (f"gc.freeze() skipped [{label}] (TND_DISABLE_GC_FREEZE=1): the served "
                 "steps' collections walk the whole heap")
-    global _DISABLED_BY_FREEZE
+    global _DISABLED_BY_FREEZE, _FREEZE_OWNERS
+    _FREEZE_OWNERS += 1
     t0 = time.perf_counter()
     collected = gc.collect()
     gc.freeze()
@@ -84,8 +90,14 @@ def freeze_after_warm(label: str, env=None) -> str:
 
 
 def unfreeze() -> None:
-    """Undo `freeze_after_warm` (shutdown, before the runner's teardown)."""
-    global _DISABLED_BY_FREEZE
+    """Undo `freeze_after_warm` (shutdown, before the runner's teardown).
+
+    With several owners, only the last call undoes the freeze."""
+    global _DISABLED_BY_FREEZE, _FREEZE_OWNERS
+    if _FREEZE_OWNERS > 1:
+        _FREEZE_OWNERS -= 1
+        return
+    _FREEZE_OWNERS = 0
     try:
         gc.unfreeze()
         if _DISABLED_BY_FREEZE:

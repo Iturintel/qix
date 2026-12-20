@@ -178,6 +178,33 @@ class BindingTest(unittest.TestCase):
         self.assertIsNone(t.error)
         self.assertEqual((control, batch, raw), (tpr.CONTROL_STOP, None, b""))
 
+    def test_capture_rendezvous_waits_for_a_late_rank_zero(self):
+        # 8xH200 GLM-5.2-FP8, 2026-09-28: rank 0 opened its channel minutes
+        # after the followers, and a 30 s capture barrier gave up. Here the
+        # round timeout is 200 ms and rank 0 arrives 600 ms late; the
+        # rendezvous waits for the startup deadline instead.
+        from types import SimpleNamespace
+        from unittest import mock
+        port = _free_port()
+
+        def chan(r):
+            return _paged_core.TpBatchChannel(
+                world_size=2, rank=r, timeout_ms=200,
+                master_addr="127.0.0.1", port=port)
+
+        with mock.patch.object(tpr, "_STARTUP_DEADLINE_MS", 5000):
+            follower = SimpleNamespace(_tp_batch_channel=chan(1))
+            t = _Thread(lambda: tpr.tp_capture_rendezvous(follower))
+            t.start()
+            time.sleep(0.6)
+            tpr.tp_capture_rendezvous(SimpleNamespace(_tp_batch_channel=chan(0)))
+            t.join()
+        self.assertIsNone(t.error)
+
+    def test_capture_rendezvous_is_a_no_op_without_tp(self):
+        from types import SimpleNamespace
+        tpr.tp_capture_rendezvous(SimpleNamespace(_tp_batch_channel=None))
+
     def test_publish_releases_the_gil(self):
         # Rank 0 publishes first and blocks waiting for the follower. If the
         # publish held the GIL, this thread could not wake from sleep to

@@ -209,6 +209,24 @@ class TestWorldOneIsTheSameModel(unittest.TestCase):
         self.assertEqual(group.all_gather_calls, 1)
 
 
+class TestKvHeadReplicationShapes(unittest.TestCase):
+    """World 4 over 2 KV heads (audit MC-2): each rank builds one KV head beside its one query
+    head, so its attention is the unsharded one restricted to that head."""
+
+    def test_world_four_over_two_kv_heads_builds_one_kv_head_per_rank(self):
+        cfg = tiny_config()  # 4 query heads, 2 KV heads
+        for rank in range(4):
+            with self.subTest(rank=rank), tp_env(4, rank):
+                tp = tp_shard_dims(cfg)
+                model = build(cfg)
+                attn = model.layers[0].self_attn
+                self.assertEqual((attn.num_heads, attn.num_kv_heads), (1, 1))
+                self.assertEqual(attn.num_queries_per_kv, 1)
+                self.assertEqual(attn.qkv_proj.weight.shape,
+                                 (tp.q_size + 2 * tp.kv_size, cfg.hidden_size))
+                self.assertEqual(tp.kv_head_lo, rank * 2 // 4)
+
+
 class TestWorldTwoShapes(unittest.TestCase):
     """Constructed module shapes equal the `TpShard` geometry on every rank."""
 

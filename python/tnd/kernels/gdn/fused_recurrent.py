@@ -11,6 +11,12 @@
 # Forward only: the autograd function (its backward raised NotImplementedError) is dropped and
 # the public function calls the forward launcher directly. Upstream does not autotune this
 # kernel; its BV rule moved to `configs.fused_recurrent` unchanged.
+# Added by TND: `state_read_indices`, `state_write_indices` and `state_keep` (see the docstring of
+# `fused_recurrent_gated_delta_rule`). They make each row read its state from, and write it back
+# to, a slot of a state pool in place, as vLLM's `ssm_state_indices` does, so the decode path needs
+# no gather and no scatter of the state. Also `row_frozen` (2026-12-17): a row whose flag is
+# nonzero keeps its state (decay 0, beta 0) and only reads its output, for a decode step that is
+# run again after its state was already advanced (`tnd.kernels.gdn.conv_decode`).
 
 import warnings
 
@@ -30,6 +36,9 @@ from tnd.kernels.gdn.softplus import softplus
     'USE_GV': lambda args: args['gv'] is not None,
     'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
     'STORE_FINAL_STATE': lambda args: args['ht'] is not None,
+    'USE_STATE_INDICES': lambda args: args['state_read_indices'] is not None,
+    'USE_STATE_KEEP': lambda args: args['state_keep'] is not None,
+    'USE_ROW_FROZEN': lambda args: args['row_frozen'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
     'USE_GATE_IN_KERNEL': lambda args: args['A_log'] is not None,
     'HAS_DT_BIAS': lambda args: args['dt_bias'] is not None,
@@ -49,6 +58,10 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     h0,
     ht,
     cu_seqlens,
+    state_read_indices,
+    state_write_indices,
+    state_keep,
+    row_frozen,
     scale,
     T,
     H: tl.constexpr,
@@ -64,6 +77,9 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     IS_BETA_HEADWISE: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
+    USE_STATE_INDICES: tl.constexpr,
+    USE_STATE_KEEP: tl.constexpr,
+    USE_ROW_FROZEN: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GATE_IN_KERNEL: tl.constexpr,
@@ -76,6 +92,23 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     i_v, i_nh = pid % NV, (pid // NV).to(tl.int64)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
+
+    # Element offset of this program's [K, V] state inside `h0` (read) and `ht` (written). Without
+    # indices, row `i_n` owns row `i_n` of both. With indices, it reads slot `state_read_indices[i_n]`
+    # and writes slot `state_write_indices[i_n]` of a pool `[slots, HV, K, V]`. A negative index marks
+    # a padded row: the program returns before any load or store, so `o` stays unwritten for it.
+    if USE_STATE_INDICES:
+        i_slot_r = tl.load(state_read_indices + i_n).to(tl.int64)
+        i_slot_w = tl.load(state_write_indices + i_n).to(tl.int64)
+        if i_slot_r < 0:
+            return
+        if i_slot_w < 0:
+            return
+        base_h0 = (i_slot_r * HV + i_hv) * K*V
+        base_ht = (i_slot_w * HV + i_hv) * K*V
+    else:
+        base_h0 = i_nh * K*V
+        base_ht = base_h0
 
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
@@ -114,11 +147,23 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         b_h = tl.zeros([BK, BV], dtype=tl.float32)
     if USE_INITIAL_STATE:
         if STATE_V_FIRST:
-            p_h0 = h0 + i_nh * K*V + o_v[:, None] * K + o_k[None, :]
+            p_h0 = h0 + base_h0 + o_v[:, None] * K + o_k[None, :]
         else:
-            p_h0 = h0 + i_nh * K*V + o_k[:, None] * V + o_v[None, :]
-        b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+            p_h0 = h0 + base_h0 + o_k[:, None] * V + o_v[None, :]
+        if USE_STATE_KEEP:
+            # `state_keep[i_n] == 0`: the row starts from a zero state. The slot is not read, so
+            # whatever it holds (a recycled slot, the trash slot) cannot reach the row. A scalar
+            # branch, not `mask_h & (b_keep != 0)`: the Triton interpreter refuses `&` between a
+            # block mask and a scalar compare (kernel pre-flight, 2026-12-16), and the branch is
+            # uniform across the program on a GPU.
+            b_keep = tl.load(state_keep + i_n).to(tl.float32)
+            if b_keep != 0:
+                b_h += b_keep * tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+        else:
+            b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
+    if USE_ROW_FROZEN:
+        b_frozen = tl.load(row_frozen + i_n) != 0
     for _ in tl.range(0, T):
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
@@ -143,6 +188,8 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
                 if HAS_DT_BIAS:
                     b_g = b_g + tl.load(dt_bias + i_hv).to(tl.float32)
                 b_g = -exp(b_A) * softplus(b_g)
+            if USE_ROW_FROZEN:
+                b_g = tl.where(b_frozen, 0.0, b_g)
             b_h *= exp(b_g)
 
         if USE_GK:
@@ -159,6 +206,8 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
             else:
                 b_h *= exp(b_gv[None, :])
 
+        if USE_ROW_FROZEN:
+            b_beta = tl.where(b_frozen, 0.0, b_beta)
         if STATE_V_FIRST:
             b_v = b_beta * (b_v - tl.sum(b_h * b_k[None, :], 1))
             b_h += b_v[:, None] * b_k[None, :]
@@ -183,9 +232,9 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
 
     if STORE_FINAL_STATE:
         if STATE_V_FIRST:
-            p_ht = ht + i_nh * K*V + o_v[:, None] * K + o_k[None, :]
+            p_ht = ht + base_ht + o_v[:, None] * K + o_k[None, :]
         else:
-            p_ht = ht + i_nh * K*V + o_k[:, None] * V + o_v[None, :]
+            p_ht = ht + base_ht + o_k[:, None] * V + o_v[None, :]
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
@@ -210,10 +259,34 @@ def fused_recurrent_gated_delta_rule_fwd(
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     out: torch.Tensor | None = None,
+    state_read_indices: torch.Tensor | None = None,
+    state_write_indices: torch.Tensor | None = None,
+    state_keep: torch.Tensor | None = None,
+    row_frozen: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    indexed = state_read_indices is not None
+    if indexed != (state_write_indices is not None):
+        raise ValueError('`state_read_indices` and `state_write_indices` must be passed together.')
+    if indexed:
+        if initial_state is None or not inplace_final_state:
+            raise ValueError('`state_read_indices` needs `initial_state` (the state pool) and '
+                             '`inplace_final_state=True`.')
+        state_shape = (HV, V, K) if state_v_first else (HV, K, V)
+        if tuple(initial_state.shape[1:]) != state_shape:
+            raise ValueError(f'The state pool must be `[slots, {HV}, {state_shape[1]}, {state_shape[2]}]`, '
+                             f'got {tuple(initial_state.shape)}.')
+        for name, t in (('state_read_indices', state_read_indices),
+                        ('state_write_indices', state_write_indices)):
+            if t.dtype not in (torch.int32, torch.int64) or tuple(t.shape) != (N,):
+                raise ValueError(f'`{name}` must be an int32 or int64 tensor of shape [{N}], '
+                                 f'got {t.dtype} {tuple(t.shape)}.')
+    if state_keep is not None and (not indexed or tuple(state_keep.shape) != (N,)):
+        raise ValueError(f'`state_keep` goes with the state indices and has shape [{N}].')
+    if row_frozen is not None and tuple(row_frozen.shape) != (N,):
+        raise ValueError(f'`row_frozen` has shape [{N}], got {tuple(row_frozen.shape)}.')
     BK = triton.next_power_of_2(K)
     cfg = configs.fused_recurrent(q.device, K, V, state_v_first, gk is not None, gv is not None)
     BV = cfg.pop('BV')
@@ -231,6 +304,8 @@ def fused_recurrent_gated_delta_rule_fwd(
         assert initial_state is not None, 'inplace_final_state=True requires an initial_state'
         assert initial_state.is_contiguous()
         # Each program loads its slice of h0 before storing the same slice of ht, so they can alias.
+        # With state indices a program stores slot `write[i]`, which another program may still
+        # read as its `read[j]`: the caller must keep every `write[i]` out of every `read[j]`, `j != i`.
         final_state = initial_state
     elif output_final_state:
         if state_v_first:
@@ -257,6 +332,10 @@ def fused_recurrent_gated_delta_rule_fwd(
         h0=initial_state,
         ht=final_state,
         cu_seqlens=cu_seqlens,
+        state_read_indices=state_read_indices,
+        state_write_indices=state_write_indices,
+        state_keep=state_keep,
+        row_frozen=row_frozen,
         scale=scale,
         T=T,
         H=H,
@@ -296,6 +375,10 @@ def fused_recurrent_gated_delta_rule(
     cu_seqlens: torch.LongTensor | None = None,
     inplace_final_state: bool = False,
     out: torch.Tensor | None = None,
+    state_read_indices: torch.Tensor | None = None,
+    state_write_indices: torch.Tensor | None = None,
+    state_keep: torch.Tensor | None = None,
+    row_frozen: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
@@ -356,6 +439,29 @@ def fused_recurrent_gated_delta_rule(
             Write the final state over `initial_state` (inference only). Default: `False`.
         out (torch.Tensor, Optional):
             Preallocated contiguous output of shape `[B, T, HV, V]` (inference only). Default: `None`.
+        state_read_indices (torch.Tensor, Optional):
+            TND addition. Int32 or int64 tensor of shape `[N]`: sequence `i` starts from slot
+            `state_read_indices[i]` of `initial_state`, which is then a contiguous pool of shape
+            `[slots, HV, K, V]` and not one state per sequence. Needs `inplace_final_state=True` and
+            `state_write_indices`. A negative index marks a padded sequence: the kernel skips it and
+            leaves its `o` unwritten. An index at or past `slots` is not checked (that needs a device
+            sync); the caller keeps every index in range. Default: `None` (sequence `i` uses row `i`).
+        state_write_indices (torch.Tensor, Optional):
+            TND addition. Int32 or int64 tensor of shape `[N]`: sequence `i` stores its final state to
+            slot `state_write_indices[i]` of `initial_state`. It can differ from the read slot. Two
+            sequences can share a write slot only when that slot's content does not matter (TND's
+            trash slot). The kernel reads and writes in place with no ordering between programs, so
+            no write slot of one sequence may be the read slot of another: the gather-then-scatter
+            path reads every state before any store, this one does not.
+        state_keep (torch.Tensor, Optional):
+            TND addition. Tensor of shape `[N]`, float or int, used with the state indices. The slot
+            state is multiplied by `state_keep[i]` as it is loaded. `0` starts the sequence from a zero
+            state and the slot is not read at all, so a recycled slot's content (NaN included) cannot
+            reach it. Default: `None` (every sequence keeps its slot state).
+        row_frozen (torch.Tensor, Optional):
+            TND addition. Tensor of shape `[N]`: a nonzero entry runs that sequence with decay 0 and
+            beta 0, so its state is stored back unchanged and its output reads the stored state. For
+            a decode step run again after the state already holds it. Default: `None`.
 
     Returns:
         o (torch.Tensor):
@@ -410,7 +516,8 @@ def fused_recurrent_gated_delta_rule(
                 f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
                 f"Please flatten variable-length inputs before processing.",
             )
-        if initial_state is not None and initial_state.shape[0] != len(cu_seqlens) - 1:
+        if (initial_state is not None and state_read_indices is None
+                and initial_state.shape[0] != len(cu_seqlens) - 1):
             raise ValueError(
                 f"The number of initial states is expected to be equal to the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
@@ -421,6 +528,10 @@ def fused_recurrent_gated_delta_rule(
             f"For GVA, num_v_heads (HV={HV}) must be evenly divisible by "
             f"num_heads (H={H}), but got HV % H = {HV % H}"
         )
+    if state_read_indices is not None and initial_state is not None and not initial_state.is_contiguous():
+        # The launcher's `input_guard` would copy a non-contiguous pool and the kernel would write
+        # the copy, so every slot update would be lost without an error.
+        raise ValueError('With state indices `initial_state` is written in place and must be contiguous.')
     if scale is None:
         scale = k.shape[-1] ** -0.5
     if beta is None:
@@ -456,6 +567,10 @@ def fused_recurrent_gated_delta_rule(
         state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         out=out,
+        state_read_indices=state_read_indices,
+        state_write_indices=state_write_indices,
+        state_keep=state_keep,
+        row_frozen=row_frozen,
     )
     return o, final_state
 

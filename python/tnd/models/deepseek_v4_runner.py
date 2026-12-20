@@ -1582,40 +1582,78 @@ def fi_warm_shapes(buckets, top_k: int, spec_active: bool, ep_world: int,
     return sorted(shapes)
 
 
+def _even_layer_indices(total: int, limit: int) -> list[int]:
+    """Pick up to ``limit`` evenly spaced, endpoint-inclusive indices from ``range(total)``."""
+    total, limit = int(total), int(limit)
+    if total <= 0 or limit <= 0:
+        return []
+    if total <= limit:
+        return list(range(total))
+    if limit == 1:
+        return [0]
+    return [round(i * (total - 1) / (limit - 1)) for i in range(limit)]
+
+
+def _sample_layers_even(chunks: list[torch.Tensor], max_entries: int, *,
+                        empty_width: int, dtype, device) -> torch.Tensor:
+    """Select up to ``max_entries`` rows evenly across non-empty per-layer tensors.
+
+    Avoids early-layer bias where flattening ``[layers, nb, P, W]`` and slicing
+    ``[:max_entries]`` samples only layer 0. When ``len(chunks) > max_entries``,
+    picks endpoint-inclusive layer indices (including both first and last active
+    layer). Sparse layers yield all their rows and their unused quota is
+    redistributed evenly to the remaining layers."""
+    limit = int(max_entries)
+    if limit <= 0 or not chunks:
+        return torch.zeros((0, int(empty_width)), dtype=dtype, device=device)
+    if len(chunks) > limit:
+        picks = _even_layer_indices(len(chunks), limit)
+        return torch.cat([chunks[i][:1] for i in picks], dim=0)
+    order = sorted(range(len(chunks)), key=lambda i: int(chunks[i].shape[0]))
+    take = [0] * len(chunks)
+    rem = limit
+    for pos, idx in enumerate(order):
+        left = len(order) - pos
+        share = max(1, rem // left) if rem >= left else (1 if rem > 0 else 0)
+        n = min(int(chunks[idx].shape[0]), share)
+        take[idx] = n
+        rem -= n
+    return torch.cat([c[:n] for c, n in zip(chunks, take) if n > 0], dim=0)
+
+
 def packed_lane_rows(entries, max_entries: int = 4096):
     """Nonzero entry rows of a lane stored in a compact format, read back through
-    the lane's own ``load``.
+    the lane's own ``load``, sampled evenly across all layers.
 
     `_PackedEntries` (`tnd.models.deepseek_v4_paged_compressor`) is not a tensor: it
     carries no ``reshape``, so `V4ForCausalLM.kv_lane_samples` cannot flatten it the
     way it flattens a native arena. It is indexed as ``entries[layer, blocks,
-    offsets]`` and unpacks on read. This reads enough blocks to yield up to
-    ``max_entries`` nonzero rows and stops there -- the probe needs a sample, not
-    the arena.
+    offsets]`` and unpacks on read.
 
     Returns ``[N, width]`` with ``N <= max_entries``, empty before any write.
     """
     lane = entries.lane
     dev = lane.data.device
+    limit = int(max_entries)
+    if limit <= 0:
+        return torch.zeros((0, int(lane.width)), dtype=lane.dtype, device=dev)
     epb = max(int(lane.entries_per_block), 1)
-    # read at most 4x the rows asked for, so a sparsely written arena still
-    # yields a sample without walking every block
-    want_blocks = max(1, -(-int(max_entries) // epb)) * 4
+    n_layers = int(lane.layers)
+    # Read at most 4x the rows asked for from the block prefix, so a sparsely
+    # written arena still yields a sample without walking every block.
+    want_blocks = max(1, -(-limit // epb)) * 4
     nb = min(int(lane.num_blocks), want_blocks)
     b = torch.arange(nb, device=dev).repeat_interleave(epb)
     e = torch.arange(epb, device=dev).repeat(nb)
-    kept, n = [], 0
-    for layer in range(int(lane.layers)):
+    layer_ids = _even_layer_indices(n_layers, limit)
+    chunks = []
+    for layer in layer_ids:
         x = entries[layer, b, e]
         x = x[(x != 0).any(-1)]
         if x.shape[0]:
-            kept.append(x)
-            n += int(x.shape[0])
-        if n >= int(max_entries):
-            break
-    if not kept:
-        return torch.zeros((0, int(lane.width)), dtype=lane.dtype, device=dev)
-    return torch.cat(kept)[:int(max_entries)]
+            chunks.append(x)
+    return _sample_layers_even(chunks, limit, empty_width=int(lane.width),
+                               dtype=lane.dtype, device=dev)
 
 
 
@@ -4656,35 +4694,67 @@ class V4ForCausalLM(nn.Module):
             if attn is None or attn.n_heads not in fi_dec._FI_PAGE_MAX_ROWS:
                 self._calibrate_attn_fp8_page()
 
+    def host_tier_spec(self, kv_cache=None):
+        """Declarative `tnd.kv_host_tier.HostTierSpec` for DeepSeek-V4."""
+        from tnd.kv_host_tier import v4_host_tier_spec
+        return v4_host_tier_spec(kv_cache, self)
+
     def kv_lane_samples(self, max_entries: int = 4096) -> dict:
         """``{lane: (values [N, W], rope)}``: entries the model's own writers stored,
         for `tnd.kv_storage.detect_format` (the load-time probe,
         `GenerationModelRunner._decide_kv_lanes`). Up to ``max_entries`` nonzero
-        rows per lane, read from the arenas after a forward (a host read: load
-        time only). Empty before the first forward built the arenas."""
+        rows per lane, sampled evenly across all layers (a host read: load time
+        only). Empty before the first forward built the arenas."""
         out = {}
         if self._win is None or not self._comps:
             return out
         rope = self._window_rope_dim()
+        limit = int(max_entries)
 
         def rows(t, layers_first=True):
             # a lane stored in a compact format is a `_PackedEntries`, not a
             # tensor: it has no `reshape` and must be read through its own `load`
             if not hasattr(t, "reshape"):
-                return packed_lane_rows(t, max_entries)
+                return packed_lane_rows(t, limit)
+            if limit <= 0:
+                return t.reshape(-1, t.shape[-1])[:0]
+            if layers_first and t.ndim >= 3 and t.shape[0] > 1:
+                chunks = []
+                for li in range(int(t.shape[0])):
+                    xl = t[li].reshape(-1, t.shape[-1])
+                    keep = (xl != 0).any(-1)
+                    if bool(keep.any()):
+                        chunks.append(xl[keep])
+                return _sample_layers_even(chunks, limit, empty_width=int(t.shape[-1]),
+                                           dtype=t.dtype, device=t.device)
             x = t.reshape(-1, t.shape[-1])
             keep = (x != 0).any(-1)
-            return x[keep][:max_entries]
+            return x[keep][:limit]
 
         def packed_rows(lane):
-            # a lane stored compactly: the written pages of layer 0, unpacked
-            pages = lane.data[0]
-            blocks = (pages != 0).any(-1).nonzero().flatten()
-            P = lane.entries_per_block
-            blocks = blocks[:max(1, -(-max_entries // P))]
-            b = blocks.repeat_interleave(P)
-            e = torch.arange(P, device=pages.device).repeat(blocks.numel())
-            return rows(lane.load(0, b, e))
+            # a lane stored compactly: written pages sampled evenly across layers
+            n_layers = int(lane.layers)
+            if limit <= 0 or n_layers <= 0:
+                return torch.zeros((0, int(lane.width)), dtype=lane.dtype,
+                                   device=lane.data.device)
+            P = max(1, int(lane.entries_per_block))
+            layer_ids = _even_layer_indices(n_layers, limit)
+            per_layer = max(1, -(-limit // max(1, len(layer_ids))))
+            max_blocks = max(1, -(-per_layer // P))
+            chunks = []
+            for li in layer_ids:
+                pages = lane.data[li]
+                blocks = (pages != 0).any(-1).nonzero().flatten()[:max_blocks]
+                if blocks.numel() == 0:
+                    continue
+                b = blocks.repeat_interleave(P)
+                e = torch.arange(P, device=pages.device).repeat(blocks.numel())
+                vals = lane.load(li, b, e)
+                vals = vals[(vals != 0).any(-1)]
+                if vals.shape[0]:
+                    chunks.append(vals)
+            return _sample_layers_even(chunks, limit, empty_width=int(lane.width),
+                                       dtype=lane.dtype, device=lane.data.device)
 
         win = self._win
         if getattr(win, "page", None) is not None:

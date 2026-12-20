@@ -19,6 +19,7 @@
 #include "csrc/core/indexed_priority_queue.h"
 #include "csrc/core/kv_demand.h"
 #include "csrc/core/prompt_memory_budget.h"
+#include "csrc/core/spec_proposer.h"
 
 namespace tnd {
 
@@ -201,6 +202,28 @@ struct RequestState {
     // Its BlockManager entry then lists exactly those blocks, and
     // num_computed_tokens stays 0.
     bool lpm_hold = false;
+    // State checkpoints (BlockManager::enable_state_checkpoints): the plane
+    // admission took a hold on for a prefix hit (restore_checkpoint), until
+    // schedule() hands it to the request's first row (ScheduleResult::
+    // restore_plane); -1 for none. ckpt_restore_tokens is the hit's token
+    // count, kept until fold_rows_ releases the hold (0: nothing held).
+    // ckpt_restore_missed: a restore at admission found no plane; the request
+    // then recomputes its prompt from token 0 (no fast-forward).
+    int32_t ckpt_restore_plane = -1;
+    int32_t ckpt_restore_tokens = 0;
+    bool ckpt_restore_missed = false;
+    // State checkpoints, save side: the token count of a prompt row's aligned
+    // end (a positive multiple of block_size) whose state the slot holds once
+    // that row's forward ran; 0 for none. Set when schedule() hands out the
+    // prompt row. The request's next row starts there, and schedule() attaches
+    // a plane to that block (checkpoint_block) and names it in the row
+    // (ScheduleResult::save_plane), so the model copies the slot into it before
+    // that row's forward. Cleared when it is handed out or no longer matches.
+    int32_t ckpt_save_due = 0;
+    // turn_tail_tokens() when this request was added: the cut (cut_to_save_edge)
+    // and the turn-end class (turn_end_edge_) read this copy, so a later
+    // measurement cannot move one without the other.
+    int32_t turn_tail = 0;
     int32_t held_blocks = 0;  // blocks of that hold; 0 without one
 
     // Row of the model's per-request state table, in [0, max_num_seqs). The
@@ -397,6 +420,16 @@ struct ScheduleResult {
     // RequestState::slot of the row's request, in [0, max_num_seqs); -1 with
     // request slots off.
     std::vector<int32_t> req_slot;
+    // State checkpoints on: the plane whose saved state the row's slot must
+    // get before the forward (a prefix hit's first step, held by admission
+    // until the step folds), -1 for none. Stale with checkpoints off.
+    std::vector<int32_t> restore_plane;
+    // State checkpoints on: the plane the row's slot must be copied into
+    // before the forward, -1 for none. The row starts at its request's
+    // ckpt_save_due, so the slot holds the state after exactly that many
+    // tokens. Copies run before restores: a plane named here can be named by
+    // a restore only from a later schedule(). Stale with checkpoints off.
+    std::vector<int32_t> save_plane;
     // true for a row of more than one token that carries no drafts (a prompt
     // chunk or a resume replay). A verify row (spec_k > 0) is a decode row.
     std::vector<bool> is_prefill;
@@ -435,6 +468,15 @@ struct ScheduleResult {
     // and on a step that scheduled nothing (its copies ride with the next).
     HostTierCopies host_copies;
 
+    // C++ speculative proposer (NgramSuffixProposer) per-row draft tokens:
+    // flat [max_num_seqs * spec_draft_stride]. Row `out` holds `spec_k[out]`
+    // real draft ids at `spec_draft_tokens[out * spec_draft_stride .. + spec_k[out])`
+    // when `has_cpp_drafts` is true. Untouched (false, stride 0) when no C++
+    // proposer is attached.
+    bool has_cpp_drafts = false;
+    int32_t spec_draft_stride = 0;
+    std::vector<int32_t> spec_draft_tokens;
+
     void resize(int32_t max_num_seqs, int32_t max_blocks) {
         req_ids.resize(max_num_seqs);
         req_indices.resize(max_num_seqs);
@@ -442,6 +484,8 @@ struct ScheduleResult {
         num_computed_tokens.resize(max_num_seqs);
         is_new_request.resize(max_num_seqs);
         req_slot.resize(max_num_seqs);
+        restore_plane.resize(max_num_seqs);
+        save_plane.resize(max_num_seqs);
         is_prefill.resize(max_num_seqs);
         emits_token.resize(max_num_seqs);
         spec_k.resize(max_num_seqs);
@@ -454,6 +498,7 @@ struct ScheduleResult {
         num_scheduled = 0;
         total_tokens = 0;
         num_preempted = 0;
+        has_cpp_drafts = false;
         host_copies.clear();
     }
 };
@@ -938,7 +983,9 @@ public:
     // verify rows are scheduled ahead with a reservation for the fully
     // accepted case and advance num_computed_tokens only at their fold. Test
     // setter today; the serve loop does not call it. Asserts that no drafting
-    // request exists when the value changes.
+    // request exists when the value changes. Mutually exclusive with the
+    // host-side C++ speculative proposer (enable_ngram_proposer): throws
+    // std::logic_error if set true while spec_proposer_ is active.
     void set_spec_overlap_ok(bool ok);
     // BatchAssembler::set_pad_decode_rows: a 1-token row costs two tokens of the
     // step's token budget (the per-token buffers hold the pad); nothing else counts it.
@@ -1065,8 +1112,18 @@ public:
     // and recomputes the same positions on the next step. A row that a fold already finished
     // (FINISHING) is retired. Afterwards the step is forgotten
     // (result_.num_scheduled = 0), so a synchronous fold cannot advance it.
+    // requeue[i] values: 0 abort, 1 retry (an out-of-memory requeue: a good
+    // restore plane is kept), kUndoRestoreMiss (2) retry after a restore miss.
+    // A kUndoRestoreMiss row that carried a state-checkpoint restore plane (a prefix hit
+    // whose plane the model could not copy in) is rewound to token 0: the plane
+    // is dropped, its hold ends, and the request takes no prefix hit again
+    // (ckpt_restore_missed), so its prompt is recomputed. A call whose every
+    // row is kUndoRestoreMiss undoes part of the step: it removes only those
+    // rows from result_ and the fold still advances the others. Any other call
+    // forgets the whole step (above).
     // Invariant: no block the failed step wrote is findable through the prefix
     // hash, and an aborted request's blocks and fit-cap need are released.
+    static constexpr uint8_t kUndoRestoreMiss = 2;
     void undo_failed_rows(const uint64_t* req_ids, const int32_t* num_tokens,
                           const uint8_t* requeue, int32_t n);
     // A cap on prompt rows per step set after an out-of-memory, below the
@@ -1755,8 +1812,42 @@ public:
     // lpm_age_steps > 0 replaces B. Cost: O(1) per finish / admission plus the pinned blocks; a rotation
     // scans the members once.
     static constexpr int64_t kStayMinIdleSteps = 8;
+    // Seating order for waiting turns when the host tier is enabled (plan §17).
+    enum class SeatOrder : uint8_t {
+        kStaySet = 0,
+        kArrival = 1,
+    };
+    // Under the host tier, seat waiting turns in arrival order while the host
+    // tier is spilling and has room for the conversations in play (default
+    // true; false restores the stay set and LPM queue order).
+    void set_kv_host_arrival_order(bool on);
+    bool kv_host_arrival_order() const { return host_arrival_on_; }
+    SeatOrder seat_order() const;
     void set_kv_stay_set(bool on);
     bool kv_stay_set() const { return stay_on_; }
+    // Arrival order under the host tier (2026-12-17, s0 replay of the Qwen3.6 H100 shape). The
+    // scheduler seats waiting turns in arrival order, as if LPM scheduling and the stay set were
+    // off, while seat_order() is kArrival:
+    //   the host tier is on and its spill is open,
+    //   and the conversations in play fit the GPU pool plus the host block slots (KvDemand's
+    //   tokens plus the waiting first turns, scaled to the conversations in play),
+    //   and, with window planes, the conversations in play fit the planes plus host plane slots,
+    //   with the fit cap and prefix caching on, no EP convoy, and LPM or the stay set on.
+    // Why: with the tier on, every stay-set drop already spills its blocks to the host. The
+    // tail of a cache-hit turn is then seat order: a few conversations hold the rows and 98 %
+    // of the pool and the rest wait for the stay bound. Arrival order seats everyone in turn and
+    // the host tier restores what a seat needs. Replay, real SchedulerCore + BlockManager, pool
+    // 969,760 tokens, 295,219 host slots (table in docs/scheduler/ARCHITECTURE.md, 2026-12-17):
+    // 64 sessions p99 wait 71.2 s -> 13.0 s at 141.0 -> 142.2 req/min; 128 sessions 166.2 s ->
+    // 43.2 s at 135.7 -> 136.6 req/min. At 256 sessions the demand passes pool + host slots (1.0
+    // at 570 s of 1,050 s, 1.28 at the end). Arrival order for the whole run lost there (97.3 ->
+    // 91.0 req/min); with this rule the run is in force for 570 s, then off: 97.3 -> 97.4 req/min,
+    // p99 214.1 s -> 218.3 s.
+    // Out of force, every path is today's. The rule reads nothing it did not already hold. It
+    // adds no threshold: the one comparison is the capacity of the two tiers.
+    // set_kv_host_arrival_order(false) is the A/B off switch (default on). seat_order() is the
+    // rule (merged 2026-12-18 from two branches: the demand estimate and the window-plane check
+    // of the Gemini branch, the fit-cap, LPM-or-stay and EP-convoy conditions of this one).
     // The wait bound in rounds, k: B = max(k x round - T, refill). k <= 0
     // (the default): no rotation by the bound, only pins and the admission
     // rule; a due head then exists only when nothing runs. k = 2 is the bound
@@ -1992,6 +2083,10 @@ public:
         int64_t lag_rotations = 0;     // pins dropped for a lagging head
         int64_t lag_skips = 0;         // finishes not pinned for a lagging head
         int64_t pin_passes = 0;        // own-pin requests admitted behind a refused head
+        // Arrival order under the host tier (seat_order(), set_kv_host_arrival_order).
+        bool arrival_order = false;        // in force now
+        int64_t arrival_order_steps = 0;   // steps it was in force
+        int64_t arrival_order_flips = 0;   // changes of the decision
     };
     StaySetStats stay_set_stats() const;
     int64_t stay_bound_steps() const;
@@ -2068,6 +2163,29 @@ public:
     // marks an EOS cut's rollback only for a request still running on the slot
     // its cut row used (ServeLoop::mark_surviving_cuts_).
     int32_t live_spec_slot(uint64_t req_id) const;
+
+    // Model-agnostic C++ n-gram speculative proposer + online adaptive-K
+    // governor (Track C PR 1). Off by default (nullptr): every existing path
+    // stays bit-identical. Call at startup or between steps. Mutually exclusive
+    // with set_spec_overlap_ok(true) (host drafting requires confirmed tokens;
+    // throws std::logic_error if spec_overlap_ok_ is true).
+    void enable_ngram_proposer(const NgramProposerConfig& cfg);
+    void disable_ngram_proposer();
+    bool ngram_proposer_enabled() const { return spec_proposer_ != nullptr; }
+    NgramSuffixProposer* spec_proposer() { return spec_proposer_.get(); }
+    const NgramSuffixProposer* spec_proposer() const { return spec_proposer_.get(); }
+    SpecBudgetGovernor* spec_governor() { return spec_governor_.get(); }
+    const SpecBudgetGovernor* spec_governor() const { return spec_governor_.get(); }
+    void observe_spec_accepts(const int32_t* pos_drafted,
+                              const int32_t* pos_accepted, int32_t k_len) {
+        if (spec_governor_)
+            spec_governor_->observe_accepts(pos_drafted, pos_accepted, k_len);
+    }
+    void observe_spec_step_time(int32_t num_decodes, int32_t num_decode_tokens,
+                                double step_ms) {
+        if (spec_governor_)
+            spec_governor_->observe_step_time(num_decodes, num_decode_tokens, step_ms);
+    }
 
 private:
     int32_t preempt_lowest_priority(int32_t current_i);
@@ -2204,8 +2322,15 @@ private:
         uint32_t gen = 0;             // bumped at every pin, for the idle FIFO
     };
     bool stay_active_() const {
-        return stay_on_ && enable_caching_ && fit_cap_;
+        return stay_on_ && enable_caching_ && fit_cap_ &&
+               seat_order() == SeatOrder::kStaySet;
     }
+    // Once per step, before admission: counts the steps seat_order() is kArrival and its flips
+    // (StaySetStats), then sync_seat_order_() lets go of the stay pins and LPM holds.
+    void seat_order_step_();
+    bool arrival_in_force_ = false;      // the decision the last step took
+    int64_t arrival_order_steps_ = 0;
+    int64_t arrival_order_flips_ = 0;
     // Overfull: KvDemand's demand plus the waiting first-turn prompts exceed
     // the pool, so not every returning conversation can stay cached.
     bool stay_overfull_() const {
@@ -2293,6 +2418,9 @@ private:
     std::vector<std::pair<double, int32_t>> pin_pass_list_;
     size_t pin_pass_at_ = 0;
     void stay_expire_();
+    // Releases stay pins (spilling to host first) and LPM holds, and restores
+    // waiting_ priorities to arrival order when seat_order() is kArrival.
+    void sync_seat_order_();
     const StayMember* stay_find_(int32_t conv) const {
         auto it = stay_.find(conv);
         return it == stay_.end() ? nullptr : &it->second;
@@ -2318,6 +2446,68 @@ private:
     std::vector<int32_t> free_slots_;
     // Return req's slot to free_slots_, if it holds one.
     void release_slot_(RequestState& req);
+    // State checkpoints: copy each scheduled row's pending restore plane into
+    // result_.restore_plane, once, and attach the save planes
+    // (result_.save_plane). schedule_impl_ calls it after the last row is final
+    // (apply_decode_hold_) and before the host tier's copy lists are handed over,
+    // so a spill that a save's take_plane causes rides in the same step's
+    // lists, ahead of the save (HostTierCopies rule 7).
+    void hand_restore_planes_();
+    // Scratch of hand_restore_planes_: the rows given a save plane this call.
+    std::vector<int32_t> save_rows_;
+  public:
+    // State checkpoints: the size of a prompt row that starts at `start` and
+    // would finish its prompt with `num_new` tokens, cut so it ends on the
+    // last block edge before the prompt's end. The tail (fewer than
+    // block_size tokens) runs in the next step, whose row starts on that edge,
+    // so hand_restore_planes_ saves the state there. Without the cut a prompt
+    // whose end is not on an edge leaves its last checkpoint at its last
+    // chunk edge: with 8,192-token chunks the next turn's hit lost up to
+    // 8,191 tokens. Returns `num_new` unchanged when checkpoints are off, the
+    // row already ends on an edge, or either the cut row or the tail would
+    // hold fewer than 2 tokens. Cost: a prompt whose end is not on an edge
+    // takes one more step to its first token (UNMEASURED, PLAN.md G6). Static
+    // and pure, so a test can call it without a scheduler.
+    //
+    // `tail`: the last `tail` tokens of the prompt are ones the conversation's
+    // next turn does not repeat (turn_tail_tokens()), so the cut goes to the
+    // last block edge at or before num_prompt - tail. A row already on an edge
+    // is cut too when its last block holds tail tokens. tail = 0 is the cut
+    // above.
+    static int32_t cut_to_save_edge(int32_t start, int32_t num_new,
+                                    int32_t block_size, bool checkpoints_on,
+                                    int32_t tail = 0);
+    // State checkpoints: the turn tail, the number of tokens at the end of a
+    // prompt that the next turn of the same conversation renders differently.
+    // A chat template appends a generation prompt (Qwen3.6:
+    // "<|im_start|>assistant\n<think>\n"); the next turn re-renders that
+    // assistant turn without it, so a checkpoint inside those tokens is never
+    // hit. and
+    // (Qwen3.6-35B-A3B, c32): 48 of 48 second turns whose
+    // first prompt had p mod 16 >= 4 hit at p rounded down to 16, and 15 of 15
+    // with p mod 16 <= 3 hit nothing (slots 4, 6, 11, 22, 28: p = 11473,
+    // 12323, 11587, 13984, 13442).
+    // Measured, not set: the tokens a conversation's next prompt drops from
+    // the end of its previous one (measure_turn_tail_), under one block, so a
+    // wrong value costs at most one block of recompute per turn. 0 until a
+    // second turn was seen, and with checkpoints off.
+    int32_t turn_tail_tokens() const { return turn_tail_; }
+  private:
+    // turn_tail_tokens(): the measured value, and the ends of recent prompts
+    // (each prompt's length and its last 2 * block_size_ tokens) that a next
+    // turn is compared with. One entry per request row (max_num_seqs_), so a
+    // conversation's next turn finds its previous prompt under concurrency.
+    struct TurnRef { int32_t len = 0; std::vector<int32_t> end; };
+    int32_t turn_tail_ = 0;
+    std::vector<TurnRef> turn_refs_;
+    size_t turn_ref_next_ = 0;
+    void measure_turn_tail_(const int32_t* tokens, int32_t n);
+    // The turn-end save edge of a prompt of n tokens: the last block edge at
+    // or before n - tail (the request's own RequestState::turn_tail).
+    int32_t turn_end_edge_(int32_t n, int32_t tail) const {
+        const int32_t e = std::max(0, n - tail);
+        return e / block_size_ * block_size_;
+    }
 
     // Queues (store indices into requests_)
     std::vector<int32_t> running_;
@@ -2425,6 +2615,7 @@ private:
     bool lpm_hold_ = false;
     std::vector<int32_t> lpm_holders_;  // request indices with lpm_hold set
     int64_t held_blocks_total_ = 0;     // sum of held_blocks over lpm_holders_
+    bool lpm_dirty_ = false;            // Phase 1.5 reordered waiting_ since last arrival sync
     int32_t fit_cap_linger_steps_ = 0;
     struct Linger {
         int64_t expire;  // the clock value at which it ends
@@ -2439,6 +2630,7 @@ private:
     int64_t lpm_reorders_ = 0;
     // Stay set (see set_kv_stay_set).
     bool stay_on_ = false;
+    bool host_arrival_on_ = true;
     absl::flat_hash_map<int32_t, StayMember> stay_;  // key: KvDemand conversation id
     int64_t stay_pinned_blocks_ = 0;
     int32_t stay_pinned_ = 0;
@@ -2480,7 +2672,8 @@ private:
     bool fit_pass_refused_ = false;  // see set_fit_cap_pass_refused
     bool fair_active_() const {
         return fair_on_ && lpm_scheduling_ && enable_caching_ &&
-               (!ep_convoy_ || fair_ep_on_);
+               (!ep_convoy_ || fair_ep_on_) &&
+               seat_order() == SeatOrder::kStaySet;
     }
     double fair_session_turns_ema_ = -1.0;  // L; -1 = no session ended yet
     // Fair share bound (set_kv_fair_share_slack): the slack, and the steps
@@ -2600,6 +2793,8 @@ private:
     // assert overlap_mode_ == false when spec-decode is active, unless
     // set_spec_overlap_ok(true). 0 keeps the assert inert.
     int32_t num_spec_requests_ = 0;
+    // Default FCFS priority (add_request): the arrival ordinal, 1, 2, ...
+    int64_t arrival_seq_ = 0;
     // Live requests that hold a grammar (RequestState::grammar_state). While it
     // is above 0 and overlap mode is on, schedule() keeps a grammar request
     // with a token in flight out of the step, so its token mask is never one
@@ -2638,6 +2833,11 @@ private:
     std::unordered_map<uint64_t, RestoringEntry> restoring_jobs_;
     std::deque<RestoredReadyEntry> restored_ready_;
     std::vector<PendingRestoreJob> pending_restores_;
+
+    // Optional C++ n-gram speculative proposer & online adaptive-K governor
+    // (off / nullptr by default).
+    std::unique_ptr<NgramSuffixProposer> spec_proposer_;
+    std::unique_ptr<SpecBudgetGovernor> spec_governor_;
 };
 
 } // namespace tnd

@@ -18,8 +18,8 @@ uv pip install iturai-qix
 ```
 
 The installer takes the newest release from PyPI. [installation.md](installation.md#install-the-wheel) lists what
-the machine needs, and how to install a wheel you built. PyPI has wheels for Python 3.10 and 3.12; wheels for 3.11
-and 3.13 come with the next release.
+the machine needs, and how to install a wheel you built. PyPI has wheels for Python 3.10 to 3.13 from release 0.1.3
+(0.1.0 and 0.1.2 have 3.10 and 3.12 only).
 
 One line also installs and starts the server, with no environment to manage
 ([installation.md](installation.md#one-line-with-uvx)):
@@ -27,6 +27,11 @@ One line also installs and starts the server, with no environment to manage
 ```bash
 uvx --python 3.12 --from iturai-qix qix-serve --model Qwen/Qwen2.5-7B-Instruct
 ```
+
+Without the prebuilt kernels below, both commands need `g++`, not only `gcc`. FlashInfer compiles its kernels with
+`nvcc` at the first start, and on a machine with `gcc` but no `g++` the server stops at warm-up with
+`gcc: fatal error: cannot execute ‘cc1plus’: execvp: No such file or directory`, then
+`nvcc fatal   : Failed to preprocess host compiler properties.` Install it with `apt-get install g++`.
 
 On a machine with only the NVIDIA driver, add the prebuilt kernels before the first start
 ([installation.md](installation.md#serving-with-the-driver-only) explains each line;

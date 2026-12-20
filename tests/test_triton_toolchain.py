@@ -459,5 +459,64 @@ class RealBinaryTest(unittest.TestCase):
         self.assertEqual(tt.BUNDLED, d100.source)
 
 
+class LauncherCheckTest(unittest.TestCase):
+    """a host that cannot build Triton's C launcher refuses at start, not on the first request."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.inc = os.path.join(self.tmp, "include")
+        os.makedirs(self.inc)
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+
+    def _tool(self, name):
+        path = os.path.join(self.bin, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(path, 0o755)
+
+    def _refusal(self, env, headers=True):
+        if headers:
+            open(os.path.join(self.inc, "Python.h"), "w").close()
+        env = {"PATH": self.bin, **env}
+        with mock.patch.object(tt, "python_include_dir", return_value=self.inc), \
+                mock.patch.object(tt, "detect_capability", return_value=(8, 9)), \
+                mock.patch.object(tt.importlib.util, "find_spec", return_value=object()):
+            return tt.launcher_refusal(env), env
+
+    def test_no_python_h_refuses_with_the_fix(self):
+        self._tool("gcc")
+        why, env = self._refusal({}, headers=False)
+        self.assertIn("no Python.h", why)
+        self.assertIn("python3-dev", why)
+        with mock.patch.object(tt, "launcher_refusal", return_value=why):
+            with self.assertRaises(tt.TritonToolchainRefusal) as cm:
+                tt.require_launcher(env)
+            self.assertIn(tt.LAUNCHER_CHECK_ENV + "=warn", str(cm.exception))
+            with self.assertLogs("tnd.triton_toolchain", logging.WARNING):
+                tt.require_launcher({**env, tt.LAUNCHER_CHECK_ENV: "warn"})
+
+    def test_plain_cc_is_not_a_compiler_triton_uses(self):
+        self._tool("cc")
+        why, _ = self._refusal({})
+        self.assertIn("no C compiler", why)
+        self.assertNotIn("Python.h", why)
+
+    def test_gcc_clang_or_cc_variable_with_headers_passes(self):
+        self._tool("clang")
+        self.assertIsNone(self._refusal({})[0])
+        self.assertIsNone(self._refusal({"CC": "/opt/x/cc"})[0])
+
+    def test_no_gpu_never_refuses(self):
+        with mock.patch.object(tt, "detect_capability", return_value=None), \
+                mock.patch.object(tt, "launcher_missing", return_value=["no C compiler (CC, gcc or clang)"]):
+            self.assertIsNone(tt.launcher_refusal({"PATH": self.bin}))
+
+    def test_debian_posix_local_reads_as_posix_prefix(self):
+        with mock.patch.object(tt.sysconfig, "get_default_scheme", return_value="posix_local", create=True), \
+                mock.patch.object(tt.sysconfig, "get_paths", side_effect=lambda scheme: {"include": "/i/" + scheme}):
+            self.assertEqual("/i/posix_prefix", tt.python_include_dir())
+
+
 if __name__ == "__main__":
     unittest.main()

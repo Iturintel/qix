@@ -22,23 +22,26 @@ function(tnd_resolve_cuda_architectures requested_architectures toolkit_version 
     if(NOT "${requested_architectures}" STREQUAL "")
         set(_tnd_resolved_architectures "${requested_architectures}")
     else()
-        # Pre-Blackwell base list; CUDA 13 dropped Volta (sm_70) and earlier.
-        if("${toolkit_version}" VERSION_GREATER_EQUAL "13.0")
-            set(_tnd_base_architectures "75;80;86;89;90")
-        else()
-            set(_tnd_base_architectures "70;75;80;86;89;90")
-        endif()
+        # No request: build what the release ships. This list is the release
+        # scope in .github/workflows/build-package-release.yml (cuda_arch_core,
+        # cuda_arch_accel, cuda_arch_wheel) and oss/public-release.yml
+        # (WHEEL_CUDA_ARCHS); tests/test_delivery_default_cuda_arch_lists.py
+        # fails when they drift. An sdist or `pip install .` that left out a
+        # shipped arch had no image for that GPU: without 120 an RTX 50-series
+        # or RTX PRO 6000 failed with "no kernel image is available"
+        # (oss/qix_smoke/README.md, 2026-12-03). sm_86 cards run the sm_80
+        # SASS, so 86 is not listed.
+        set(_tnd_release_architectures "80;89;90;100;103;120")
 
-        # Blackwell is not one compute capability: B100/B200/GB200 codegen as
-        # sm_100 (needs CUDA >= 12.8); B300/GB300 NVL72 (Blackwell Ultra) codegens
-        # as the DISTINCT sm_103 (needs CUDA >= 12.9). A toolkit below 12.8
-        # cannot target either and keeps the pre-Blackwell base list.
-        if("${toolkit_version}" VERSION_GREATER_EQUAL "12.9")
-            set(_tnd_resolved_architectures "${_tnd_base_architectures};100;103")
-        elseif("${toolkit_version}" VERSION_GREATER_EQUAL "12.8")
-            set(_tnd_resolved_architectures "${_tnd_base_architectures};100")
-        else()
-            set(_tnd_resolved_architectures "${_tnd_base_architectures}")
+        # A toolkit only drops the targets it cannot emit. sm_100 (B200/GB200)
+        # and sm_120 (RTX 50-series, RTX PRO 6000) need CUDA >= 12.8;
+        # sm_103 (B300/GB300, a target DISTINCT from sm_100) needs >= 12.9.
+        set(_tnd_resolved_architectures "${_tnd_release_architectures}")
+        if("${toolkit_version}" VERSION_LESS "12.9")
+            list(REMOVE_ITEM _tnd_resolved_architectures 103)
+        endif()
+        if("${toolkit_version}" VERSION_LESS "12.8")
+            list(REMOVE_ITEM _tnd_resolved_architectures 100 120)
         endif()
     endif()
 

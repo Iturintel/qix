@@ -137,18 +137,19 @@ class GenericRowCapTest(unittest.TestCase):
         self.assertGreater(share, flat)
         # An operator's value wins over both.
         explicit = _args("x", gpu_memory_utilization=0.5)
+        headroom = max(2.0e9, serve.ENGINE_SHARE_HEADROOM_FRACTION * CARD)
         self.assertEqual(
             serve._estimate_pool_tokens(explicit, 20 * GB, KV_PER_TOKEN, CARD, engine_share=True),
-            serve._estimate_pool_tokens(explicit, 20 * GB, KV_PER_TOKEN, CARD))
+            int((CARD * 0.5 - 20 * GB - headroom) // KV_PER_TOKEN))
 
     def test_the_util_share_is_kept_only_where_kv_growth_keeps_it(self):
         """The estimate follows `Grower`'s rule (`kv_growth_keeps_util_share`), the one the
         measured pool ends on. gpt-oss-120b, one H100, nothing set: the whole card less the
-        weights and the headroom, 6.5 % under the measured pool. An operator's util or an EP
+        weights and the headroom, 1.6 % under the measured pool. An operator's util or an EP
         world keeps the util share free, as the growth does."""
         from tnd.config import default_gpu_memory_utilization
         util = default_gpu_memory_utilization(RUN_CARD)          # 0.891 on this card
-        headroom = max(2.0e9, 0.06 * RUN_CARD)
+        headroom = max(2.0e9, serve.ENGINE_SHARE_HEADROOM_FRACTION * RUN_CARD)
         whole = int((RUN_CARD - RUN_WEIGHTS - headroom) // KV_PER_TOKEN)
         kept = int((RUN_CARD * util - RUN_WEIGHTS - headroom) // KV_PER_TOKEN)
         got = serve._estimate_pool_tokens(_args("x"), RUN_WEIGHTS, KV_PER_TOKEN, RUN_CARD,
@@ -257,3 +258,48 @@ class CheckpointQuantParityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LatentAttentionKvPriceTest(unittest.TestCase):
+    """A latent-attention (MLA) model's pool is priced per latent, not per K/V head.
+
+    GLM-5.2-FP8 on 8x H200 (run 1790617547, 2026-09-28) logged `kv=1277952 B/token, est
+    pool=43735 tokens`, then allocated `78 layers ... latent_dim=576, 26.07 GB` for 311,568
+    tokens: 89,856 B/token. The estimate priced 64 K/V heads where the cache holds one latent
+    of 512 + 64 values per layer."""
+
+    GLM52 = dict(num_hidden_layers=78, num_attention_heads=64, num_key_value_heads=64,
+                 head_dim=64, hidden_size=6144, intermediate_size=12288, vocab_size=154880,
+                 kv_lora_rank=512, qk_rope_head_dim=64)
+
+    def _kv_priced(self, **hf):
+        seen = []
+
+        def record(args, weight_bytes, kv_bytes_per_token, vram_bytes, **kw):
+            seen.append(kv_bytes_per_token)
+            return 300_000
+
+        args = types.SimpleNamespace(
+            max_num_seqs=None, expected_seq_len=0, max_prefill_tokens=None,
+            quantization="skip", model="unused", model_revision=None,
+            trust_remote_code=False, gpu_memory_utilization=None, block_size=16,
+            kv_cache_dtype="auto", expert_parallel_size=1, tensor_parallel_size=1)
+        env = {k: v for k, v in os.environ.items() if k != "TND_MAX_PREFILL_TOKENS"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(serve, "_device_profile", return_value={
+                 "name": "NVIDIA H200", "vram_gb": 150.1, "bandwidth_gbs": 4800.0,
+                 "sms": 132, "cc": "9.0"}), \
+             mock.patch.object(serve, "_estimate_pool_tokens", side_effect=record), \
+             mock.patch.object(serve, "_v41_hf_config",
+                               return_value=types.SimpleNamespace(**hf)):
+            serve._apply_auto_config(args, explicit_max_num_seqs=False)
+        self.assertTrue(seen, "auto-config never priced the pool")
+        return seen[0]
+
+    def test_glm52_is_priced_at_the_latent_the_runner_allocates(self):
+        self.assertEqual(self._kv_priced(**self.GLM52), 78 * (512 + 64) * 2)   # 89,856
+
+    def test_a_model_without_a_latent_keeps_the_k_v_price(self):
+        dense = {k: v for k, v in self.GLM52.items()
+                 if k not in ("kv_lora_rank", "qk_rope_head_dim")}
+        self.assertEqual(self._kv_priced(**dense), 2 * 64 * 64 * 2 * 78)       # 1,277,952

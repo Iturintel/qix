@@ -22,7 +22,8 @@ What this module adds is the config view (`qwen3_moe_config_view`), the per-laye
 
 Not built, and refused rather than run wrong. At construction: tensor parallelism, Qwen3's
 sliding-window option, shared experts (Qwen2-MoE), and FP8 checkpoints whose block is not
-128 x 128. At the first verify step: speculative decoding (`Qwen3MoeDecoderLayer.forward`).
+128 x 128. On speculative verify: an unprepared or absent paged-prefill runner, FP8 KV cache,
+or verify rows outside the prefill segment (`Qwen3MoeDecoderLayer.forward`).
 """
 
 from __future__ import annotations
@@ -116,13 +117,33 @@ class Qwen3MoeDecoderLayer(LlamaDecoderLayer):
 
     def forward(self, hidden_states, residual, positions, kv_cache, slot_mapping, block_table,
                 seq_lens, query_start_loc, num_decodes, num_prefills, rotary, max_seq_len=0,
-                spec_verify_mask=None, num_verify=0):
+                spec_verify_mask=None, num_verify=0, verify_split_plan=None):
         if spec_verify_mask is not None:
-            raise RuntimeError("Qwen3-MoE has no tested speculative-decoding verify path; serve it "
-                               "without a draft model")
+            if int(num_verify) <= 0:
+                raise RuntimeError(
+                    "Qwen3-MoE speculative verify received spec_verify_mask with "
+                    f"num_verify={num_verify}; pass num_verify > 0 or spec_verify_mask=None"
+                )
+            if int(num_prefills) <= 0:
+                raise RuntimeError(
+                    "Qwen3-MoE speculative verify requires verify rows in the prefill segment "
+                    f"(num_verify={num_verify}, num_prefills={num_prefills})"
+                )
+            if getattr(kv_cache, "dtype", None) is torch.float8_e4m3fn:
+                raise RuntimeError(
+                    "Qwen3-MoE speculative verify does not support fp8_e4m3fn KV cache"
+                )
+            prefill_runner = getattr(kv_cache, "_flashinfer_prefill_runner", None)
+            if prefill_runner is None or not getattr(prefill_runner, "_plan_valid", False):
+                raise RuntimeError(
+                    "Qwen3-MoE speculative verify requires a prepared paged-prefill runner on "
+                    "kv_cache (_flashinfer_prefill_runner._plan_valid); refusing prefix-blind "
+                    "fallback"
+                )
         return super().forward(hidden_states, residual, positions, kv_cache, slot_mapping,
                                block_table, seq_lens, query_start_loc, num_decodes, num_prefills,
-                               rotary, max_seq_len, spec_verify_mask, num_verify)
+                               rotary, max_seq_len, spec_verify_mask, num_verify,
+                               verify_split_plan=verify_split_plan)
 
 
 class TndQwen3MoeForCausalLM(TndLlamaForCausalLM):

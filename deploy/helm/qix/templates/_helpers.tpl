@@ -61,3 +61,36 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- fail "replicaCount > 1 needs a cache claim every pod can mount: set cache.persistence.accessModes to [ReadWriteMany] with a StorageClass that supports it, or cache.persistence.enabled=false" }}
 {{- end }}
 {{- end }}
+
+{{/* The pod's RuntimeClass. "auto" (the default) takes the cluster's RuntimeClass "nvidia" when it has one and the pod
+asks for a GPU: k3s and the GPU Operator create it, and on k3s a GPU pod without it starts with no GPU. k3s creates the
+object even on a node with no NVIDIA runtime, so a pod with gpus=0 (which may land on such a node) gets none. "" sets
+none; any other value is used as given. `helm template` cannot read the cluster, so it renders none for "auto". */}}
+{{- define "qix.runtimeClassName" -}}
+{{- if eq (toString .Values.runtimeClassName) "auto" }}
+{{- if and .Values.clusterChecks (gt (int .Values.gpus) 0) }}
+{{- if lookup "node.k8s.io/v1" "RuntimeClass" "" "nvidia" }}nvidia{{ end }}
+{{- end }}
+{{- else }}
+{{- .Values.runtimeClassName | default "" }}
+{{- end }}
+{{- end }}
+
+{{/* How many nodes offer at least `gpus` allocatable nvidia.com/gpu: a number, or "unknown" when the chart cannot
+read the cluster (helm template, a client dry run, or clusterChecks=false). */}}
+{{- define "qix.gpuNodes" -}}
+{{- $nodes := dict }}
+{{- if .Values.clusterChecks }}
+{{- $nodes = lookup "v1" "Node" "" "" }}
+{{- end }}
+{{- if not $nodes.items }}unknown
+{{- else }}
+{{- $n := 0 }}
+{{- range $nodes.items }}
+{{- $alloc := toString (index (default dict .status.allocatable) "nvidia.com/gpu" | default "0") }}
+{{- /* A quantity that is not a plain integer ("1k" for 1000 time-sliced GPUs) is not parsed: such a node counts. */}}
+{{- if or (not (regexMatch "^[0-9]+$" $alloc)) (ge (atoi $alloc) (int $.Values.gpus)) }}{{ $n = add1 $n }}{{ end }}
+{{- end }}
+{{- $n }}
+{{- end }}
+{{- end }}

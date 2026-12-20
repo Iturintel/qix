@@ -97,13 +97,17 @@ def decode_graph_buckets(top: int, convoy: bool, env=None,
     """``(buckets, reason)``: the decode graph buckets to capture, ``top`` (``max_num_seqs``)
     included, and the line that says why.
 
-    - One GPU, replicas, TP: `_DEFAULT_BUCKETS` (powers of two). A batch one row over a bucket
-      pads only itself.
+    - One GPU, replicas, TP: `_CONVOY_BUCKETS`, the same ladder (1, 2, 4, 8, 12, then every 8
+      rows from 16). A batch pads only itself, but a step one row over a power of two still ran
+      the next power of two (33 rows as 64). vLLM captures ``[1, 2, 4] + range(8, 256, 8)`` and
+      SGLang every 8 rows from 16 to 256. The ladder is UNMEASURED on one GPU: the only
+      measurement is the convoy's, below.
     - Under the EP convoy: `_CONVOY_BUCKETS`. The convoy rounds every rank's decode rows up to
       the bucket that holds the WIDEST rank (``T_group``), so one rank one row over a power of
       two doubles every rank's step: on 4x B300 EP4, DeepSeek-V4-Flash, lg4 c128 (arm H,
       2026-11-24) one rank held 33 rows for a whole wave, every rank ran 64 rows, and the
-      client step was 12.43 ms against 11.10 ms in the other waves.
+      client step was 12.43 ms against 11.10 ms in the other waves (the waves at
+      ``T_group`` 32; `` §2.4).
     - ``TND_EP_CONVOY_BUCKETS`` set by the operator (convoy only): that list, for an A/B
       (``1,2,4,8,16,32,64,128`` is the ladder before 2026-11-25).
 
@@ -125,11 +129,14 @@ def decode_graph_buckets(top: int, convoy: bool, env=None,
                "33 rows on one rank -> 64 on all, 12.43 vs 11.10 ms/step); steps "
                "of 8 from 16, SGLang's capture list at --cuda-graph-max-bs 128")
     else:
-        base = _DEFAULT_BUCKETS
-        why = ("powers of two: no convoy, a batch pads only itself (one GPU, replicas, TP; "
-               "UNMEASURED with the convoy ladder)")
+        base = _CONVOY_BUCKETS
+        why = ("every 8 rows from 16 (one GPU, replicas, TP): vLLM captures [1, 2, 4] + "
+               "range(8, 256, 8) and SGLang every 8 rows from 16 to 256, so 33 rows no longer "
+               "replay the 64-row graph; measured on the EP convoy only (4x B300 EP4, 2026-11-24: "
+               "33 rows on one rank -> 64 on all, 12.43 vs 11.10 ms/step); on one GPU "
+               "UNMEASURED")
     buckets = tuple(sorted({b for b in base if b <= top} | ({top} if top > 0 else set())))
-    if convoy and not raw:
+    if not raw:
         old = {b for b in _DEFAULT_BUCKETS if b <= top} | ({top} if top > 0 else set())
         extra = len(set(buckets) - old)
         fams = 1 + max(0, int(lane_families))
@@ -752,7 +759,27 @@ class CUDAGraphRunner:
         self._row_temperature = torch.zeros(max_batch_size, dtype=torch.float32, device=device)
         self._row_top_p = torch.ones(max_batch_size, dtype=torch.float32, device=device)
         self._row_top_k = torch.full((max_batch_size,), -1, dtype=torch.long, device=device)
+        self._row_top_k_i32 = torch.full((max_batch_size,), -1, dtype=torch.int32, device=device)
         self._row_min_p = torch.zeros(max_batch_size, dtype=torch.float32, device=device)
+        # Uniform-cohort static parameter buffers for fused_sample inside CUDA
+        # graphs (populated before capture/replay so the graph body is a single
+        # kernel launch with zero intermediate HBM probability tensors).
+        self._cohort_temperature = torch.zeros(max_batch_size, dtype=torch.float32, device=device)
+        self._cohort_top_p = torch.ones(max_batch_size, dtype=torch.float32, device=device)
+        self._cohort_top_k_i32 = torch.full((max_batch_size,), -1, dtype=torch.int32, device=device)
+        self._cohort_min_p = torch.zeros(max_batch_size, dtype=torch.float32, device=device)
+        self._cohort_filled: tuple | None = None
+        # Capture-safe stateless Philox-4x32-10 RNG state for fused_sample:
+        # distinct per-row initial offsets advance by +1 before every sampling
+        # replay so captured graphs never bake a fixed draw.
+        base_seed = int(torch.initial_seed()) & 0x7FFFFFFFFFFFFFFF
+        self._sample_seeds = torch.full(
+            (max_batch_size,), base_seed, dtype=torch.int64, device=device,
+        )
+        self._sample_offsets = torch.arange(
+            max_batch_size, dtype=torch.int64, device=device,
+        )
+        self._sample_step = 0
 
         # EOS handling: pre-build a constant tensor of EOS IDs for the
         # in-graph `next_tokens == eos_id` check. Empty tensor → no EOS
@@ -986,6 +1013,29 @@ class CUDAGraphRunner:
             self._static_next_tokens[:bucket].copy_(next_tokens)
             self._static_finished_i32[:bucket].copy_(finished.to(torch.int32))
 
+    def _advance_sample_rng(self, bucket: int) -> None:
+        """Advance capture-safe Philox-4x32-10 offsets before a sampling replay."""
+        self._sample_step += 1
+        self._sample_offsets[:bucket].add_(1)
+
+    def _populate_cohort_sampling(
+        self,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        min_p: float,
+        bucket: int,
+    ) -> None:
+        """Fill static uniform-cohort parameter buffers for ``fused_sample``."""
+        key = (float(temperature), float(top_p), int(top_k), float(min_p), int(bucket))
+        if self._cohort_filled == key:
+            return
+        self._cohort_temperature[:bucket].fill_(float(temperature))
+        self._cohort_top_p[:bucket].fill_(float(top_p))
+        self._cohort_top_k_i32[:bucket].fill_(int(top_k))
+        self._cohort_min_p[:bucket].fill_(float(min_p))
+        self._cohort_filled = key
+
     def _forward_and_sample_with_temp(
         self,
         bucket: int,
@@ -997,22 +1047,57 @@ class CUDAGraphRunner:
     ) -> None:
         """Forward + non-greedy sampling chain, captured as one CUDA graph.
 
-        Mirrors `Sampler.sample` (non-greedy branch, repetition_penalty == 1.0):
-        grammar mask -> fp32 cast -> nan_to_num -> temperature scale ->
-        softmax -> optional top-k mask -> optional top-p mask -> optional
-        min-p mask -> renormalise -> multinomial -> EOS check. Outputs written
-        to the static `_static_next_tokens` and `_static_finished_i32` buffers.
+        When the ``fused_sample`` CUDA op is available (csrc/sampling/fused_sample.cu),
+        runs grammar mask, inline nan_to_num, 2-pass radix top-k/top-p/min-p
+        filtering, stateless Philox-4x32-10 draw, and EOS check in ONE kernel
+        launch (both uniform cohorts and ``ROW_SAMPLING_COHORT``). Falls back
+        identically to the eager PyTorch sampling ops when ``fused_sample`` is
+        unavailable.
 
         Scalar args (`temperature`, `top_p`, `top_k`, `min_p`) are baked into
-        the captured ops. Changing any of them requires recapture; see the
+        the captured ops on the fallback path and loaded into static buffers
+        for `fused_sample`. Changing any of them requires recapture; see the
         cohort-cache logic in `run`.
 
         `temperature is None` (ROW_SAMPLING_COHORT) samples each row with its
-        own settings from the `_row_*` static buffers instead
-        (`sampler.sample_rows_tokens`), so nothing is baked in.
+        own settings from the `_row_*` static buffers instead, so nothing is
+        baked in.
         """
         logits = self.model(**forward_kwargs, **self._capture_spec_kwargs(bucket))
         per_req = logits[:bucket]
+
+        if _cops.available("fused_sample"):
+            if temperature is None:
+                temps = self._row_temperature[:bucket]
+                top_ks = self._row_top_k_i32[:bucket]
+                top_ps = self._row_top_p[:bucket]
+                min_ps = self._row_min_p[:bucket]
+            else:
+                capturing = bool(
+                    per_req.is_cuda and torch.cuda.is_current_stream_capturing()
+                )
+                if not capturing:
+                    self._populate_cohort_sampling(
+                        temperature, top_p, top_k, min_p, bucket,
+                    )
+                temps = self._cohort_temperature[:bucket]
+                top_ks = self._cohort_top_k_i32[:bucket]
+                top_ps = self._cohort_top_p[:bucket]
+                min_ps = self._cohort_min_p[:bucket]
+            _cops.fused_sample(
+                per_req,
+                self._u32_logit_bitmasks[:bucket],
+                temps,
+                top_ks,
+                top_ps,
+                min_ps,
+                self._sample_seeds[:bucket],
+                self._sample_offsets[:bucket],
+                self._eos_ids_const,
+                self._static_next_tokens[:bucket],
+                self._static_finished_i32[:bucket],
+            )
+            return
 
         if temperature is None:
             if _cops.available("apply_grammar_penalty"):
@@ -1106,6 +1191,7 @@ class CUDAGraphRunner:
             ("temperature", self._row_temperature, np.float32, 0.0),
             ("top_p", self._row_top_p, np.float32, 1.0),
             ("top_k", self._row_top_k, np.int64, -1),
+            ("top_k", self._row_top_k_i32, np.int32, -1),
             ("min_p", self._row_min_p, np.float32, 0.0),
         ):
             host = np.ascontiguousarray(np.asarray(rows[name], dtype=dtype)[:num_reqs])
@@ -1584,6 +1670,7 @@ class CUDAGraphRunner:
         self._sampling_graphs_fi.clear()
         self._sampling_graphs_mla.clear()
         self._sampling_cohort = None
+        self._cohort_filled = None
 
     def _capture_sampling(
         self,
@@ -1627,6 +1714,9 @@ class CUDAGraphRunner:
             num_prefills=0,
             max_seq_len=0,
         )
+
+        if temperature is not None and _cops.available("fused_sample"):
+            self._populate_cohort_sampling(temperature, top_p, top_k, min_p, bucket)
 
         # Same planning as `_capture` for a model that plans its own attention.
         with (self._own_attention_planned(bucket) if self._own_attention
@@ -1704,6 +1794,9 @@ class CUDAGraphRunner:
             num_prefills=0,
             max_seq_len=capture_seq_len,
         )
+
+        if temperature is not None and _cops.available("fused_sample"):
+            self._populate_cohort_sampling(temperature, top_p, top_k, min_p, bucket)
 
         original_runner = getattr(self.kv_cache, "_flashinfer_runner", None)
         self.kv_cache._flashinfer_runner = runner
@@ -2178,6 +2271,11 @@ class CUDAGraphRunner:
 
         if sampling_cohort == ROW_SAMPLING_COHORT:
             self._populate_row_sampling(row_sampling_cpu, num_reqs, bucket)
+        elif sampling_cohort is not None and _cops.available("fused_sample"):
+            t_c, tp_c, tk_c, mp_c = sampling_cohort
+            self._populate_cohort_sampling(t_c, tp_c, tk_c, mp_c, bucket)
+        if sampling_cohort is not None and _cops.available("fused_sample"):
+            self._advance_sample_rng(bucket)
 
         original_runner = None
         original_mla_runner = None
@@ -2347,7 +2445,64 @@ class CUDAGraphRunner:
     def drop(self, slot) -> None:
         raise RuntimeError("the generic decode graphs are never retired")
 
-    def measure_replay_costs(self) -> None:
+    def replay_cost_key(self, got, fi: bool, mla: bool, extra=None) -> dict:
+        """The start-up cache inputs of `measure_replay_costs`: the bucket list, the bank, the
+        runner's sizes, the model class and its config digest, and ``extra`` (the model
+        runner's dtype, KV layout and checkpoint facts). GPU, driver, software versions and
+        the package's files are added by `tnd.startup_cache.make_key`."""
+        from tnd import startup_cache as sc
+        inputs = {
+            "buckets": [int(b) for b in got],
+            "bank": "MLA" if mla else ("FlashInfer" if fi else "built-in"),
+            "model": type(self.model).__name__,
+            "config": sc.config_digest(getattr(self.model, "config", None)),
+            "max_batch_size": int(self.max_batch_size),
+            "max_blocks_per_seq": int(self.max_blocks_per_seq),
+            "vocab": int(self.vocab_size),
+        }
+        if extra:
+            inputs["extra"] = dict(extra)
+        return inputs
+
+    def _time_bucket_replays(self, got, fi: bool, mla: bool) -> dict:
+        """``{bucket: median device ms of one replay}`` with every row a dummy.
+
+        One `run` per bucket populates the static buffers and plans attention once. The timed
+        calls then replay the captured graph alone, under the same plan: dummy rows give the
+        same plan on every replay, and the decode-step price is the replay's device time,
+        not the host's planning. Before this, each timed call re-ran `run`; gpt-oss's sink
+        runners plan a graph step from device lengths, so each plan waited for the stream,
+        no timing could be proven GPU-bound, and `gpu_ms` ran all its tries with a growing
+        pre-roll (1x H100: 78 s for 64 buckets, 13 runs per bucket)."""
+        from tnd.graph_fit import time_replays
+        bank = self._graphs_mla if mla else (self._graphs_fi if fi else self._graphs)
+        costs = {}
+        with torch.inference_mode():
+            for b in got:
+                a = dict(
+                    token_ids_cpu=np.ones(b, dtype=np.int32),
+                    positions_cpu=np.zeros(b, dtype=np.int32),
+                    slot_mapping_cpu=np.full(b, -1, dtype=np.int32),
+                    block_table_cpu=np.zeros((b, self.max_blocks_per_seq), dtype=np.int32),
+                    seq_lens_cpu=np.ones(b, dtype=np.int32),
+                    query_start_loc_cpu=np.arange(b + 1, dtype=np.int32),
+                    sample_indices_cpu=np.arange(b, dtype=np.int32),
+                    # every token allowed, as the C++ assembler publishes
+                    # it with no grammar (populate requires the array)
+                    logit_bitmasks_cpu=np.full(
+                        (b, (self.vocab_size + 31) // 32), -1, dtype=np.int32),
+                    flashinfer_active=fi, mla_active=mla, _bucket=b, _dummy_rows=True)
+                self.run(**a)          # populate + plan once for this bucket
+                graph = bank[b]
+                # A model that plans its own attention keeps its graph runners and ring
+                # rows mounted for the replays, as `run` does (one plan per bucket).
+                ctx = (self._own_attention_planned(b, live=None) if self._own_attention
+                       else contextlib.nullcontext())
+                with ctx:
+                    costs[b] = time_replays(graph.replay, gpu=True)
+        return costs
+
+    def measure_replay_costs(self, key_inputs=None) -> None:
         """Price each captured bucket for the graph planner's seed: the median device ms
         of one greedy replay with every row a dummy (token 1, position 0, slot -1,
         block 0, length 1 -- the capture's own seeds, so a replay writes no KV).
@@ -2355,31 +2510,38 @@ class CUDAGraphRunner:
         the same in every cover, so these prices are what a split saves or spends.
         Measures the family `captured_buckets` reports (MLA, else FlashInfer, else
         the built-in kernel). Any failure leaves `_replay_cost` None: the planner
-        then has no prices and replays the smallest bucket that holds a batch."""
-        from tnd.graph_fit import time_replays
+        then has no prices and replays the smallest bucket that holds a batch.
+
+        The prices are kept in the start-up cache (`tnd.startup_cache.measured`, entry
+        ``decode_graph_replay_costs``), keyed on the GPU, driver, software, the package's
+        files, the set ``TND_*`` flags, the bucket list and `replay_cost_key`'s sizes plus
+        ``key_inputs`` (the model runner's checkpoint and KV facts). A later start with the
+        same key reads them and replays nothing. ``key_inputs`` None: measured, not cached."""
+        from tnd import startup_cache as sc
         got = self.captured_buckets
         if not got:
             return
         mla = self._mla_template is not None
         fi = not mla and self._fi_template is not None
-        costs = {}
+
+        def decode(stored):
+            out = {int(b): float(ms) for b, ms in stored.items()}
+            if sorted(out) != sorted(int(b) for b in got):
+                raise ValueError(f"entry prices buckets {sorted(out)}, captured {list(got)}")
+            return out
+
         try:
-            with torch.inference_mode():
-                for b in got:
-                    a = dict(
-                        token_ids_cpu=np.ones(b, dtype=np.int32),
-                        positions_cpu=np.zeros(b, dtype=np.int32),
-                        slot_mapping_cpu=np.full(b, -1, dtype=np.int32),
-                        block_table_cpu=np.zeros((b, self.max_blocks_per_seq), dtype=np.int32),
-                        seq_lens_cpu=np.ones(b, dtype=np.int32),
-                        query_start_loc_cpu=np.arange(b + 1, dtype=np.int32),
-                        sample_indices_cpu=np.arange(b, dtype=np.int32),
-                        # every token allowed, as the C++ assembler publishes
-                        # it with no grammar (populate requires the array)
-                        logit_bitmasks_cpu=np.full(
-                            (b, (self.vocab_size + 31) // 32), -1, dtype=np.int32),
-                        flashinfer_active=fi, mla_active=mla, _bucket=b, _dummy_rows=True)
-                    costs[b] = time_replays(lambda: self.run(**a), gpu=True)
+            if key_inputs is None:
+                # no checkpoint facts: a key without them could hand one checkpoint's
+                # prices to another, so measure and keep nothing
+                costs = self._time_bucket_replays(got, fi, mla)
+            else:
+                costs = sc.measured(
+                    "decode_graph_replay_costs", self.replay_cost_key(got, fi, mla, key_inputs),
+                    lambda: self._time_bucket_replays(got, fi, mla),
+                    code=sc.tnd_package_files(), env_names=sc.server_env_names(),
+                    encode=lambda c: {str(b): float(ms) for b, ms in c.items()},
+                    decode=decode, device=self.device, describe=f"{len(got)} buckets")
         except Exception as e:  # noqa: BLE001 -- the padded single replay stays
             logger.warning("decode graph replay costs not measured (%s); no best-fit split", e)
             return

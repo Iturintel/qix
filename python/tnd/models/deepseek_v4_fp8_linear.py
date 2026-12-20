@@ -144,6 +144,24 @@ def kv_fp8_enabled(flag: bool | None = None) -> bool:
     return bool(flag) if flag is not None else os.environ.get("TND_V4_KV_FP8") == "1"
 
 
+#: The routes that only read a weight in 128x128 scale blocks: DeepGEMM's scale layout
+#: (`deepgemm_ops.fp8_weight_scales`) is 128x128, and ``auto`` measures its routes on
+#: 128x128 weights (`v4_dense_select.measure`).
+_BLOCK128_ONLY = ("deepgemm", "auto")
+
+
+def _gemm_for_block(gemm: str | None, block: int) -> str | None:
+    """The environment's GEMM for a layer of ``block`` x ``block`` scales.
+    DeepSeek-V4.1 stores 32x32 blocks. With DeepGEMM installed, `fp8_gemm_backend` says
+    ``auto``, and the DeepGEMM route then died at load on the first V4.1 weight ("scale
+    grid (40, 160) does not cover a [1280, 5120] weight in 128x128 blocks", 4x B200,
+    2026-12-15). Such a layer takes ``mx`` (which reads any block, `act_block`) where it
+    runs, else ``triton``."""
+    if gemm in _BLOCK128_ONLY and block != FP8_BLOCK:
+        return "mx" if mx_gemm_supported() else "triton"
+    return gemm
+
+
 class Fp8BlockLinear(nn.Module):
     """``F.linear`` whose weight is the checkpoint's fp8 bytes and E8M0 grid.
 
@@ -158,7 +176,7 @@ class Fp8BlockLinear(nn.Module):
         self.in_features = in_features
         self.out_features = out_features
         self.block = block
-        gemm = gemm or fp8_gemm_backend() or "triton"
+        gemm = gemm or _gemm_for_block(fp8_gemm_backend(), block) or "triton"
         if gemm not in FP8_GEMMS:
             raise ValueError(f"gemm={gemm!r}; expected one of {FP8_GEMMS}")
         self.gemm = gemm

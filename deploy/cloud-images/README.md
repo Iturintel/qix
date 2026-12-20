@@ -3,8 +3,11 @@
 A qix cloud image is a machine image that starts qix when the machine boots. You launch a GPU machine from it, give it
 the model in the user-data, and read one `READY` line on the serial console when the server answers.
 
-**Not built yet, and waiting for the container image.** The build pulls `ghcr.io/iturintel/qix`, which is not
-published yet, so a build fails today. No image has been built from this template ([Not verified](#not-verified)).
+**Google Cloud: built, booted and public. AWS and Azure: not built yet.** On 2026-12-16 the Google Cloud build made
+image `qix-20261216142530` (family `qix`, project `iturai-qix-images`, 150 GB) from the container
+`ghcr.io/iturintel/qix:0.1.3-cu12`. A `g2-standard-8` machine with one L4 booted it and answered a chat request
+([Tested](#tested)). Anyone with a Google account can launch it ([Use the public Google Cloud
+image](#use-the-public-google-cloud-image)). No AWS or Azure image has been built, and none is published.
 
 Each image starts from its cloud's GPU base image, which already holds the NVIDIA driver:
 
@@ -18,8 +21,8 @@ The qix container uses CUDA 12.9, which needs NVIDIA driver 575 or later on the 
 the one with driver 580; a family with an older driver (such as `...-nvidia-570`) boots, but qix cannot use the GPU.
 
 The build adds docker and the NVIDIA container toolkit when the base image lacks them, pulls the qix container
-(`ghcr.io/iturintel/qix:<version>-cu12`), and installs three systemd units and one script. No image is published by
-this repository; you build your own in your own account.
+(`ghcr.io/iturintel/qix:<version>-cu12`), and installs three systemd units and one script. For Google Cloud you can
+launch the public image; for AWS and Azure you build your own in your own account.
 
 ## What happens at boot
 
@@ -145,13 +148,41 @@ packer build -only='azure-arm.qix' \
 The build machine needs no GPU. Google Cloud and Azure default to a CPU machine type (`n1-standard-4`,
 `Standard_D4s_v5`). AWS defaults to `g4dn.xlarge`, a GPU instance, though the build uses no GPU; pass
 `-var aws_instance_type=<type>` for a cheaper one: any type the base AMI boots on works. Each build takes the time to
-boot the base image, install the packages and pull the container. Every variable, with its default, is in
-[qix.pkr.hcl](qix.pkr.hcl).
+boot the base image, install the packages and pull the container: the Google Cloud build took 11 min 36 s (Packer
+1.16.3). Every variable, with its default, is in [qix.pkr.hcl](qix.pkr.hcl).
+
+`qix_image` defaults to `ghcr.io/iturintel/qix:0.1.3-cu12`, a version tag. It does not default to `:latest`, because
+a tag like that can be moved to another build, and then two builds of the same template would differ. Pass
+`-var qix_image=...` to bake in another version.
+
+## Use the public Google Cloud image
+
+The image family `qix` in project `iturai-qix-images` is public: any signed-in Google account may
+launch its image. The machine runs in your own project, so you need GPU quota there. The image holds qix 0.1.3
+(`ghcr.io/iturintel/qix:0.1.3-cu12`) and is 150 GB, so the boot disk must be 150 GB or more.
+
+In the Google Cloud console, open Compute Engine > VM instances > Create instance and set:
+
+- Machine type: a GPU type with enough GPU memory for the model. The machine type brings the GPU: `g2-standard-8` has
+  one L4, an `a2-` type has A100s, an `a3-` type has H100s. Only the L4 has been tested.
+- Boot disk: Custom images, project `iturai-qix-images`, image family `qix` (the newest image in the family), size
+  150 GB or more. To pin one image, pick it by name (the top of this page names it) instead of the family.
+- Availability policy: on host maintenance, terminate. A GPU machine cannot live-migrate.
+- Metadata: key `user-data`, value one `KEY=value` per line (see [Settings](#settings)), for example
+  `QIX_MODEL=Qwen/Qwen2.5-7B-Instruct`.
+
+Then:
+
+- The serial console (VM instance details > Logs > Serial port 1) prints a line that starts with `qix: READY` once
+  the model has loaded.
+- Reach qix through an SSH tunnel from your machine to port 8000 of the instance, for example
+  `ssh -L 8000:127.0.0.1:8000 <user>@<external IP>`, then `curl http://127.0.0.1:8000/v1/models`. qix listens on
+  `127.0.0.1:8000` only.
 
 ## Launch a machine
 
-Pick a GPU machine type with enough GPU memory for the model. Give the boot disk room for the model: the examples use
-200 GB.
+This section launches an image you built yourself. Pick a GPU machine type with enough GPU memory for the model. Give
+the boot disk room for the model: the examples use 200 GB.
 
 ### AWS
 
@@ -242,11 +273,28 @@ After a change to the user-data (stop the machine, edit, start), the next boot r
 | [files/qix-ready.service](files/qix-ready.service) | prints the READY line |
 | [files/README.txt](files/README.txt) | the short guide installed on the machine |
 
+## Tested
+
+On 2026-12-16, on Google Cloud only:
+
+- Build: `packer build -only='googlecompute.qix' -var qix_image=ghcr.io/iturintel/qix:0.1.3-cu12
+  -var gcp_project_id=<project>`, with every other variable at its default, finished in 11 min 36 s (Packer 1.16.3).
+  It made the 150 GB image in family `qix` named at the top of this page. The default base family
+  `common-cu129-ubuntu-2204-nvidia-580` exists and built.
+- Boot: a `g2-standard-8` machine (one L4) started from that image, with one line in the `user-data` metadata key:
+  `QIX_MODEL=Qwen/Qwen2.5-0.5B-Instruct`.
+  - `qix-firstboot doctor` printed `No failures, 0 warning(s)`.
+  - The serial console printed `qix: READY http://127.0.0.1:8000 model Qwen/Qwen2.5-0.5B-Instruct (135 s)`.
+  - The container was healthy and bound `127.0.0.1:8000` only.
+  - A chat request over SSH answered.
+
 ## Not verified
 
-No image has been built from this template, and no machine has booted one. The template passes `packer init`, `packer
-fmt -check` and `packer validate` (Packer 1.11.2), the three units pass `systemd-analyze verify` on Ubuntu 22.04 and
-24.04, the scripts pass `shellcheck`, and the user-data handling of `qix-firstboot` is tested against a fake metadata
-service for each cloud (`tests/test_cloud_image_delivery.py`). The base image names were taken from each cloud's
-documentation and have not been checked against a live account; if a cloud retires one, change the variable for it. The
-NVIDIA driver version of the AWS and Azure base images has not been checked against the 575 minimum.
+No AWS or Azure image has been built from this template, and no machine has booted one. Only one model
+(`Qwen/Qwen2.5-0.5B-Instruct`) and one GPU (L4) were tried on Google Cloud: no multi-GPU machine, no A100, no H100.
+The template passes `packer init`, `packer fmt -check` and `packer validate` (Packer 1.11.2), the three units pass
+`systemd-analyze verify` on Ubuntu 22.04 and 24.04, the scripts pass `shellcheck`, and the user-data handling of
+`qix-firstboot` is tested against a fake metadata service for each cloud (`tests/test_cloud_image_delivery.py`). The
+AWS and Azure base image names were taken from each cloud's documentation and have not been checked against a live
+account; if a cloud retires one, change the variable for it. The NVIDIA driver version of the AWS and Azure base
+images has not been checked against the 575 minimum.

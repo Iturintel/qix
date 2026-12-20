@@ -66,6 +66,18 @@ def test_flagged_rows_read_their_request_slot_into_their_token_position():
     assert token_ids.tolist() == [1234, 0, 5678]
 
 
+def test_a_flagged_row_outside_the_step_raises_on_the_host():
+    # a bad in-flight index was a device-side assert that killed the server.
+    # Row 1 is flagged with no token (an empty row) and row 2 has request index -1.
+    r = _runner()
+    r._ensure_last_token_store(10)
+    batch = {"row_token_in_flight": np.array([1, 1, 1], np.uint8),
+             "req_indices": np.array([7, 2, -1], np.int32),
+             "query_start_loc": np.array([0, 1, 1, 2], np.int32)}
+    with pytest.raises(RuntimeError, match=r"in-flight rows \[1, 2\] would index outside"):
+        r._in_flight_inputs(batch, 3)
+
+
 def test_the_store_grows_and_keeps_its_tokens():
     r = _runner()
     store = r._ensure_last_token_store(5)

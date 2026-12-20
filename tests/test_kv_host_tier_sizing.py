@@ -257,28 +257,50 @@ def test_serve_publishes_the_tier_and_drops_hand_set_env(monkeypatch):
 def test_serve_default_rule(monkeypatch):
     """No flag: auto for a cache family in `HOST_TIER_DEFAULT_FAMILIES` with prefix
     caching and one GPU; off for every other family, no prefix caching, TP and EP
-    . The shipped list holds "v4" only (its rule
-    is `test_serve_default_rule_v4_is_auto_and_demand_armed`), so dense is off;
-    the rule is checked with "dense" added."""
+    . Families are resolved declaratively through
+    `HostTierSpec` (`host_tier_spec_for`). The shipped list holds "v4" only, so
+    dense and mla stay off until listed or explicitly enabled."""
     serve = pytest.importorskip("tnd.serve")
     import torch
     from tnd.kv_cache import MLAPagedKVCache, PagedKVCache, V4PagedKVCache
+    from tnd.kv_host_tier import HostTierSpec, PoolTensor
     dense = PagedKVCache(num_layers=1, num_kv_heads=1, head_dim=8, num_blocks=4,
                          block_size=4, dtype=torch.float16, device="cpu")
+    mla = MLAPagedKVCache(num_layers=1, num_blocks=4, block_size=4,
+                          kv_lora_rank=8, qk_rope_head_dim=4,
+                          dtype=torch.float16, device="cpu")
     v4 = object.__new__(V4PagedKVCache)
-    mla = object.__new__(MLAPagedKVCache)
+    v4_buf = torch.empty((1, 4, 8), dtype=torch.bfloat16)
+    v4_model = types.SimpleNamespace(
+        host_tier_spec=lambda _kv=None: HostTierSpec(
+            family="v4",
+            spaces={"blocks": [PoolTensor("entries", lambda: v4_buf, axis=1)]},
+            logical_gpu_blocks=4,
+        )
+    )
+    unsupported = object()
     assert serve.host_tier_cache_family(dense) == "dense"
-    assert serve.host_tier_cache_family(v4) == "v4"
-    assert serve.host_tier_cache_family(mla) == "other"
+    assert serve.host_tier_cache_family(mla) == "mla"
+    assert serve.host_tier_cache_family(v4, v4_model) == "v4"
+    assert serve.host_tier_cache_family(v4) == "other"       # V4 arenas live on the model
+    assert serve.host_tier_cache_family(unsupported) == "other"
     assert serve.HOST_TIER_DEFAULT_FAMILIES == ("v4",)
     gib, why = serve.default_kv_host_tier(_args(), dense)
     assert gib == 0.0 and "not measured" in why              # shipped: off
+    gib, why = serve.default_kv_host_tier(_args(), mla)
+    assert gib == 0.0 and "mla cache: not in serve.HOST_TIER_DEFAULT_FAMILIES" in why
     monkeypatch.setattr(serve, "HOST_TIER_DEFAULT_FAMILIES", ("dense",))
     gib, _ = serve.default_kv_host_tier(_args(), dense)
     assert gib is None                                       # auto, once a family is listed
-    for args, cache in ((_args(prefix_caching=False), dense), (_args(tensor_parallel_size=2), dense),
-                        (_args(expert_parallel_size=4), dense), (_args(), v4), (_args(), mla)):
-        gib, why = serve.default_kv_host_tier(args, cache)
+    for args, cache, model in (
+        (_args(prefix_caching=False), dense, None),
+        (_args(tensor_parallel_size=2), dense, None),
+        (_args(expert_parallel_size=4), dense, None),
+        (_args(), v4, v4_model),
+        (_args(), mla, None),
+        (_args(), unsupported, None),
+    ):
+        gib, why = serve.default_kv_host_tier(args, cache, model=model)
         assert gib == 0.0 and why
 
 
@@ -610,18 +632,29 @@ def test_serve_default_rule_v4_is_auto_and_gated(monkeypatch):
     behind the one-pool floor, gated, also under EP (UNMEASURED there);
     TP stays refused and an explicit size still wins and arms at start."""
     serve = pytest.importorskip("tnd.serve")
+    import torch
     from tnd.kv_cache import V4PagedKVCache
+    from tnd.kv_host_tier import HostTierSpec, PoolTensor
     for name in ("TND_EP_WORLD_SIZE", "TND_TP_WORLD_SIZE"):
         monkeypatch.delenv(name, raising=False)
     v4 = object.__new__(V4PagedKVCache)
-    gib, why = serve.default_kv_host_tier(_args(), v4)
+    v4_buf = torch.empty((1, 4, 8), dtype=torch.bfloat16)
+    v4_model = types.SimpleNamespace(
+        host_tier_spec=lambda _kv=None: HostTierSpec(
+            family="v4",
+            spaces={"blocks": [PoolTensor("entries", lambda: v4_buf, axis=1)]},
+            logical_gpu_blocks=4,
+        )
+    )
+    gib, why = serve.default_kv_host_tier(_args(), v4, model=v4_model)
     assert gib is None and "gated" in why and "UNMEASURED" in why and "17 %" in why
-    gib, why = serve.default_kv_host_tier(_args(expert_parallel_size=8), v4)
+    gib, why = serve.default_kv_host_tier(_args(expert_parallel_size=8), v4, model=v4_model)
     assert gib is None and "UNMEASURED under EP" in why
-    assert serve.default_kv_host_tier(_args(tensor_parallel_size=2), v4)[0] == 0.0
+    assert serve.default_kv_host_tier(_args(tensor_parallel_size=2), v4, model=v4_model)[0] == 0.0
 
     class Runner:
         kv_cache = v4
+        model = v4_model
         asked = []
 
         def enable_kv_host_tier(self, gib, min_pools=0.0, share=1, **kw):
@@ -730,3 +763,664 @@ def test_tier_and_http_count_sessions_at_the_context_cap():
     host_tokens = over * 128
     assert http_sessions_held(pool_tokens, host_tokens, cap) == 128
     assert http_sessions_held(pool_tokens, host_tokens, pool_tokens // 128) > 4 * 128
+
+
+def test_host_tier_spec_protocol_for_mla_v41_qwen_and_window_ring(monkeypatch):
+    """`host_tier_spec_for` and `build_host_tier` work declaratively across
+    `MLAPagedKVCache`, `ArenaOwnedKVCache`, `WindowRingKV`-bearing dense caches,
+    and Qwen3.5/3.6 hybrid state-checkpoint models."""
+    import torch
+    from test_model_runner_kv_host_tier_copy import FakeGpu
+    from tnd.kv_cache import ArenaOwnedKVCache, MLAPagedKVCache, PagedKVCache, WindowRingKV
+    from tnd.kv_host_tier import (
+        StateCheckpointPolicy, build_host_tier, check_against_spec, host_tier_spec_for,
+        pool_tensors_for,
+    )
+    from tnd.kv_spec import WindowRingLayout, mla_cache_spec
+
+    # 1. MLA cache: host_tier_spec_for + build_host_tier succeed on CPU
+    mla = MLAPagedKVCache(num_layers=2, num_blocks=8, block_size=4,
+                          kv_lora_rank=16, qk_rope_head_dim=8,
+                          dtype=torch.bfloat16, device="cpu")
+    mspec = host_tier_spec_for(mla)
+    assert mspec.family == "mla" and mspec.logical_gpu_blocks == 8
+    assert pool_tensors_for(mla)["blocks"][0].name == "latent"
+    cspec = mla_cache_spec(num_layers=2, kv_lora_rank=16, qk_rope_head_dim=8,
+                           dtype=torch.bfloat16)
+    tier = build_host_tier(
+        mla, gib=0.01, max_copy_per_step=2, device="cpu",
+        meminfo=(64 * GIB, 48 * GIB), spec=cspec, gpu=FakeGpu(), pin_host=False,
+    )
+    assert tier is not None and tier.host_slots("blocks") > 0
+    tier.close()
+
+    # 2. ArenaOwnedKVCache without model raises ValueError; without hook raises NotImplementedError
+    arena = ArenaOwnedKVCache(num_layers=2, num_kv_heads=1, head_dim=16, num_blocks=4,
+                              block_size=16, dtype=torch.bfloat16, device="cpu",
+                              arena_bytes_per_block=1024)
+    with pytest.raises(ValueError, match="needs the model"):
+        host_tier_spec_for(arena)
+    with pytest.raises(NotImplementedError, match="host_tier_spec"):
+        host_tier_spec_for(arena, object())
+
+    # 3. Dense PagedKVCache with attached WindowRingKV exposes refill_tokens
+    dense = PagedKVCache(num_layers=2, num_kv_heads=2, head_dim=8, num_blocks=6,
+                         block_size=16, dtype=torch.bfloat16, device="cpu")
+    layout = WindowRingLayout(window=128, window_layers=(0, 2), full_layers=(1, 3))
+    dense.window_ring = WindowRingKV(layout, max_seqs=2, block_size=16, num_kv_heads=2,
+                                     head_dim=8, dtype=torch.bfloat16, device="cpu")
+    dspec = host_tier_spec_for(dense)
+    assert dspec.refill_tokens == layout.refill_blocks(16) * 16
+
+    # 4. Qwen3.5/3.6 hybrid model returns StateCheckpointPolicy and matches CacheSpec planes
+    from test_qwen3_x_moe_state_checkpoint import BLOCK, CFG, SLOTS
+    from tnd.models.qwen3_x_moe import STATE_CHECKPOINTS_ENV, TndQwen3XMoeForCausalLM
+    monkeypatch.setenv(STATE_CHECKPOINTS_ENV, "1")
+    qm = TndQwen3XMoeForCausalLM(types.SimpleNamespace(**CFG))
+    qm.allocate_request_state(SLOTS, "cpu", block_size=BLOCK)
+    qm.declare_state_checkpoint_entry()
+    qcache = PagedKVCache(num_layers=qm.kv_pool_layers, num_kv_heads=qm.num_kv_heads,
+                          head_dim=qm.head_dim, num_blocks=4, block_size=BLOCK,
+                          dtype=torch.float32, device="cpu")
+    qtspec = host_tier_spec_for(qcache, qm)
+    assert isinstance(qtspec.plane_policy, StateCheckpointPolicy)
+    assert qtspec.plane_policy.tags is qm._checkpoints.tokens
+    qcspec = qm.kv_cache_spec(BLOCK, dtype=torch.float32)
+    assert check_against_spec(qtspec, qcspec, BLOCK) == 0
+
+
+def test_qwen3x_blocks_only_host_tier_when_state_checkpoints_unresident_or_unwired(monkeypatch):
+    """Regression: `check_against_spec` and `build_host_tier` must allow Qwen3.5/3.6
+    blocks-only host tiers when `kv_cache_spec` includes state-checkpoint planes
+    (`STATE_CHECKPOINTS_DEFAULT_ON=True`) but `host_tier_spec()` omits `"planes"`
+    because either (a) 0 planes fit in VRAM (`_checkpoints is None`) or (b) the
+    entry point did not call `declare_state_checkpoint_entry()`. A mismatched
+    `"planes"` space or an active `WindowPlanePolicy(gpu_planes > 0)` omitting
+    `"planes"` must still fail loud with `RuntimeError`."""
+    import torch
+    from test_model_runner_kv_host_tier_copy import FakeGpu
+    from test_qwen3_x_moe_state_checkpoint import BLOCK, CFG, SLOTS
+    from tnd.kv_cache import PagedKVCache
+    from tnd.kv_host_tier import (
+        HostTierSpec, WindowPlanePolicy, build_host_tier, check_against_spec,
+        host_tier_spec_for,
+    )
+    from tnd.kv_spec import plane_bytes
+    from tnd.models.qwen3_x_moe import STATE_CHECKPOINTS_ENV, TndQwen3XMoeForCausalLM
+
+    monkeypatch.setenv(STATE_CHECKPOINTS_ENV, "1")
+    room = (64 * GIB, 48 * GIB)
+
+    def _make_cache(model):
+        return PagedKVCache(num_layers=model.kv_pool_layers, num_kv_heads=model.num_kv_heads,
+                            head_dim=model.head_dim, num_blocks=4, block_size=BLOCK,
+                            dtype=torch.float32, device="cpu")
+
+    # Scenario A: 0 GPU planes fit in VRAM (`self._checkpoints is None`), entry declared.
+    qm_none = TndQwen3XMoeForCausalLM(types.SimpleNamespace(**CFG))
+    qm_none.allocate_request_state(SLOTS, "cpu", block_size=BLOCK)
+    qm_none.allocate_state_checkpoints(0)
+    assert qm_none._checkpoints is None
+    qm_none.declare_state_checkpoint_entry()
+    qcache_none = _make_cache(qm_none)
+    qcspec_none = qm_none.kv_cache_spec(BLOCK, dtype=torch.float32)
+    assert plane_bytes(qcspec_none, BLOCK) > 0
+    tspec_none = host_tier_spec_for(qcache_none, qm_none)
+    assert "planes" not in tspec_none.spaces and tspec_none.plane_policy is None
+    assert check_against_spec(tspec_none, qcspec_none, BLOCK) == 0
+    tier_none = build_host_tier(
+        qcache_none, gib=0.01, max_copy_per_step=2, model=qm_none, device="cpu",
+        meminfo=room, spec=qcspec_none, gpu=FakeGpu(), pin_host=False,
+    )
+    assert tier_none is not None
+    assert tier_none.host_slots("blocks") > 0 and tier_none.host_slots("planes") == 0
+    tier_none.close()
+
+    # Scenario B: GPU planes allocated, but entry point never called declare_state_checkpoint_entry().
+    qm_unwired = TndQwen3XMoeForCausalLM(types.SimpleNamespace(**CFG))
+    qm_unwired.allocate_request_state(SLOTS, "cpu", block_size=BLOCK)
+    assert qm_unwired._checkpoints is not None and not qm_unwired._checkpoint_entry_ready
+    qcache_unwired = _make_cache(qm_unwired)
+    qcspec_unwired = qm_unwired.kv_cache_spec(BLOCK, dtype=torch.float32)
+    assert plane_bytes(qcspec_unwired, BLOCK) > 0
+    tspec_unwired = host_tier_spec_for(qcache_unwired, qm_unwired)
+    assert "planes" not in tspec_unwired.spaces and tspec_unwired.plane_policy is None
+    assert check_against_spec(tspec_unwired, qcspec_unwired, BLOCK) == 0
+    tier_unwired = build_host_tier(
+        qcache_unwired, gib=0.01, max_copy_per_step=2, model=qm_unwired, device="cpu",
+        meminfo=room, spec=qcspec_unwired, gpu=FakeGpu(), pin_host=False,
+    )
+    assert tier_unwired is not None
+    assert tier_unwired.host_slots("blocks") > 0 and tier_unwired.host_slots("planes") == 0
+    tier_unwired.close()
+
+    # Strictness: once `"planes"` is present (mismatched or empty) OR plane_policy
+    # declares active GPU planes, `check_against_spec` still raises RuntimeError.
+    qm_unwired.declare_state_checkpoint_entry()
+    tspec_wired = host_tier_spec_for(qcache_unwired, qm_unwired)
+    assert check_against_spec(tspec_wired, qcspec_unwired, BLOCK) == 0
+    partial_planes = HostTierSpec(
+        family="dense",
+        spaces={"blocks": tspec_wired.spaces["blocks"], "planes": tspec_wired.spaces["planes"][:1]},
+        logical_gpu_blocks=tspec_wired.logical_gpu_blocks,
+        plane_policy=tspec_wired.plane_policy,
+    )
+    with pytest.raises(RuntimeError, match="plane's tensors"):
+        check_against_spec(partial_planes, qcspec_unwired, BLOCK)
+    empty_planes = HostTierSpec(
+        family="dense",
+        spaces={"blocks": tspec_wired.spaces["blocks"], "planes": []},
+        logical_gpu_blocks=tspec_wired.logical_gpu_blocks,
+    )
+    with pytest.raises(RuntimeError, match="plane's tensors"):
+        check_against_spec(empty_planes, qcspec_unwired, BLOCK)
+    active_policy_missing_planes = HostTierSpec(
+        family="dense",
+        spaces={"blocks": tspec_wired.spaces["blocks"]},
+        logical_gpu_blocks=tspec_wired.logical_gpu_blocks,
+        plane_policy=WindowPlanePolicy(gpu_planes=4),
+    )
+    with pytest.raises(RuntimeError, match="plane's tensors"):
+        check_against_spec(active_policy_missing_planes, qcspec_unwired, BLOCK)
+
+
+def test_serve_host_tier_spec_wiring_all_cache_families(monkeypatch):
+    """`serve.host_tier_cache_family`, `default_kv_host_tier`, and
+    `attach_kv_host_tier` consume `HostTierSpec` declaratively for
+    `PagedKVCache`, `MLAPagedKVCache`, `V4PagedKVCache`, `ArenaOwnedKVCache`
+    (V4.1, with and without window planes), Qwen3.5/3.6 hybrid checkpoints, and
+    custom `HostTierSpec` classes, with zero cache-class whitelisting while
+    preserving all existing refusals and auto-config economics."""
+    import torch
+    serve = pytest.importorskip("tnd.serve")
+    from test_deepseek_v41_serve_wiring import _tiny
+    from test_model_runner_kv_host_tier_copy import FakeGpu
+    from test_qwen3_x_moe_state_checkpoint import BLOCK, CFG, SLOTS
+    from tnd.kv_cache import ArenaOwnedKVCache, MLAPagedKVCache, PagedKVCache, V4PagedKVCache
+    from tnd.kv_host_tier import HostTierSpec, PoolTensor, build_host_tier
+    from tnd.models.deepseek_v41_model import V41Model
+    from tnd.models.deepseek_v41_serve import V41ServeModel
+    from tnd.models.qwen3_x_moe import STATE_CHECKPOINTS_ENV, TndQwen3XMoeForCausalLM
+
+    for name in ("TND_EP_WORLD_SIZE", "TND_TP_WORLD_SIZE", "TND_NODE_SERVER_PROCS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(serve, "measure_host_link_gbs", lambda dev=None: 50.0)
+    room = (64 * GIB, 48 * GIB)
+    prices = {1: 5.0, 101: 15.0}      # 100 us/token recompute floor
+    built: list = []
+
+    class _RealBuildRunner:
+        def __init__(self, kv_cache, model=None, spec=None):
+            self.kv_cache = kv_cache
+            self.model = model
+            self.kv_spec = spec
+            self.device = "cpu"
+            self.kv_host_tier = None
+            self._graph_runner = types.SimpleNamespace(_replay_cost=prices)
+
+        def enable_kv_host_tier(self, gib, min_pools=0.0, share=1, **kw):
+            tier = build_host_tier(
+                self.kv_cache, gib=gib, max_copy_per_step=2, model=self.model,
+                device="cpu", meminfo=room, spec=self.kv_spec, min_pools=min_pools,
+                share=share, gpu=FakeGpu(), pin_host=False, **kw,
+            )
+            self.kv_host_tier = tier
+            if tier is not None:
+                built.append(tier)
+            return tier
+
+    try:
+        # 1. PagedKVCache (dense)
+        dense = PagedKVCache(num_layers=2, num_kv_heads=2, head_dim=8, num_blocks=6,
+                             block_size=16, dtype=torch.bfloat16, device="cpu")
+        assert serve.host_tier_cache_family(dense) == "dense"
+        env_dense = {}
+        serve.attach_kv_host_tier(_RealBuildRunner(dense), _args(kv_host_tier_gib="0.01"), env_dense)
+        assert int(env_dense["TND_KV_HOST_SLOTS"]) > 0
+        assert env_dense["TND_KV_HOST_PLANE_SLOTS"] == "0"
+        assert env_dense["TND_KV_HOST_ARM"] == "start"
+
+        # 2. MLAPagedKVCache: family "mla", off by default, builds cleanly when enabled or listed
+        mla = MLAPagedKVCache(num_layers=2, num_blocks=8, block_size=16,
+                              kv_lora_rank=16, qk_rope_head_dim=8,
+                              dtype=torch.bfloat16, device="cpu")
+        assert serve.host_tier_cache_family(mla) == "mla"
+        env_mla_default = {"TND_KV_HOST_SLOTS": "999"}
+        r_mla = _RealBuildRunner(mla)
+        serve.attach_kv_host_tier(r_mla, _args(), env_mla_default)
+        assert r_mla.kv_host_tier is None and env_mla_default == {}
+
+        env_mla_auto = {}
+        r_mla_auto = _RealBuildRunner(mla)
+        serve.attach_kv_host_tier(r_mla_auto, _args(kv_host_tier_gib="auto"), env_mla_auto)
+        assert r_mla_auto.kv_host_tier is not None
+        assert int(env_mla_auto["TND_KV_HOST_SLOTS"]) > 0
+        assert env_mla_auto["TND_KV_HOST_PLANE_SLOTS"] == "0"
+        assert env_mla_auto["TND_KV_HOST_ARM"] == "gate"
+        assert float(env_mla_auto["TND_KV_HOST_COPY_US"]) > 0
+        assert float(env_mla_auto["TND_KV_HOST_RECOMPUTE_US"]) == pytest.approx(1600.0, rel=1e-3)
+
+        # Listing "mla" in HOST_TIER_DEFAULT_FAMILIES turns no-flag auto on (1 GPU only; EP/TP/no-PC refused)
+        with monkeypatch.context() as mp:
+            mp.setattr(serve, "HOST_TIER_DEFAULT_FAMILIES", ("v4", "mla"))
+            env_mla_listed = {}
+            r_mla_listed = _RealBuildRunner(mla)
+            serve.attach_kv_host_tier(r_mla_listed, _args(), env_mla_listed)
+            assert r_mla_listed.kv_host_tier is not None
+            assert env_mla_listed["TND_KV_HOST_ARM"] == "gate"
+            assert serve.default_kv_host_tier(_args(expert_parallel_size=4), mla)[0] == 0.0
+            assert serve.default_kv_host_tier(_args(tensor_parallel_size=2), mla)[0] == 0.0
+            assert serve.default_kv_host_tier(_args(prefix_caching=False), mla)[0] == 0.0
+
+        # Explicit flag refusals still hold for MLA
+        with pytest.raises(SystemExit):
+            serve.attach_kv_host_tier(_RealBuildRunner(mla),
+                                      _args(kv_host_tier_gib="auto", prefix_caching=False), {})
+        with pytest.raises(SystemExit):
+            serve.attach_kv_host_tier(_RealBuildRunner(mla),
+                                      _args(kv_host_tier_gib="auto", tensor_parallel_size=2), {})
+
+        # 3. V4PagedKVCache + V4 model: family "v4", default on (gated) on 1 GPU and EP
+        v4 = object.__new__(V4PagedKVCache)
+        v4.block_size = 16
+        v4_entries = torch.empty((2, 6, 32), dtype=torch.bfloat16)
+        v4_model = types.SimpleNamespace(
+            host_tier_spec=lambda _kv=None: HostTierSpec(
+                family="v4",
+                spaces={"blocks": [PoolTensor("entries", lambda: v4_entries, axis=1)]},
+                logical_gpu_blocks=6,
+            )
+        )
+        assert serve.host_tier_cache_family(v4, v4_model) == "v4"
+        env_v4 = {}
+        r_v4 = _RealBuildRunner(v4, v4_model)
+        serve.attach_kv_host_tier(r_v4, _args(), env_v4)
+        assert r_v4.kv_host_tier is not None
+        assert int(env_v4["TND_KV_HOST_SLOTS"]) > 0 and env_v4["TND_KV_HOST_ARM"] == "gate"
+
+        # 4. ArenaOwnedKVCache + real V41ServeModel (wp=0 and wp=4): family "v41"
+        _, cfg, hasher = _tiny()
+        bs = int(cfg.window_size)
+        for wp in (0, 4):
+            inner = V41Model(cfg, hasher, max_batch_size=1, max_seq_len=256, eager_caches=False)
+            v41_model = V41ServeModel(inner)
+            if wp:
+                v41_model.set_window_planes(wp)
+            arena = ArenaOwnedKVCache(
+                num_layers=cfg.n_layers, num_kv_heads=1, head_dim=cfg.head_dim,
+                num_blocks=6, block_size=bs, dtype=torch.bfloat16, device="cpu",
+                arena_bytes_per_block=v41_model.kv_bytes_per_block(bs),
+            )
+            # Without model -> "other"; with V41ServeModel (no manual _runner_for),
+            # _host_tier_spec_or_none binds arenas via prepare_kv_cache -> "v41".
+            assert serve.host_tier_cache_family(arena) == "other"
+            assert v41_model._runner is None
+            assert serve.host_tier_cache_family(arena, v41_model) == "v41"
+            assert v41_model._runner is not None
+
+            # Shipped no-flag default leaves "v41" off cleanly (no KeyError, accurate reason)
+            gib_v41, why_v41 = serve.default_kv_host_tier(_args(), arena, model=v41_model)
+            assert gib_v41 == 0.0 and "v41 cache: not in serve.HOST_TIER_DEFAULT_FAMILIES" in why_v41
+
+            # Explicit --kv-host-tier-gib auto builds real FP8-safe V4.1 tier and publishes slots
+            env_v41 = {}
+            r_v41 = _RealBuildRunner(arena, v41_model, spec=v41_model.kv_cache_spec(bs))
+            serve.attach_kv_host_tier(r_v41, _args(kv_host_tier_gib="auto", max_num_seqs=4), env_v41)
+            assert r_v41.kv_host_tier is not None
+            assert int(env_v41["TND_KV_HOST_SLOTS"]) > 0
+            assert env_v41["TND_KV_HOST_ARM"] == "gate"
+            if wp:
+                assert int(env_v41["TND_KV_HOST_PLANE_SLOTS"]) > 0
+            else:
+                assert env_v41["TND_KV_HOST_PLANE_SLOTS"] == "0"
+
+            # Listing "v41" enables no-flag gated auto on 1 GPU while keeping TP/EP/no-PC off
+            with monkeypatch.context() as mp:
+                mp.setattr(serve, "HOST_TIER_DEFAULT_FAMILIES", ("v4", "v41"))
+                env_v41_listed = {}
+                r_v41_listed = _RealBuildRunner(arena, v41_model, spec=v41_model.kv_cache_spec(bs))
+                serve.attach_kv_host_tier(r_v41_listed, _args(max_num_seqs=4), env_v41_listed)
+                assert r_v41_listed.kv_host_tier is not None
+                assert env_v41_listed["TND_KV_HOST_ARM"] == "gate"
+                assert serve.default_kv_host_tier(_args(expert_parallel_size=4), arena, model=v41_model)[0] == 0.0
+                assert serve.default_kv_host_tier(_args(tensor_parallel_size=2), arena, model=v41_model)[0] == 0.0
+                assert serve.default_kv_host_tier(_args(prefix_caching=False), arena, model=v41_model)[0] == 0.0
+
+        # 5. Qwen3.5/3.6 hybrid checkpoints: wired activates no-flag rule via StateCheckpointPolicy, unwired stays off
+        monkeypatch.setenv(STATE_CHECKPOINTS_ENV, "1")
+        qm_unwired = TndQwen3XMoeForCausalLM(types.SimpleNamespace(**CFG))
+        qm_unwired.allocate_request_state(SLOTS, "cpu", block_size=BLOCK)
+        qcache = PagedKVCache(num_layers=qm_unwired.kv_pool_layers, num_kv_heads=qm_unwired.num_kv_heads,
+                              head_dim=qm_unwired.head_dim, num_blocks=4, block_size=BLOCK,
+                              dtype=torch.float32, device="cpu")
+        r_qu = _RealBuildRunner(qcache, qm_unwired, spec=qm_unwired.kv_cache_spec(BLOCK, dtype=torch.float32))
+        env_qu = {}
+        serve.attach_kv_host_tier(r_qu, _args(), env_qu, session_len=32_768)
+        assert r_qu.kv_host_tier is None and env_qu == {}
+
+        qm_unwired.declare_state_checkpoint_entry()
+        r_qw = _RealBuildRunner(qcache, qm_unwired, spec=qm_unwired.kv_cache_spec(BLOCK, dtype=torch.float32))
+        env_qw = {}
+        serve.attach_kv_host_tier(r_qw, _args(), env_qw, session_len=32_768)
+        assert r_qw.kv_host_tier is not None
+        assert int(env_qw["TND_KV_HOST_SLOTS"]) > 0
+        assert int(env_qw["TND_KV_HOST_PLANE_SLOTS"]) > 0
+        assert env_qw["TND_KV_HOST_ARM"] == "gate"
+
+        # 6. Custom HostTierSpec class works with zero serve.py changes; broken return type fails loud
+        custom_buf = torch.empty((4, 16), dtype=torch.float16)
+
+        class _CustomCache:
+            block_size = 16
+
+            def host_tier_spec(self, model=None):
+                return HostTierSpec(
+                    family="custom_latent",
+                    spaces={"blocks": [PoolTensor("custom", lambda: custom_buf, axis=0)]},
+                    logical_gpu_blocks=4,
+                )
+
+        assert serve.host_tier_cache_family(_CustomCache()) == "custom_latent"
+        gib_c, why_c = serve.default_kv_host_tier(_args(), _CustomCache())
+        assert gib_c == 0.0 and "custom_latent cache: not in serve.HOST_TIER_DEFAULT_FAMILIES" in why_c
+
+        class _BrokenCache:
+            def host_tier_spec(self, model=None):
+                return {"blocks": []}
+
+        with pytest.raises(TypeError, match="expected HostTierSpec"):
+            serve.host_tier_cache_family(_BrokenCache())
+    finally:
+        for t in built:
+            t.close()
+
+
+def test_v41_host_tier_startup_binds_without_manual_runner_for(monkeypatch):
+    """Regression (HIGH): DeepSeek-V4.1 with `window_planes=1` (where
+    `supports_cuda_graph` is False) AND `window_planes=0` (`--no-cuda-graph`,
+    explicit `--num-gpu-blocks`, `tnd.LLM`, and `_measure_memory`) must bind its
+    `V41PagedRunner` arenas via `prepare_kv_cache` so `host_tier_cache_family`,
+    `attach_kv_host_tier`, and `enable_kv_host_tier` work before any forward
+    WITHOUT calling `v41_model._runner_for(arena)` manually."""
+    import torch
+    from unittest import mock
+    serve = pytest.importorskip("tnd.serve")
+    from test_deepseek_v41_serve_wiring import _tiny
+    from test_memory_probe import FakeGPU, GIB as MP_GIB, MIB as MP_MIB
+    from test_model_runner_kv_host_tier_copy import FakeGpu
+    from tnd.kv_cache import ArenaOwnedKVCache
+    from tnd.kv_host_tier import WindowPlanePolicy, build_host_tier, host_tier_spec_for
+    from tnd.model_runner import GenerationModelRunner
+    from tnd.models.deepseek_v41_model import V41Model
+    from tnd.models.deepseek_v41_serve import V41ServeModel, hf_config_for
+
+    for name in ("TND_EP_WORLD_SIZE", "TND_TP_WORLD_SIZE", "TND_NODE_SERVER_PROCS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(serve, "measure_host_link_gbs", lambda dev=None: 50.0)
+    raw, cfg, hasher = _tiny()
+    bs = int(cfg.window_size)
+    room = (64 * GIB, 48 * GIB)
+    prices = {1: 5.0, 101: 15.0}
+    built: list = []
+
+    def _make_v41(wp: int):
+        inner = V41Model(cfg, hasher, max_batch_size=1, max_seq_len=256, eager_caches=False)
+        model = V41ServeModel(inner)
+        if wp:
+            model.set_window_planes(wp)
+        return model
+
+    def _make_arena(model, num_blocks: int = 6):
+        return ArenaOwnedKVCache(
+            num_layers=cfg.n_layers, num_kv_heads=1, head_dim=cfg.head_dim,
+            num_blocks=num_blocks, block_size=bs, dtype=torch.bfloat16, device="cpu",
+            arena_bytes_per_block=model.kv_bytes_per_block(bs),
+        )
+
+    class _StubRunner:
+        def __init__(self, kv_cache, model, spec):
+            self.kv_cache = kv_cache
+            self.model = model
+            self.kv_spec = spec
+            self.device = "cpu"
+            self.kv_host_tier = None
+            self._graph_runner = types.SimpleNamespace(_replay_cost=prices)
+
+        def enable_kv_host_tier(self, gib, min_pools=0.0, share=1, **kw):
+            tier = build_host_tier(
+                self.kv_cache, gib=gib, max_copy_per_step=2, model=self.model,
+                device="cpu", meminfo=room, spec=self.kv_spec, min_pools=min_pools,
+                share=share, gpu=FakeGpu(), pin_host=False, **kw,
+            )
+            self.kv_host_tier = tier
+            if tier is not None:
+                built.append(tier)
+            return tier
+
+    try:
+        for wp in (0, 1):
+            # 1. Direct attach_kv_host_tier (--kv-host-tier-gib auto) on a brand-new
+            #    V41ServeModel (_runner is None, no prior host_tier_cache_family call,
+            #    no manual _runner_for).
+            m_direct = _make_v41(wp)
+            arena_direct = _make_arena(m_direct, num_blocks=6)
+            assert m_direct._runner is None
+            env_direct = {}
+            r_direct = _StubRunner(arena_direct, m_direct, m_direct.kv_cache_spec(bs))
+            serve.attach_kv_host_tier(
+                r_direct, _args(kv_host_tier_gib="auto", max_num_seqs=4), env_direct,
+            )
+            assert m_direct._runner is not None
+            assert r_direct.kv_host_tier is not None
+            assert int(env_direct["TND_KV_HOST_SLOTS"]) > 0
+            assert env_direct["TND_KV_HOST_ARM"] == "gate"
+            if wp:
+                assert int(env_direct["TND_KV_HOST_PLANE_SLOTS"]) > 0
+            else:
+                assert env_direct["TND_KV_HOST_PLANE_SLOTS"] == "0"
+
+            # 2. Direct host_tier_cache_family on a brand-new V41ServeModel (_runner is None).
+            m_fam = _make_v41(wp)
+            arena_fam = _make_arena(m_fam, num_blocks=6)
+            assert m_fam._runner is None
+            assert serve.host_tier_cache_family(arena_fam, m_fam) == "v41"
+            assert m_fam._runner is not None
+
+            # 3. Real GenerationModelRunner.__init__ startup order on CPU
+            #    (enable_cuda_graph=False, explicit num_gpu_blocks=6) — exercises
+            #    BaseModelRunner.__init__ -> prepare_kv_cache, serve.attach_kv_host_tier,
+            #    and GenerationModelRunner.enable_kv_host_tier (tnd.LLM path).
+            m_run = _make_v41(wp)
+            hf = hf_config_for(raw, "tiny-v41")
+            with mock.patch("tnd.model_runner_base.load_model", return_value=(m_run, hf)):
+                runner = GenerationModelRunner(
+                    "tiny-v41",
+                    device="cpu",
+                    num_gpu_blocks=6,
+                    block_size=bs,
+                    enable_cuda_graph=False,
+                    max_batch_size=4,
+                    max_blocks_per_seq=4,
+                )
+            # Arenas MUST already be bound right after __init__ with zero forwards!
+            assert isinstance(runner.kv_cache, ArenaOwnedKVCache)
+            assert runner.model._runner is not None
+            assert runner.model._runner.num_blocks == 6
+            assert runner.model._runner.window_planes == wp
+            assert serve.host_tier_cache_family(runner.kv_cache, runner.model) == "v41"
+
+            # Real GenerationModelRunner.enable_kv_host_tier (tnd.LLM path), also
+            # verified after unbind_kv_cache() to prove lazy rebind works too.
+            orig_build = build_host_tier
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    "tnd.kv_host_tier.build_host_tier",
+                    lambda *a, **kw: orig_build(
+                        *a, meminfo=room, gpu=FakeGpu(), pin_host=False,
+                        **{k: v for k, v in kw.items()
+                           if k not in ("meminfo", "gpu", "pin_host")},
+                    ),
+                )
+                env_run = {}
+                serve.attach_kv_host_tier(
+                    runner, _args(kv_host_tier_gib="auto", max_num_seqs=4), env_run,
+                )
+                assert runner.kv_host_tier is not None
+                built.append(runner.kv_host_tier)
+                assert int(env_run["TND_KV_HOST_SLOTS"]) > 0
+                if wp:
+                    assert int(env_run["TND_KV_HOST_PLANE_SLOTS"]) > 0
+                else:
+                    assert env_run["TND_KV_HOST_PLANE_SLOTS"] == "0"
+                runner.kv_host_tier.close()
+                runner.kv_host_tier = None
+                built.pop()
+
+                # Simulate an unbound runner calling enable_kv_host_tier directly (tnd.LLM)
+                runner.model.unbind_kv_cache()
+                assert runner.model._runner is None
+                tier_llm = runner.enable_kv_host_tier(0.01, max_copy_per_step=2)
+                assert tier_llm is not None
+                built.append(tier_llm)
+                assert runner.model._runner is not None
+                assert tier_llm.host_slots("blocks") > 0
+                if wp:
+                    assert tier_llm.host_slots("planes") > 0
+
+        # 4. Real GenerationModelRunner._measure_memory serving-pool build path with
+        #    wp=1 (supports_cuda_graph=False): probe pool is unbound by _release_kv,
+        #    then serving pool is built and prepare_kv_cache binds V41PagedRunner
+        #    before any serving forward runs.
+        m_probe = _make_v41(wp=1)
+        assert not m_probe.supports_cuda_graph
+        per_block = m_probe.kv_bytes_per_block(bs)
+        gpu = FakeGPU(
+            total=16 * MP_GIB, used=8 * MP_GIB, b0=16 * MP_MIB, b1=1024,
+            ctx=512, graphs=0, per_block=per_block,
+        )
+        r = GenerationModelRunner.__new__(GenerationModelRunner)
+        r.device = "cuda"
+        r.max_batch_size, r.max_blocks_per_seq, r.max_num_batched_tokens = 4, 8, 128
+        r.gpu_memory_utilization = 0.9
+        r._max_prefill_tokens = bs
+        r._engine_vocab_size = cfg.vocab_size
+        r._graph_host = None
+        r._prefill_graph_runner = None
+        r._kv_grower = None
+        r.kv_host_tier = None
+        r.config = hf_config_for(raw, "tiny-v41")
+        r.model = m_probe
+        r.kv_spec = m_probe.kv_cache_spec(bs)
+        r._kvb = types.SimpleNamespace(
+            block_size=bs, arena_bytes_per_block=per_block,
+            sizing_config=r.config, size_dtype=torch.bfloat16, v4_ratios=None,
+        )
+        r._forward_impl = lambda batch, params: gpu.forward(batch)
+        r._setup_graphs = lambda probe=False: None
+        r._kv_space = lambda *a, **kw: None
+
+        def _release_probe():
+            m_probe.unbind_kv_cache()
+            r.kv_cache = None
+            gpu.release()
+
+        def _build_probe(n, space=None):
+            # Cap arenas to tiny CPU size (still matching r.num_gpu_blocks) while
+            # FakeGPU accounts for the real per-block bytes.
+            r.kv_cache = _make_arena(m_probe, num_blocks=min(int(n), 8))
+            gpu.build(int(n))
+
+        r._release_kv = _release_probe
+        r._build_kv_cache = _build_probe
+        r.num_gpu_blocks = 2
+        _build_probe(2)
+        m_probe.prepare_kv_cache(r.kv_cache)
+        assert m_probe._runner is not None and m_probe._runner.num_blocks == 2
+        ps = gpu.patches()
+        for p in ps:
+            p.start()
+        try:
+            with mock.patch.object(r, "_probe_cache", return_value=(None, None, None)):
+                r._measure_memory()
+        finally:
+            for p in ps:
+                p.stop()
+        assert m_probe._runner is not None
+        assert m_probe._runner.num_blocks == r.kv_cache.num_blocks
+        assert m_probe._runner.window_planes == 1
+        spec_after_probe = host_tier_spec_for(r.kv_cache, m_probe)
+        assert spec_after_probe.family == "v41"
+        assert isinstance(spec_after_probe.plane_policy, WindowPlanePolicy)
+        assert spec_after_probe.plane_policy.gpu_planes == 1
+
+        # 5. An arena model WITHOUT prepare_kv_cache that raises RuntimeError still
+        #    resolves cleanly to "other".
+        class _UnreadyModel:
+            def host_tier_spec(self, kv_cache=None):
+                raise RuntimeError("not bound yet")
+
+        bare_arena = _make_arena(_make_v41(0), num_blocks=4)
+        assert serve.host_tier_cache_family(bare_arena, _UnreadyModel()) == "other"
+    finally:
+        for t in built:
+            t.close()
+
+
+def test_host_tier_kv_cache_none_guards(monkeypatch):
+    """Regression (MEDIUM): `serve._host_tier_spec_or_none` must return None
+    whenever `kv_cache is None` (even when `model` is passed), and
+    `TndQwen3XMoeForCausalLM.host_tier_spec(None)` must raise `ValueError`
+    rather than `AttributeError`."""
+    import torch
+    serve = pytest.importorskip("tnd.serve")
+    from test_qwen3_x_moe_state_checkpoint import BLOCK, CFG, SLOTS
+    from tnd.kv_host_tier import HostTierSpec, PoolTensor, v4_host_tier_spec
+    from tnd.models.qwen3_x_moe import STATE_CHECKPOINTS_ENV, TndQwen3XMoeForCausalLM
+
+    for name in ("TND_EP_WORLD_SIZE", "TND_TP_WORLD_SIZE"):
+        monkeypatch.delenv(name, raising=False)
+
+    # 1. Qwen3.5/3.6 model: host_tier_spec(None) / missing .cache raises ValueError;
+    #    serve.host_tier_cache_family(None, qm) == "other".
+    monkeypatch.setenv(STATE_CHECKPOINTS_ENV, "1")
+    qm = TndQwen3XMoeForCausalLM(types.SimpleNamespace(**CFG))
+    qm.allocate_request_state(SLOTS, "cpu", block_size=BLOCK)
+    qm.declare_state_checkpoint_entry()
+    with pytest.raises(ValueError, match="live kv_cache"):
+        qm.host_tier_spec(None)
+    with pytest.raises(ValueError, match="live kv_cache"):
+        qm.host_tier_spec(types.SimpleNamespace(cache=None))
+    assert serve.host_tier_cache_family(None, qm) == "other"
+    assert serve.default_kv_host_tier(_args(), None, model=qm)[0] == 0.0
+    ok_qm, _ = serve.measure_dense_host_tier(
+        types.SimpleNamespace(kv_cache=None, model=qm, device="cpu"), 8_192,
+    )
+    assert not ok_qm
+
+    # 2. V4 model (both a stub declaring HostTierSpec and a v4_host_tier_spec-backed
+    #    model that would otherwise mis-size block_size=1 when kv_cache is None):
+    #    serve.host_tier_cache_family(None, v4_model) == "other".
+    v4_buf = torch.empty((2, 6, 32), dtype=torch.bfloat16)
+    v4_stub = types.SimpleNamespace(
+        host_tier_spec=lambda kv=None: HostTierSpec(
+            family="v4",
+            spaces={"blocks": [PoolTensor("entries", lambda: v4_buf, axis=1)]},
+            logical_gpu_blocks=6,
+        )
+    )
+    comp = types.SimpleNamespace(
+        entries=v4_buf, num_blocks=6, ring_of=None, plane_of=None,
+        _indexer_keyed=torch.zeros((2, 6), dtype=torch.bool),
+    )
+    v4_real_like = types.SimpleNamespace(
+        _comps={4: comp}, _win=None, _window_planes=0,
+    )
+    v4_real_like.host_tier_spec = lambda kv=None: v4_host_tier_spec(kv, v4_real_like)
+
+    for v4_model in (v4_stub, v4_real_like):
+        assert serve.host_tier_cache_family(None, v4_model) == "other"
+        assert serve.default_kv_host_tier(_args(), None, model=v4_model)[0] == 0.0
+        ok_v4, _ = serve.measure_dense_host_tier(
+            types.SimpleNamespace(kv_cache=None, model=v4_model, device="cpu"), 8_192,
+        )
+        assert not ok_v4

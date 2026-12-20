@@ -738,11 +738,17 @@ FetchContent_Declare(
 set(XXHASH_BUILD_XXHSUM OFF CACHE BOOL "" FORCE)
 
 # tokenizers-cpp
+# The patch script's hash is part of the command, so an edit to the script
+# re-runs the patch step on a warm FetchContent tree (patch_tokenizers.py).
+file(SHA256 ${CMAKE_SOURCE_DIR}/patch_tokenizers.py _tnd_patch_tokenizers_sha)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             ${CMAKE_SOURCE_DIR}/patch_tokenizers.py)
 FetchContent_Declare(
     tokenizers-cpp
     GIT_REPOSITORY https://github.com/mlc-ai/tokenizers-cpp.git
     GIT_TAG 5703f8da64201d03e4d8d950ebbc655b46f000aa  # tag v0.1.0
     PATCH_COMMAND python3 ${CMAKE_SOURCE_DIR}/patch_tokenizers.py rust/src/lib.rs
+                  --with-decode-stream --sha=${_tnd_patch_tokenizers_sha}
 )
 set(TOKENIZERS_CPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 
@@ -897,10 +903,18 @@ FetchContent_Declare(httplib
 FetchContent_Declare(json
     GIT_REPOSITORY https://github.com/nlohmann/json.git
     GIT_TAG 9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03)  # tag v3.11.3
+# csrc/server/patch_minja.py adds dict() and str.split(sep, maxsplit), which DeepSeek-V4.1's chat
+# template calls. Its hash is part of the command, so an edit to the script re-runs
+# the patch step on a warm FetchContent tree.
+file(SHA256 ${CMAKE_SOURCE_DIR}/csrc/server/patch_minja.py _tnd_patch_minja_sha)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             ${CMAKE_SOURCE_DIR}/csrc/server/patch_minja.py)
 FetchContent_Declare(minja
     GIT_REPOSITORY https://github.com/google/minja.git
     # minja has no release tag; this is the commit `main` pointed to on 2026-11-28.
-    GIT_TAG 021c2293c187789ef13d56c6cfd89c9b134fd80f)  # branch main, 2026-11-28
+    GIT_TAG 021c2293c187789ef13d56c6cfd89c9b134fd80f  # branch main, 2026-11-28
+    PATCH_COMMAND python3 ${CMAKE_SOURCE_DIR}/csrc/server/patch_minja.py include/minja/minja.hpp
+                  --sha=${_tnd_patch_minja_sha})
 set(JSON_BuildTests OFF CACHE INTERNAL "")
 set(HTTPLIB_REQUIRE_OPENSSL OFF CACHE BOOL "" FORCE)
 
@@ -999,6 +1013,7 @@ endif()
 set(TND_PAGED_CORE_SOURCES
     csrc/core/prefix_hash_map.cpp
     csrc/core/block_manager.cpp
+    csrc/core/spec_proposer.cpp
     csrc/core/scheduler_core.cpp
     csrc/core/batch_assembler.cpp
     # CUDA-graph planner
@@ -1101,6 +1116,7 @@ if(TND_HAS_CUDA AND NOT TND_TORCHFREE)
         csrc/sampling/batched_sampling.cu
         csrc/sampling/apply_grammar_penalty.cu
         csrc/sampling/fused_sample.cu
+        csrc/sampling/spec_verify.cu
         csrc/norm/rmsnorm.cu
         csrc/cutlass_kernels/fused_linear_gelu.cu
         csrc/cutlass_kernels/fused_linear_bias.cu
@@ -1562,6 +1578,7 @@ if(pybind11_FOUND)
             csrc/sampling/batched_sampling.cu
             csrc/sampling/apply_grammar_penalty.cu
             csrc/sampling/fused_sample.cu
+            csrc/sampling/spec_verify.cu
             csrc/norm/rmsnorm.cu
         )
         pybind11_add_module(_paged_cuda ${TND_TORCHFREE_CUDA_SOURCES})
@@ -1906,6 +1923,7 @@ if(TND_BUILD_TESTS)
         tests/test_scheduler_core.cpp
         tests/test_scheduler_spec_fold.cpp
         tests/test_scheduler_spec_overlap.cpp
+        tests/test_spec_proposer.cpp
         tests/bench_scheduler_step.cpp
         tests/test_batch_assembler_async_spec.cpp
         tests/test_serve_loop_async_spec.cpp
@@ -1950,7 +1968,10 @@ if(TND_BUILD_TESTS)
     # Directory containing tokenizer.json for the tokenizer thread-safety
     # regression test (test_tokenizer_cpp.cpp). The test self-skips if absent.
     target_compile_definitions(tnd_paged_core_tests PRIVATE
-        TND_TEST_TOKENIZER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tokenizer")
+        TND_TEST_TOKENIZER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tokenizer"
+        # Byte-level BPE with characters split across tokens, for the
+        # streaming-decode tests (step H3).
+        TND_TEST_BYTELEVEL_TOKENIZER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tokenizer_bytelevel")
     # DeepSeek-V4 chat format parity fixture (expected.json from the vendored
     # encoder) and a stand-in tokenizer that carries V4's format tokens.
     target_compile_definitions(tnd_paged_core_tests PRIVATE

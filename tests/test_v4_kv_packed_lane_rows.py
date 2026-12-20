@@ -74,6 +74,34 @@ def test_packed_lane_stops_at_max_entries():
     assert out.shape == (10, 4)
 
 
+def test_packed_lane_endpoint_inclusive_sampling_and_prefix_block_window():
+    """Endpoint-inclusive layer sampling includes both first and last layer when
+    `max_entries < layers`, and `packed_lane_rows` preserves the full
+    `ceil(max_entries / epb) * 4` prefix block scan window on sparse arenas."""
+    lane = _FakeLane(layers=8, num_blocks=20, entries_per_block=4, width=4)
+    # Write nonzero rows ONLY at block 10 (inside ceil(16/4)*4 = 16, outside
+    # a per-layer-shrunk window ceil(2/4)*4 = 4).
+    for li in range(8):
+        lane.values[li, 10, 0] = float(li + 1)
+    packed = _FakePacked(lane)
+
+    out_all = packed_lane_rows(packed, max_entries=16)
+    assert out_all.shape == (8, 4)
+    assert [int(v) for v in out_all[:, 0].tolist()] == [1, 2, 3, 4, 5, 6, 7, 8]
+
+    # max_entries < layers: endpoint-inclusive picks layers [0, 2, 5, 7] (markers [1, 3, 6, 8])
+    lane2 = _FakeLane(layers=8, num_blocks=2, entries_per_block=4, width=4)
+    for li in range(8):
+        lane2.values[li, 0, 0] = float(li + 1)
+    packed2 = _FakePacked(lane2)
+    out4 = packed_lane_rows(packed2, max_entries=4)
+    assert [int(v) for v in out4[:, 0].tolist()] == [1, 3, 6, 8]
+    out2 = packed_lane_rows(packed2, max_entries=2)
+    assert [int(v) for v in out2[:, 0].tolist()] == [1, 8]
+    out1 = packed_lane_rows(packed2, max_entries=1)
+    assert [int(v) for v in out1[:, 0].tolist()] == [1]
+
+
 def test_fp8_write_out_table_matches_the_byte_the_page_keeps():
     """The second defect, as CPU arithmetic.
 

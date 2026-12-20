@@ -72,6 +72,7 @@ BatchAssembler::BatchAssembler(int32_t max_num_seqs, int32_t max_blocks_per_seq,
     max_rows_ = max_num_seqs_ + max_prefill_pad_rows();
     allocate_set(sets_[0]);
     reorder_indices_.resize(max_num_seqs, 0);  // real rows only
+    slot_owner_.assign(static_cast<size_t>(max_num_seqs), -1);
 }
 
 void BatchAssembler::allocate_set(BufferSet& set) {
@@ -83,6 +84,9 @@ void BatchAssembler::allocate_set(BufferSet& set) {
     const int32_t max_num_tokens = max_num_tokens_;
     set.block_table.allocate(rows * cols);
     set.window_plane_table.allocate(rows * cols);
+    set.slot_owner.allocate(static_cast<size_t>(max_num_seqs_));
+    set.ckpt_restore_plane.allocate(rows);
+    set.ckpt_save_plane.allocate(rows);
     set.common_block_table.allocate(cols);
     set.slot_mapping.allocate(max_num_tokens);
     set.seq_lens.allocate(rows);
@@ -186,6 +190,10 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
         int32_t num_computed = sched.num_computed_tokens[sched_idx];
         int32_t total_seq_len = num_computed + num_sched_tokens;
         S.row_req_slot[out_idx] = sched.req_slot[sched_idx];
+        if (block_mgr.state_checkpoints_enabled()) {
+            S.ckpt_restore_plane[out_idx] = sched.restore_plane[sched_idx];
+            S.ckpt_save_plane[out_idx] = sched.save_plane[sched_idx];
+        }
 
         // EMBED requests skip K/V writeback. We still allocate blocks (so
         // scheduler accounting stays consistent) but write -1 sentinels into
@@ -311,8 +319,8 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
                         req.token_ids.data() + copy_start,
                         copy_count * sizeof(int32_t));
         }
-        zero_draft_slots(S.token_ids.data() + token_offset, num_sched_tokens,
-                         copy_count);
+        write_draft_slots(S.token_ids.data() + token_offset, num_sched_tokens,
+                          copy_count, sched, sched_idx);
         // The pad position writes no KV and reads token 0.
         if (row_tokens > num_sched_tokens) {
             if (token_offset + 1 >= max_num_tokens_)
@@ -422,6 +430,8 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
                 kPadReqIdSentinel - static_cast<uint64_t>(row);
             S.reordered_req_indices[row] = -1;
             S.row_req_slot[row] = -1;
+            S.ckpt_restore_plane[row] = -1;
+            S.ckpt_save_plane[row] = -1;
             S.row_token_in_flight[row] = 0;
             S.row_shift_from_carry[row] = 0;
             S.spec_k[row] = 0;
@@ -532,6 +542,9 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
     plan_graphs(S, num_decodes - num_spec_rows, num_spec_rows, total_rows, max_seq_len,
                 pad_to_tokens, convoy_fits);
     convoy_plan_set_ = false;
+    // After every row, pads included, has its block table, positions and
+    // seq_len: the key block is read from them.
+    if (export_slot_owner_) place_slot_owner(S, total_rows, token_offset);
 
     AssembledBatch result{};
     result.plan = S.plan.data();
@@ -558,6 +571,14 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
     result.req_ids = S.reordered_req_ids.data();
     result.req_indices = S.reordered_req_indices.data();
     result.req_slot = export_req_slots_ ? S.row_req_slot.data() : nullptr;
+    if (export_slot_owner_) {
+        result.slot_owner = S.slot_owner.data();
+        result.slot_owner_len = max_num_seqs_;
+    }
+    result.ckpt_restore_plane =
+        block_mgr.state_checkpoints_enabled() ? S.ckpt_restore_plane.data() : nullptr;
+    result.ckpt_save_plane =
+        block_mgr.state_checkpoints_enabled() ? S.ckpt_save_plane.data() : nullptr;
     result.row_token_in_flight = S.row_token_in_flight.data();
     result.row_shift_from_carry = async_spec ? S.row_shift_from_carry.data() : nullptr;
     result.logit_bitmasks = reinterpret_cast<uint32_t*>(S.logit_bitmasks.data());
@@ -632,6 +653,35 @@ void BatchAssembler::zero_draft_slots(int32_t* row_tokens, int32_t num_sched_tok
         return;
     const int32_t real = std::max(copy_count, 0);
     std::memset(row_tokens + real, 0, (num_sched_tokens - real) * sizeof(int32_t));
+}
+
+void BatchAssembler::write_draft_slots(int32_t* row_tokens, int32_t num_sched_tokens,
+                                       int32_t copy_count, const ScheduleResult& sched,
+                                       int32_t sched_idx) {
+    if (num_sched_tokens <= 1 || copy_count >= num_sched_tokens)
+        return;
+    const int32_t spec_k = sched.spec_k[sched_idx];
+    if (!sched.has_cpp_drafts || spec_k <= 0 || sched.spec_draft_stride <= 0) {
+        zero_draft_slots(row_tokens, num_sched_tokens, copy_count);
+        return;
+    }
+    // When copy_count <= 0, slot 0 is the in-flight target token slot (clear any
+    // stale host id; the device fills slot 0), and drafts still belong at offset 1.
+    if (copy_count <= 0)
+        row_tokens[0] = 0;
+    const int32_t draft_offset = copy_count > 0 ? copy_count : 1;
+    const int32_t remaining = num_sched_tokens - draft_offset;
+    const int32_t to_copy = std::min({spec_k, remaining, sched.spec_draft_stride});
+    if (to_copy > 0) {
+        const size_t base = static_cast<size_t>(sched_idx) *
+                            static_cast<size_t>(sched.spec_draft_stride);
+        std::memcpy(row_tokens + draft_offset, sched.spec_draft_tokens.data() + base,
+                    static_cast<size_t>(to_copy) * sizeof(int32_t));
+    }
+    if (to_copy < remaining) {
+        std::memset(row_tokens + draft_offset + to_copy, 0,
+                    static_cast<size_t>(remaining - to_copy) * sizeof(int32_t));
+    }
 }
 
 // The block-table guarantee of an async verify row (plan-2026-11-15 §4.3).
@@ -764,6 +814,41 @@ void BatchAssembler::plan_graphs(BufferSet& S, int32_t one_token_decodes,
     } else {
         graphs::clear(S.plan[0]);
     }
+}
+
+// The rule of LinearStateStore.bind (python/tnd/models/qwen3_x_moe.py), from
+// the same batch arrays the runner hands it: a row's first position is
+// positions[query_start_loc[r]], its length seq_lens[r] minus that (at least
+// 1), its key the block-table entry of its last token, column clipped to the
+// row. Every other slot that names one of the step's keys is cleared, then
+// each row's slot takes its key. The clear runs even when the step's own slots
+// already hold their keys: start-up batches put many rows on block 0.
+void BatchAssembler::place_slot_owner(BufferSet& S, int32_t n_rows, int32_t num_tokens) {
+    slot_owner_slots_.clear();
+    slot_owner_keys_.clear();
+    for (int32_t r = 0; r < n_rows; ++r) {
+        const int32_t slot = S.row_req_slot[r];
+        if (slot < 0 || slot >= max_num_seqs_) continue;
+        const int32_t q = S.query_start_loc[r];
+        const int32_t start = q < num_tokens ? S.positions[q] : 0;
+        const int32_t len = std::max(S.seq_lens[r] - start, 1);
+        const int32_t col =
+            std::clamp((start + len - 1) / block_size_, 0, max_blocks_per_seq_ - 1);
+        slot_owner_slots_.push_back(slot);
+        slot_owner_keys_.push_back(S.block_table[static_cast<size_t>(r) * max_blocks_per_seq_ + col]);
+    }
+    if (!slot_owner_slots_.empty()) {
+        std::vector<int32_t>& sorted = slot_owner_sorted_;
+        sorted.assign(slot_owner_keys_.begin(), slot_owner_keys_.end());
+        std::sort(sorted.begin(), sorted.end());
+        for (int32_t& owner : slot_owner_) {
+            if (owner >= 0 && std::binary_search(sorted.begin(), sorted.end(), owner)) owner = -1;
+        }
+        for (size_t i = 0; i < slot_owner_slots_.size(); ++i)
+            slot_owner_[slot_owner_slots_[i]] = slot_owner_keys_[i];
+    }
+    std::memcpy(S.slot_owner.data(), slot_owner_.data(),
+                slot_owner_.size() * sizeof(int32_t));
 }
 
 } // namespace tnd

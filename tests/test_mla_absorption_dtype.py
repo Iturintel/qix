@@ -203,5 +203,64 @@ class LoaderExclusionStillHoldsTest(unittest.TestCase):
             os.environ.pop("TND_DENSE_FP8_RESIDENT", None)
 
 
+class ReabsorbKeepsCapturedAddressesTest(unittest.TestCase):
+    """`process_weights_after_loading` runs again after the decode graphs are
+    captured (serve.py's `shard_for_tp` call). New tensors there left the graphs
+    reading freed memory: at TP=2 every decode token came out "!".
+    A second call with the same shapes must refill the same storage."""
+
+    @staticmethod
+    def _owner(H=4, P=8, V=6, Lkv=16):
+        from tnd.models.deepseek import DeepSeekMLA
+
+        class _Stub:
+            pass
+
+        s = _Stub()
+        s.num_heads, s.qk_nope_head_dim, s.v_head_dim, s.kv_lora_rank = H, P, V, Lkv
+        s.kv_b_proj = _FakeLinear(torch.randn(H * (P + V), Lkv))
+        s.W_UK_T = None
+        s.W_UV = None
+        s._absorbable_kv_b_weight = lambda: DeepSeekMLA._absorbable_kv_b_weight(s)
+        return s, DeepSeekMLA.process_weights_after_loading
+
+    def test_second_call_keeps_the_storage_and_refreshes_values(self):
+        s, absorb = self._owner()
+        absorb(s)
+        uk_ptr, uv_ptr = s.W_UK_T.data_ptr(), s.W_UV.data_ptr()
+        s.kv_b_proj.weight.mul_(2.0)
+        absorb(s)
+        self.assertEqual(uk_ptr, s.W_UK_T.data_ptr())
+        self.assertEqual(uv_ptr, s.W_UV.data_ptr())
+        H, P, V, Lkv = 4, 8, 6, 16
+        W = s.kv_b_proj.weight.view(H, P + V, Lkv)
+        self.assertTrue(torch.equal(W[:, :P], s.W_UK_T))
+        self.assertTrue(torch.equal(W[:, P:].transpose(1, 2), s.W_UV))
+
+    def test_a_new_shape_still_gets_new_tensors(self):
+        s, absorb = self._owner()
+        absorb(s)
+        s.num_heads = 2
+        s.kv_b_proj = _FakeLinear(torch.randn(2 * (8 + 6), 16))
+        absorb(s)
+        self.assertEqual((2, 8, 16), tuple(s.W_UK_T.shape))
+        self.assertEqual((2, 16, 6), tuple(s.W_UV.shape))
+
+    def test_meta_or_other_dtype_placeholders_are_replaced(self):
+        # The loader's first call runs on meta; a copy_ into meta would be a silent no-op and
+        # leave the absorption tensors without data.
+        for uk, uv in ((torch.empty(4, 8, 16, device="meta"), torch.empty(4, 16, 6, device="meta")),
+                       (torch.zeros(4, 8, 16, dtype=torch.float64),
+                        torch.zeros(4, 16, 6, dtype=torch.float64))):
+            s, absorb = self._owner()
+            s.W_UK_T, s.W_UV = uk, uv
+            absorb(s)
+            self.assertIsNot(uk, s.W_UK_T)
+            self.assertEqual(s.kv_b_proj.weight.device, s.W_UK_T.device)
+            self.assertEqual(s.kv_b_proj.weight.dtype, s.W_UV.dtype)
+            W = s.kv_b_proj.weight.view(4, 14, 16)
+            self.assertTrue(torch.equal(W[:, :8], s.W_UK_T))
+
+
 if __name__ == "__main__":
     unittest.main()

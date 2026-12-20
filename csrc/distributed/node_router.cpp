@@ -1865,8 +1865,6 @@ struct ClientRef {
 struct NodeRouter::Impl {
   // ClientSocketServer: a worker can peek at its own client's socket, which the
   // plain httplib::Server does not allow before a content provider exists.
-  // ClientSocketServer: a worker can peek at its own client's socket, which the
-  // plain httplib::Server does not allow before a content provider exists.
   ClientSocketServer srv;
   std::vector<std::pair<std::string, int>> ups;
   int bound_port = -1;
@@ -3251,17 +3249,15 @@ ProbeResult NodeRouter::probe_copy(size_t i, std::chrono::steady_clock::time_poi
 int NodeRouter::bind() {
   if (impl_->bound_port > 0)
     return impl_->bound_port;
-  impl_->bound_port = cfg_.port == 0 ? impl_->srv.bind_to_any_port(cfg_.host)
-                                     : (impl_->srv.bind_to_port(cfg_.host, cfg_.port)
-                                            ? cfg_.port
-                                            : -1);
+  // SO_REUSEADDR only (tnd_httplib.h): a port another router still listens on
+  // fails here instead of splitting the connections between the two.
+  impl_->bound_port = tnd::http::bind_server(impl_->srv, cfg_.host, cfg_.port, &bind_error_);
   return impl_->bound_port;
 }
 
 void NodeRouter::serve() {
   if (bind() < 0)
-    throw std::runtime_error("node router: cannot bind " + cfg_.host + ":" +
-                             std::to_string(cfg_.port));
+    throw std::runtime_error("node router: " + bind_error_);
   log_line("serving " + cfg_.host + ":" + std::to_string(impl_->bound_port) +
            " in front of " + std::to_string(impl_->ups.size()) + " copies");
   {

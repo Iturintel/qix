@@ -23,7 +23,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 GOLDEN = REPO / "tests" / "plan_matrix.golden.json"
 MODELS = ("Qwen/Qwen2.5-7B-Instruct", "openai/gpt-oss-120b", "Qwen/Qwen3-30B-A3B",
-          "deepseek-ai/DeepSeek-V4-Flash", "deepseek-ai/DeepSeek-V4.1-Flash")
+          "deepseek-ai/DeepSeek-V4-Flash", "deepseek-ai/DeepSeek-V4.1-Flash", "Qwen/Qwen3.6-35B-A3B")
 NODES = ("h100x1", "h200x1", "h100x4", "b200x4", "b300x8")
 # The choice lines, without the parts that change on every run (paths, URLs).
 _LINE = re.compile(r"auto-config: (?:model \S+ -> (profile \S+)|(layout = .*?)(?: -- |$))")

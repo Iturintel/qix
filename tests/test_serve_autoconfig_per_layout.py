@@ -163,6 +163,16 @@ def test_the_layout_table_follows_layout_gpu_and_operator():
     two_groups = serve_layout(ns(expert_parallel_size=4),
                               {"TND_SERVE_LAYOUT": "ep", "TND_SERVE_RANKS": "8"})
     assert (two_groups.ranks, two_groups.convoy) == (8, True)
+    # tnd-serve's tp launch: rank 0 of each TP group schedules, the router splits over the groups.
+    tp_two = serve_layout(ns(expert_parallel_size=1, tensor_parallel_size=2),
+                          {"TND_SERVE_LAYOUT": "tp", "TND_SERVE_RANKS": "2"})
+    assert (tp_two.kind, tp_two.ranks, tp_two.convoy) == ("tp", 2, False)
+    assert rank_sessions(64, tp_two)[1].startswith("64 sessions over 2 TP groups = 32 each")
+    assert rank_sessions(64, ServeLayout("tp", 4, ""))[0] == 32  # 16 each, x2 watermark
+    assert -(-64 // tp_two.ranks) == 32  # serve.py's pool check: the group's even share
+    assert serve_layout(ns(tensor_parallel_size=2), {}).ranks == 1  # a group started by hand
+    assert serve_layout(ns(tensor_parallel_size=2), {"TND_SERVE_LAYOUT": "tp"}).ranks == 1
+    assert serve_layout(ns(tensor_parallel_size=2), {"TND_SERVE_LAYOUT": "tp", "TND_SERVE_RANKS": "3"}).ranks == 3
     assert rank_sessions(512, rep)[0] == 256 and rank_sessions(512, ServeLayout("single", 1, ""))[0] == 512
     assert rank_sessions(0, rep) == (0, "")
 

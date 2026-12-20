@@ -13,8 +13,18 @@
 // replicas  GROUP_SIZE independent one-GPU copies, each with its own port
 //           family and no EP env. A dead copy is routed around (--on-dead
 //           reroute); the launch ends when the router or the last copy exits.
-// In both layouts the router's route key is TND_ROUTE_KEY: session (the
-// default), load or pending.
+// tp        GROUPS tensor-parallel groups of GROUP_SIZE ranks. Every rank of
+//           group g sees the group's GPUs (CUDA_VISIBLE_DEVICES lists them all)
+//           and binds GPU r of them, with --tensor-parallel-size, --tp-rank and
+//           its group's rendezvous port family. Rank 0 schedules and serves
+//           HTTP; ranks 1.. replay its steps (python/tnd/_tp_runner.py). One
+//           group: rank 0 binds the operator's --host/--port and no router
+//           runs. Two or more: each group's rank 0 is one upstream of the router
+//           (--on-dead fail). Any exit ends the launch (exit 9): a group that
+//           lost a rank hangs in its next collective. This is what
+//           scripts/deb/tnd-serve-tp-launch does for one group, in C++.
+// With a router the route key is TND_ROUTE_KEY: session (the default), load
+// or pending.
 //
 // The request path is C++ end to end: tnd-node-router in front, each rank's
 // _tnd_server.Server behind it. Ranks bind 127.0.0.1; the router binds the
@@ -54,6 +64,17 @@ std::vector<std::string> trivial_layout_env(const std::function<const char *(con
 // argv without --host/--port (either form).
 std::vector<std::string> strip_bind_flags(const std::vector<std::string> &argv);
 
+// An operator's `--tensor-parallel-size N` / `--tp N` (N > 1, or `auto` -> 0) on a launch that is
+// not already one rank of a group (no --tp-rank, --tp-master-port, TND_TP_RANK, TND_TP_WORLD_SIZE,
+// TND_DISTRIBUTED_MANIFEST or TND_AUTOCONFIG_CHILD). tnd-serve starts every rank of such a group
+// itself (the `tp` layout). Before 2026-12-16 it exec'd one process with the flag, and that rank 0
+// waited for ranks nobody started. nullopt: no such flag, or a bad value (`error` says which).
+std::optional<int> operator_tp_group(const std::vector<std::string> &argv,
+                                     const std::function<const char *(const char *)> &getenv_fn,
+                                     std::string *error);
+// argv without --tensor-parallel-size / --tp (either form); the `tp` layout adds its own.
+std::vector<std::string> strip_tp_size_flags(const std::vector<std::string> &argv);
+
 // argv plus `--flag value` for each planned arg the operator did not set.
 // Each kept operator value is described in `overrides`.
 std::vector<std::string> with_plan_args(const std::vector<std::string> &argv,
@@ -68,7 +89,7 @@ std::string added_plan_arg_names(const std::vector<std::string> &argv,
                                  const std::map<std::string, std::string> &plan_args);
 
 struct GroupSpec {
-  std::string layout;  // ep | replicas
+  std::string layout;  // ep | replicas | tp
   int group_size = 1;
   int groups = 1;
   std::string host = "127.0.0.1";
@@ -97,6 +118,11 @@ struct ProcCmd {
 // std::invalid_argument on a malformed spec, too few GPUs, or an ep route key
 // other than session or load.
 std::vector<ProcCmd> rank_commands(const GroupSpec &spec);
+// False only for one TP group, whose rank 0 binds the public address itself.
+bool needs_router(const GroupSpec &spec);
+// Indices into `ranks` of the processes that serve HTTP: every rank, or rank 0 of each TP group.
+std::vector<size_t> served_ranks(const GroupSpec &spec, const std::vector<ProcCmd> &ranks);
+// Throws std::invalid_argument when the spec needs no router (one TP group).
 ProcCmd router_command(const GroupSpec &spec, const std::vector<ProcCmd> &ranks);
 
 // What every process tnd-serve starts learns about its layout (python/tnd/layout_config.py).

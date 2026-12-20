@@ -90,8 +90,9 @@ class _FakeModelNoHook:
 
 
 def _factory_recording(calls, sentinel):
-    def factory(world, rank, n_experts, top_k, hidden, max_tokens):
-        calls.append((world, rank, n_experts, top_k, hidden, max_tokens))
+    # Keyword names match tnd._ep_ops.make_ep_dispatcher: the runner calls it by keyword.
+    def factory(world_size, rank, n_experts, top_k, hidden, max_tokens):
+        calls.append((world_size, rank, n_experts, top_k, hidden, max_tokens))
         return sentinel
     return factory
 

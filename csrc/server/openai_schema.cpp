@@ -524,11 +524,40 @@ CompletionRequest CompletionRequest::from_json(
     r.stream = j.value("stream", false);
     if (j.contains("stream_options") && j["stream_options"].is_object())
         r.include_usage = j["stream_options"].value("include_usage", false);
-    if (j.contains("prompt") && j["prompt"].is_string()) {
-        r.prompt = j["prompt"].get<std::string>();
-    } else if (j.contains("prompt") && j["prompt"].is_array() && !j["prompt"].empty() &&
-               j["prompt"][0].is_string()) {
-        r.prompt = j["prompt"][0].get<std::string>();  // v1: single-prompt
+    // A prompt is a string, a list of one string, a list of token ids, or a
+    // list of one list of token ids. Anything else is a 400: before this, a
+    // token-id list became an empty prompt that the engine never answered.
+    if (!j.contains("prompt") || j["prompt"].is_null())
+        throw std::invalid_argument("'prompt' is required");
+    const json& p = j["prompt"];
+    auto read_ids = [&r](const json& ids) {
+        r.prompt_token_ids.reserve(ids.size());
+        for (const auto& t : ids) {
+            if (!t.is_number_integer())
+                throw std::invalid_argument("'prompt' token ids must be integers");
+            const auto v = t.get<int64_t>();
+            if (v < 0 || v > std::numeric_limits<int32_t>::max())
+                throw std::invalid_argument("'prompt' token id out of range: " + std::to_string(v));
+            r.prompt_token_ids.push_back(static_cast<int32_t>(v));
+        }
+        r.has_prompt_token_ids = true;
+    };
+    if (p.is_string()) {
+        r.prompt = p.get<std::string>();
+    } else if (p.is_array() && !p.empty() && p[0].is_string()) {
+        if (p.size() != 1)
+            throw std::invalid_argument("'prompt' holds one prompt per request (batched prompts are not supported)");
+        r.prompt = p[0].get<std::string>();
+    } else if (p.is_array() && !p.empty() && p[0].is_array()) {
+        if (p.size() != 1)
+            throw std::invalid_argument("'prompt' holds one prompt per request (batched prompts are not supported)");
+        read_ids(p[0]);
+    } else if (p.is_array() && !p.empty() && p[0].is_number()) {
+        read_ids(p);
+    } else if (p.is_array()) {
+        throw std::invalid_argument("'prompt' cannot be empty");
+    } else {
+        throw std::invalid_argument("'prompt' must be a string, a list of one string, or a list of token ids");
     }
     r.stop = parse_stop(j);
     r.sampling = parse_sampling(j, defaults);

@@ -43,8 +43,8 @@ import os
 
 import torch
 
-from tnd.kv_spec import (FP8_PAGE, MXFP4, NATIVE, fp8_page_bytes, fp8_page_row_bytes,
-                         format_entry_bytes)
+from tnd.kv_spec import (FP4_E4M3, FP8_B32, FP8_PAGE, FP8_SPLIT, MXFP4, NATIVE,
+                         fp8_page_bytes, fp8_page_row_bytes, format_entry_bytes)
 
 # Detection (`detect_format`) and the store-time exactness check of a detected lane
 # are described at `detect_format`.
@@ -52,6 +52,8 @@ from tnd.kv_spec import (FP8_PAGE, MXFP4, NATIVE, fp8_page_bytes, fp8_page_row_b
 __all__ = ["NativeLane", "Mxfp4Lane", "Fp8PageLane", "UNPACKS", "count_unpack",
            "FUSED_STORES", "count_fused_store",
            "OffGridError", "store_check_on", "mx4_pack_rows", "mx4_unpack_rows",
+           "fp4_e4m3_pack_rows", "fp4_e4m3_unpack_rows",
+           "fp8_b32_pack_rows", "fp8_b32_unpack_rows",
            "fp8_page_pack_rows", "fp8_page_unpack_rows", "lane_for", "detect_format",
            "round_trip_rows"]
 
@@ -151,6 +153,78 @@ def mx4_unpack_rows(codes: torch.Tensor, scales: torch.Tensor, dtype) -> torch.T
     e = scales.to(torch.int32) - 127
     out = torch.ldexp(val.reshape(R, D // MX4_GROUP, MX4_GROUP), e.unsqueeze(-1).float())
     return out.reshape(R, D).to(dtype)
+
+
+# ---- FP4 E4M3 (group 16) and FP8 B32 (group 32) rows -------------------------
+
+FP4_E4M3_GROUP = 16
+FP8_B32_GROUP = 32
+
+
+def _ceil_e4m3(x_pos: torch.Tensor) -> torch.Tensor:
+    """Smallest positive ``float8_e4m3fn`` >= ``x_pos``, clamped to ``[2^-9, 448]``.
+
+    Using ceiling (not round-to-nearest) guarantees ``6 * scale >= amax`` so
+    re-packing values already produced by ``fp4_act_quant_e4m3`` never clips
+    subnormal groups."""
+    x_clamped = x_pos.clamp(min=2.0 ** -9, max=448.0)
+    q = x_clamped.to(torch.float8_e4m3fn)
+    bits = q.view(torch.uint8)
+    bump = (q.float() < x_clamped) & (bits < 0x7E)
+    return torch.where(bump, bits + 1, bits).view(torch.float8_e4m3fn)
+
+
+def fp4_e4m3_pack_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``x [R, D]`` -> ``(codes [R, D/2], scales [R, D/16])`` uint8 for `FP4_E4M3`:
+    e2m1 codes with one E4M3 scale byte per 16 values (``signbit`` preserved)."""
+    R, D = x.shape
+    xf = x.float().reshape(R, D // FP4_E4M3_GROUP, FP4_E4M3_GROUP)
+    amax = xf.abs().amax(-1).clamp(min=6.0 * (2.0 ** -9))
+    sc_fp8 = _ceil_e4m3(amax / 6.0)
+    v = xf / sc_fp8.float().unsqueeze(-1)
+    mag = v.abs().clamp(max=6.0)
+    idx = torch.zeros_like(mag, dtype=torch.int32)
+    tie = torch.zeros_like(mag, dtype=torch.bool)
+    for m in _E2M1_MIDS:
+        idx += (mag > m).to(torch.int32)
+        tie |= mag == m
+    idx = torch.where(tie & (idx % 2 == 1), idx + 1, idx)
+    code = idx.to(torch.uint8) | (torch.signbit(v).to(torch.uint8) << 3)
+    code = code.reshape(R, D // 2, 2)
+    codes = code[..., 0] | (code[..., 1] << 4)
+    return codes, sc_fp8.view(torch.uint8)
+
+
+def fp4_e4m3_unpack_rows(codes: torch.Tensor, scales: torch.Tensor, dtype) -> torch.Tensor:
+    """Inverse of `fp4_e4m3_pack_rows`: ``[R, D/2]`` codes, ``[R, D/16]`` E4M3 scale bytes."""
+    R = codes.shape[0]
+    D = codes.shape[1] * 2
+    c = torch.stack([codes & 0xF, codes >> 4], -1).reshape(R, D).to(torch.int32)
+    e = (c >> 1) & 3
+    m = (c & 1).float()
+    mag = torch.where(e == 0, 0.5 * m, (1.0 + 0.5 * m) * torch.exp2((e - 1).float()))
+    val = torch.where((c & 8) != 0, -mag, mag)
+    sc = scales.view(torch.float8_e4m3fn).float().unsqueeze(-1)
+    out = val.reshape(R, D // FP4_E4M3_GROUP, FP4_E4M3_GROUP) * sc
+    return out.reshape(R, D).to(dtype)
+
+
+def fp8_b32_pack_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``x [R, D]`` -> ``(vals [R, D] float8_e4m3fn, scales [R, D/32] uint8)`` via
+    ``tnd.models.deepseek_v41_window.quant_window``."""
+    from tnd.models.deepseek_v41_window import quant_window
+    return quant_window(x)
+
+
+def fp8_b32_unpack_rows(vals: torch.Tensor, scales: torch.Tensor, dtype) -> torch.Tensor:
+    """Inverse of `fp8_b32_pack_rows` via ``deepseek_v41_window.dequant_window`` (bf16)
+    or exact fp32 ``scale_of`` scaling (fp16/fp32)."""
+    from tnd.models.deepseek_v41_window import dequant_window, scale_of
+    if dtype == torch.bfloat16:
+        return dequant_window(vals, scales)
+    D = vals.shape[-1]
+    v = vals.float().reshape(*vals.shape[:-1], D // FP8_B32_GROUP, FP8_B32_GROUP)
+    return (v * scale_of(scales).unsqueeze(-1)).reshape(vals.shape).to(dtype)
 
 
 # ---- FP8 page rows -----------------------------------------------------------
@@ -328,10 +402,13 @@ class Mxfp4Lane(_Lane):
         if not v.shape[0]:
             return
         codes, sc = mx4_pack_rows(v)
-        if store_check_on(check):
-            self._check(v, mx4_unpack_rows(codes, sc, torch.float32), True)
-        if self.verify:
-            self._note_miss(v, mx4_unpack_rows(codes, sc, torch.float32), block_ids, entry_ids)
+        do_check = store_check_on(check)
+        if do_check or self.verify:
+            held = mx4_unpack_rows(codes, sc, torch.float32)
+            if do_check:
+                self._check(v, held, True)
+            if self.verify:
+                self._note_miss(v, held, block_ids, entry_ids)
         b, c0, s0 = self._addr(block_ids, entry_ids)
         page = self.data[layer]
         cols_c = c0.unsqueeze(1) + torch.arange(self.code_bytes, device=b.device)
@@ -397,13 +474,14 @@ class Fp8PageLane(_Lane):
         if not v.shape[0]:
             return
         data, sc = fp8_page_pack_rows(v, self.rope, self.rope_dtype)
-        if store_check_on(check):
+        do_check = store_check_on(check)
+        if do_check or self.verify:
             held = fp8_page_unpack_rows(data, sc, self.width, self.rope, v.dtype,
                                         self.rope_dtype)
-            self._check(v, held, True)
-        if self.verify:
-            self._note_miss(v, fp8_page_unpack_rows(data, sc, self.width, self.rope, v.dtype,
-                                                    self.rope_dtype), block_ids, entry_ids)
+            if do_check:
+                self._check(v, held, True)
+            if self.verify:
+                self._note_miss(v, held, block_ids, entry_ids)
         b, cd, cs = self._cols(block_ids, entry_ids)
         page = self.data[layer]
         page[b, cd] = data
@@ -427,29 +505,44 @@ def lane_for(fmt: str, name: str, layers: int, num_blocks: int, entries_per_bloc
                          device=device, data=data)
     if fmt == FP8_PAGE:
         return Fp8PageLane(name, layers, num_blocks, entries_per_block, width, rope=rope,
-                           dtype=dtype, device=device, data=data)
+                           dtype=dtype, device=device, rope_dtype=dtype, data=data)
     raise NotImplementedError(f"no storage class for format {fmt!r} yet")
 
 
 # ---- runtime format detection ----------------------------------------------------
 
-def round_trip_rows(fmt: str, x: torch.Tensor, *, rope: int = 0) -> torch.Tensor:
-    """``x [R, W]`` stored in ``fmt`` and read back (`load(store(x))` without a lane)."""
+def round_trip_rows(fmt: str, x: torch.Tensor, *, rope: int = 0,
+                    rope_dtype=None) -> torch.Tensor:
+    """``x [R, W]`` stored in ``fmt`` and read back (`load(store(x))` without a lane).
+
+    ``rope_dtype`` sets the RoPE tail dtype for `FP8_PAGE` and `FP8_SPLIT`
+    (defaults to ``x.dtype`` so fp16 and fp32 lanes preserve their RoPE tail)."""
     if fmt == NATIVE:
         return x
     if fmt == MXFP4:
         codes, sc = mx4_pack_rows(x)
         return mx4_unpack_rows(codes, sc, x.dtype)
-    if fmt == FP8_PAGE:
-        data, sc = fp8_page_pack_rows(x, rope)
-        return fp8_page_unpack_rows(data, sc, x.shape[-1], rope, x.dtype)
+    if fmt == FP4_E4M3:
+        codes, sc = fp4_e4m3_pack_rows(x)
+        return fp4_e4m3_unpack_rows(codes, sc, x.dtype)
+    if fmt == FP8_B32:
+        vals, sc = fp8_b32_pack_rows(x)
+        return fp8_b32_unpack_rows(vals, sc, x.dtype)
+    if fmt in (FP8_PAGE, FP8_SPLIT):
+        rdt = x.dtype if rope_dtype is None else rope_dtype
+        data, sc = fp8_page_pack_rows(x, rope, rdt)
+        return fp8_page_unpack_rows(data, sc, x.shape[-1], rope, x.dtype, rdt)
     raise NotImplementedError(f"no round trip for format {fmt!r}")
 
 
 def _fits(fmt: str, width: int, rope: int) -> bool:
     if fmt == MXFP4:
-        return width % MX4_GROUP == 0
-    if fmt == FP8_PAGE:
+        return width > 0 and width % MX4_GROUP == 0
+    if fmt == FP4_E4M3:
+        return width > 0 and width % FP4_E4M3_GROUP == 0
+    if fmt == FP8_B32:
+        return width > 0 and width % FP8_B32_GROUP == 0
+    if fmt in (FP8_PAGE, FP8_SPLIT):
         pay = width - rope
         return pay > 0 and (pay < 64 or pay % 64 == 0)
     return fmt == NATIVE
@@ -463,7 +556,8 @@ def detect_format(values: torch.Tensor, candidates=(MXFP4, FP8_PAGE), *, rope: i
     smallest first (`tnd.kv_spec.format_entry_bytes`), and the first one whose
     ``load(store(x))`` gives back every value bit for bit (the sign of zero
     included) wins; `NATIVE` when none does. Returns ``(format, bytes per
-    entry)``. ``rope``: the tail an `FP8_PAGE` keeps in bf16.
+    entry)``. ``rope``: the tail an `FP8_PAGE` / `FP8_SPLIT` keeps in ``dtype``
+    (or ``values.dtype`` when ``dtype`` is None).
 
     A sample cannot prove later values fit. A lane whose format came from here
     (not from the model's declaration) must run with `enable_verify`: each
@@ -478,6 +572,6 @@ def detect_format(values: torch.Tensor, candidates=(MXFP4, FP8_PAGE), *, rope: i
     if x.shape[0] == 0:                       # no evidence: the model dtype
         return NATIVE, int(format_entry_bytes(NATIVE, W, dtype=dt))
     for f in order:
-        if bool(_same_bits(round_trip_rows(f, x, rope=rope), x).all()):
+        if bool(_same_bits(round_trip_rows(f, x, rope=rope, rope_dtype=dt), x).all()):
             return f, int(format_entry_bytes(f, W, dtype=dt, rope=rope))
     return NATIVE, int(format_entry_bytes(NATIVE, W, dtype=dt))

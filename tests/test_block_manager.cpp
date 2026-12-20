@@ -1524,6 +1524,38 @@ TEST_F(WindowPlaneTest, StateCheckpointHitLandsAtTheCheckpoint) {
     EXPECT_EQ(mgr.resume_advance(h.data(), h.data(), 3, 48), 48);
 }
 
+// review: a chunk-edge save of a later request took the
+// oldest turn end when no interior plane was left. It is refused instead; only
+// another turn end takes an end plane.
+TEST_F(WindowPlaneTest, StateCheckpointChunkEdgeSaveNeverTakesATurnEnd) {
+    mgr.enable_state_checkpoints(2);
+    std::vector<int32_t> ends;
+    std::vector<int32_t> last;
+    for (int32_t req = 1; req <= 2; ++req) {   // two finished turns: two end planes
+        auto h = hashes(3, static_cast<uint64_t>(req));
+        ASSERT_TRUE(step(req, 0, 48, &h));
+        cache(req, h);
+        ends.push_back(mgr.checkpoint_block(req, 48, /*turn_end=*/true));
+        ASSERT_GE(ends.back(), 0);
+        last.push_back(blocks(req)[2]);
+        mgr.free_request(req);
+    }
+    ASSERT_EQ(mgr.window_plane_stats().cached_end, 2);
+    ASSERT_EQ(mgr.window_plane_stats().free, 0);
+    const uint64_t starved = mgr.window_plane_stats().starved;
+    auto h = hashes(4, 3);
+    ASSERT_TRUE(step(3, 0, 64, &h));           // a 64-token prompt chunked at 32
+    cache(3, h);
+    EXPECT_EQ(mgr.checkpoint_block(3, 32), -1);  // the chunk edge finds no interior plane
+    EXPECT_EQ(mgr.window_plane_stats().starved, starved + 1);
+    EXPECT_EQ(mgr.plane_of(last[0]), ends[0]);   // the first turn end survives
+    EXPECT_EQ(mgr.window_plane_stats().cached_end, 2);
+    // the prompt's own turn end may take the oldest end plane
+    EXPECT_GE(mgr.checkpoint_block(3, 64, /*turn_end=*/true), 0);
+    EXPECT_EQ(mgr.plane_of(last[0]), -1);
+    EXPECT_EQ(mgr.plane_of(last[1]), ends[1]);
+}
+
 TEST_F(WindowPlaneTest, StateCheckpointHitIsCutBackToTheLastCheckpoint) {
     mgr.enable_state_checkpoints(4);
     auto h = hashes(4, 2);

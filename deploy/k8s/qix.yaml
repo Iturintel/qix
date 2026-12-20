@@ -29,6 +29,8 @@ data:
 ---
 # The cache: model weights and the qix start-up, plan and kernel caches. It outlives the pod, so a
 # restart does not download the model again.
+# A claim that already exists keeps its size. On a StorageClass without volume expansion (k3s's
+# local-path, for example), a different size here fails to apply on that claim; the rest still applies.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -83,13 +85,14 @@ spec:
         app.kubernetes.io/name: qix
         app.kubernetes.io/instance: qix
     spec:
-      # On a cluster that needs a RuntimeClass for the NVIDIA runtime, uncomment:
+      # On a cluster that needs a RuntimeClass for the NVIDIA runtime (k3s creates one named nvidia),
+      # uncomment:
       # runtimeClassName: nvidia
       automountServiceAccountToken: false
       # No QIX_PORT=tcp://..., QIX_SERVICE_HOST and the like from the Service named qix: they share the
       # QIX_ prefix with the server's settings.
       enableServiceLinks: false
-      # SIGTERM starts a drain of at most 10 s; tnd-serve waits 30 s for its ranks before SIGKILL.
+      # SIGTERM starts a drain of at most 10 s; qix-serve waits 30 s for its ranks before SIGKILL.
       terminationGracePeriodSeconds: 45
       # The image runs as user qix (uid 1000). fsGroup makes the cache volume writable by it.
       securityContext:

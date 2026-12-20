@@ -16,10 +16,16 @@ struct QueueRefusal {
   uint64_t waited_ms = 0;       // from the handler's start to the refusal
   uint64_t requests_ahead = 0;  // never-placed requests submitted before it
   uint64_t retry_after_ms = 0;  // see ServeLoop::expire_deadlines
-  // Non-zero when ServeLoop::submit refused because requests_ahead reached the
-  // queue cap (ServeLoop::queue_cap); it is that cap. deadline_ms is then 0
+  // Non-zero when ServeLoop::submit refused because the waiting requests fill
+  // the KV pool; it is the number of requests then waiting. deadline_ms is then 0
   // unless the request stated one.
   uint64_t queue_cap = 0;
+  // With queue_cap: the KV blocks the waiting requests need, this request's
+  // own need, and the pool (GPU blocks + host tier slots) they were measured
+  // against (ServeLoop::submit).
+  uint64_t blocks_waiting = 0;
+  uint64_t blocks_needed = 0;
+  uint64_t blocks_held = 0;
 };
 // What a finished request's sink holds: the driver's last three calls
 // (on_prompt_cache, on_usage, on_finish) and on_refused, read in one piece.

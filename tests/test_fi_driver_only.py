@@ -265,3 +265,100 @@ def test_torch_from_pypi_has_no_local_tag_and_still_names_its_cuda(monkeypatch):
     assert ft.torch_cuda_variant() is None
     monkeypatch.setattr(ft, "_dist_version", lambda d: "2.8.0+cu129" if d == "torch" else None)
     assert ft.torch_cuda_variant() == 129
+
+
+# `fetch_prebuilt`: a pip or uvx start installs the prebuilt kernels itself instead of refusing.
+
+class _Run:
+    """Records each command; installing the jit-cache makes `_dist_version` find it."""
+
+    def __init__(self, versions, code=0):
+        self.cmds, self.versions, self.code = [], versions, code
+
+    def __call__(self, argv, check=False):
+        self.cmds.append(argv)
+        if self.code == 0 and any(a.startswith("flashinfer-jit-cache==") for a in argv):
+            self.versions["flashinfer-jit-cache"] = argv[[a.startswith("flashinfer-jit-cache==")
+                                                          for a in argv].index(True)].split("==")[1]
+        return types.SimpleNamespace(returncode=self.code)
+
+
+def _fetch_machine(monkeypatch, tmp_path, **kw):
+    _machine(monkeypatch, **kw)
+    versions = {"flashinfer-jit-cache": kw.get("jit_cache"), "flashinfer-python": kw.get("flashinfer", "0.6.13")}
+    monkeypatch.setattr(ft, "_dist_version", lambda d: versions.get(d))
+    monkeypatch.setattr(ft.sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(ft, "pip_install", lambda python: ([], f"{python} -m pip install"))
+    return versions
+
+
+def test_no_nvcc_installs_the_prebuilt_kernels_and_the_start_then_passes(monkeypatch, tmp_path):
+    versions = _fetch_machine(monkeypatch, tmp_path)
+    run = _Run(versions)
+    assert ft.fetch_prebuilt(env={}, run=run) is True
+    flat = [" ".join(c) for c in run.cmds]
+    assert any('flashinfer-jit-cache==0.6.13' in c and "cu128/flashinfer-jit-cache/" in c for c in flat)
+    assert not any(c.startswith("export") for c in flat)
+    assert ft.startup_check(env={}).level == "ok"
+
+
+def test_nvcc_without_gpp_also_fetches(monkeypatch, tmp_path):
+    versions = _fetch_machine(monkeypatch, tmp_path, nvcc="/usr/local/cuda/bin/nvcc")
+    monkeypatch.setattr(ft, "cxx_missing", lambda env=None: ["c++"])
+    assert "cannot compile C++" in ft.fetch_reason(env={})
+    assert ft.fetch_prebuilt(env={}, run=_Run(versions)) is True
+
+
+@pytest.mark.parametrize("kw,env", [
+    ({}, {ft.PREBUILT_ENV: "0"}),                                   # turned off
+    ({"jit_cache": "0.6.13"}, {}),                                  # already installed
+    ({"flashinfer": None}, {}),                                     # no FlashInfer
+    ({"compiled": ("batch_decode",)}, {}),                          # ops compiled earlier load
+    ({}, {"TND_DISABLE_FLASHINFER": "1"}),                          # FlashInfer never loads
+    ({"caps": ()}, {}),                                             # nvidia-smi lists no GPU
+])
+def test_nothing_is_installed_when_the_start_does_not_need_it(monkeypatch, tmp_path, kw, env):
+    versions = _fetch_machine(monkeypatch, tmp_path, **kw)
+    monkeypatch.setattr(ft, "cxx_missing", lambda env=None: [])
+    run = _Run(versions)
+    assert ft.fetch_prebuilt(env=env, run=run) is False
+    assert run.cmds == []
+
+
+def test_a_failed_install_leaves_the_refusal_in_place(monkeypatch, tmp_path):
+    versions = _fetch_machine(monkeypatch, tmp_path)
+    assert ft.fetch_prebuilt(env={}, run=_Run(versions, code=1)) is False
+    assert ft.startup_check(env={}).level == "fail"
+
+
+def test_a_jit_cache_of_another_version_is_replaced(monkeypatch, tmp_path):
+    # A re-resolve of iturai-qix moved flashinfer-python back below the jit-cache installed earlier.
+    versions = _fetch_machine(monkeypatch, tmp_path, jit_cache="0.6.18+cu128", flashinfer="0.6.13")
+    assert "does not match" in ft.fetch_reason(env={})
+    run = _Run(versions)
+    assert ft.fetch_prebuilt(env={}, run=run) is True
+    assert versions["flashinfer-jit-cache"] == "0.6.13"
+
+
+def test_ranks_of_one_launch_do_not_repeat_a_failed_install(monkeypatch, tmp_path):
+    versions = _fetch_machine(monkeypatch, tmp_path)
+    launch = {}                                               # the environment every rank inherits
+    first = _Run(versions, code=1)
+    assert ft.fetch_prebuilt(env=launch, run=first) is False and first.cmds
+    assert launch.get(ft.LAUNCH_ENV)
+    second = _Run(versions)
+    assert ft.fetch_prebuilt(env=dict(launch), run=second) is False and second.cmds == []   # same launch
+    # A restart under systemd or as a container's PID 1 keeps the same parent PID but starts with a
+    # fresh environment, so it retries.
+    third = _Run(versions)
+    assert ft.fetch_prebuilt(env={}, run=third) is True
+
+
+def test_a_file_system_without_flock_still_installs(monkeypatch, tmp_path):
+    import fcntl
+    versions = _fetch_machine(monkeypatch, tmp_path)
+
+    def no_lock(fd, op):
+        raise OSError(37, "No locks available")
+    monkeypatch.setattr(fcntl, "flock", no_lock)
+    assert ft.fetch_prebuilt(env={}, run=_Run(versions)) is True

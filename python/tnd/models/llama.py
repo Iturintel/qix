@@ -9,8 +9,9 @@ from __future__ import annotations
 import math
 import logging
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -249,6 +250,139 @@ class RMSNorm(nn.Module):
 # no-scaling path is bit-identical to the old inline class.
 
 
+class _VerifySplitPlan(NamedTuple):
+    """Precomputed host-side split of a mixed verify/prompt prefill segment.
+
+    Built once per forward in ``TndLlamaForCausalLM.forward`` (using the
+    runner's host ``_host_rows`` and ``_host_verify_mask`` when present, so
+    layers perform zero ``.tolist()`` D2H syncs) and reused by every layer's
+    ``LlamaAttention._verify_split_prefill``.
+    """
+
+    prefill_tok_start: int
+    prefill_tok_end: int
+    num_prefill_tokens: int
+    all_prefill_verify: bool
+    verify_idx_t: torch.Tensor | None
+    verify_dst_t: torch.Tensor | None
+    prompt_idx_t: torch.Tensor | None
+    prompt_dst_t: torch.Tensor | None
+    prompt_qsl_t: torch.Tensor | None
+    num_prompt_rows: int
+
+
+def _upload_index_tensor(
+    values: list[int],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    np_dtype = np.int32 if dtype == torch.int32 else np.int64
+    arr = np.asarray(values, dtype=np_dtype)
+    t = torch.from_numpy(arr)
+    if device.type == "cuda":
+        return t.pin_memory().to(device, non_blocking=True)
+    return t.to(device)
+
+
+def _build_verify_split_plan(
+    query_start_loc: torch.Tensor,
+    spec_verify_mask: torch.Tensor,
+    num_decodes: int,
+    num_prefills: int,
+    num_verify: int,
+    *,
+    device: torch.device,
+    layer_idx: int = 0,
+    host_qsl=None,
+    host_mask=None,
+) -> _VerifySplitPlan:
+    """Build the verify vs. prompt-prefill index plan once from host metadata.
+
+    When ``host_qsl`` and ``host_mask`` are provided (via ``takes_host_rows``),
+    neither ``query_start_loc`` nor ``spec_verify_mask`` is read back from the
+    device. When absent (direct layer/model calls outside the runner), each
+    missing array falls back to ``.tolist()`` once instead of once per layer.
+    """
+    num_reqs = num_decodes + num_prefills
+    qsl = host_qsl if host_qsl is not None else query_start_loc.tolist()
+    mask = host_mask if host_mask is not None else spec_verify_mask.tolist()
+    prefill_tok_start = int(qsl[num_decodes])
+    prefill_tok_end = int(qsl[num_reqs])
+    num_prefill_tokens = prefill_tok_end - prefill_tok_start
+
+    verify_tok_idx: list[int] = []
+    prompt_rows: list[tuple[int, int]] = []
+    n_verify_rows = 0
+    for i in range(num_decodes, num_reqs):
+        lo = int(qsl[i])
+        hi = int(qsl[i + 1])
+        if bool(mask[i]):
+            verify_tok_idx.extend(range(lo, hi))
+            n_verify_rows += 1
+        else:
+            prompt_rows.append((lo, hi))
+
+    if n_verify_rows != num_verify:
+        raise RuntimeError(
+            f"verify-prefill row mismatch in layer {layer_idx}: "
+            f"routed {n_verify_rows} verify rows but num_verify={num_verify} "
+            f"(spec_verify_mask must mark exactly the prepared verify rows, "
+            f"all within the prefill segment [{num_decodes}:{num_reqs}])."
+        )
+
+    n_verify_tokens = len(verify_tok_idx)
+    all_prefill_verify = (
+        not prompt_rows
+        and n_verify_tokens == num_prefill_tokens
+        and n_verify_tokens > 0
+    )
+    if all_prefill_verify:
+        return _VerifySplitPlan(
+            prefill_tok_start=prefill_tok_start,
+            prefill_tok_end=prefill_tok_end,
+            num_prefill_tokens=num_prefill_tokens,
+            all_prefill_verify=True,
+            verify_idx_t=None,
+            verify_dst_t=None,
+            prompt_idx_t=None,
+            prompt_dst_t=None,
+            prompt_qsl_t=None,
+            num_prompt_rows=0,
+        )
+
+    verify_idx_t: torch.Tensor | None = None
+    verify_dst_t: torch.Tensor | None = None
+    if n_verify_tokens > 0:
+        verify_idx_t = _upload_index_tensor(verify_tok_idx, torch.long, device)
+        verify_dst_t = verify_idx_t - prefill_tok_start
+
+    prompt_idx_t: torch.Tensor | None = None
+    prompt_dst_t: torch.Tensor | None = None
+    prompt_qsl_t: torch.Tensor | None = None
+    if prompt_rows:
+        prompt_tok_idx: list[int] = []
+        prompt_qsl = [0]
+        for lo, hi in prompt_rows:
+            prompt_tok_idx.extend(range(lo, hi))
+            prompt_qsl.append(prompt_qsl[-1] + (hi - lo))
+        prompt_idx_t = _upload_index_tensor(prompt_tok_idx, torch.long, device)
+        prompt_dst_t = prompt_idx_t - prefill_tok_start
+        prompt_qsl_t = _upload_index_tensor(prompt_qsl, torch.int32, device)
+
+    return _VerifySplitPlan(
+        prefill_tok_start=prefill_tok_start,
+        prefill_tok_end=prefill_tok_end,
+        num_prefill_tokens=num_prefill_tokens,
+        all_prefill_verify=False,
+        verify_idx_t=verify_idx_t,
+        verify_dst_t=verify_dst_t,
+        prompt_idx_t=prompt_idx_t,
+        prompt_dst_t=prompt_dst_t,
+        prompt_qsl_t=prompt_qsl_t,
+        num_prompt_rows=len(prompt_rows),
+    )
+
+
 class LlamaAttention(nn.Module):
     # TP Phase 0 collective seam. Class-level ``None`` so a model that never
     # had a group attached costs exactly one identity check per glue point and
@@ -265,7 +399,10 @@ class LlamaAttention(nn.Module):
         # matches what ``model_loader.shard_tensor`` produces (Megatron column
         # shard of the fused qkv, row shard of o_proj). The attributes below
         # are what the forward's qkv split reads, so they carry the LOCAL
-        # values and the split code stays unchanged.
+        # values and the split code stays unchanged. A world above the KV-head
+        # count gives each rank one replicated KV head (`TpShard.kv_head_lo`):
+        # its query heads all group with that head, so the attention is the
+        # unsharded one restricted to this rank's heads.
         tp = _tp_geometry(config)
         if tp is not None:
             self.num_heads = tp.num_heads
@@ -346,6 +483,7 @@ class LlamaAttention(nn.Module):
         max_seq_len: int = 0,
         spec_verify_mask: torch.Tensor | None = None,
         num_verify: int = 0,
+        verify_split_plan: _VerifySplitPlan | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -419,6 +557,7 @@ class LlamaAttention(nn.Module):
             prefill_out = self._verify_split_prefill(
                 q, k, v, query_start_loc, num_decodes, num_prefills,
                 spec_verify_mask, num_verify, prefill_runner, kv_cache,
+                verify_split_plan=verify_split_plan,
             )
             outputs.append(prefill_out)
         elif num_prefills > 0:
@@ -560,6 +699,9 @@ class LlamaAttention(nn.Module):
         num_verify: int,
         prefill_runner,                   # FlashInferPrefillRunner (prepared)
         kv_cache: PagedKVCache,
+        verify_split_plan: _VerifySplitPlan | None = None,
+        host_qsl=None,
+        host_mask=None,
     ) -> torch.Tensor:
         """Route the prefill segment's verify rows to the paged-prefill runner
         and its prompt-prefill rows to ``prefill_attention``; stitch the two
@@ -579,99 +721,53 @@ class LlamaAttention(nn.Module):
         # rows and EVERY prefill row is a verify row (num_verify == num_prefills),
         # all `q` tokens are verify-query tokens already packed in batch order
         # matching the prepared qo_indptr — so the entire host-side split
-        # (query_start_loc.tolist() / spec_verify_mask.tolist() / per-token index
-        # lists / index_select / scatter) collapses to ONE run_only over the whole
-        # q. This path has NO host syncs, which is what makes the verify forward
-        # CUDA-graph capturable (VerifyCUDAGraphRunner); it is also a small eager
-        # win (skips the per-layer .tolist() D2H + python loops). The general
-        # mixed path below still handles batches that interleave verify rows with
-        # genuine prompt-prefill rows.
+        # collapses to ONE run_only over the whole q. This path has NO host syncs,
+        # which is what makes the verify forward CUDA-graph capturable
+        # (VerifyCUDAGraphRunner).
         if num_decodes == 0 and num_verify > 0 and num_verify == num_prefills:
             return prefill_runner.run_only(
                 q.contiguous(), kv_cache, self.layer_idx,
             )
 
-        num_reqs = num_decodes + num_prefills
-        device = q.device
-        # Hoist the per-request token offsets + verify mask to host ONCE (these
-        # are tiny [num_reqs+1] / [num_reqs] tensors; one D2H each per layer is
-        # cheaper than a sync per request, and verify is eager/off the hot path).
-        qsl = query_start_loc.tolist()
-        mask = spec_verify_mask.tolist()
-        prefill_tok_start = int(qsl[num_decodes])
-        prefill_tok_end = int(qsl[num_reqs])
-        num_prefill_tokens = prefill_tok_end - prefill_tok_start
-
-        # Build per-token index lists (in absolute token space) for the two
-        # destinations, preserving batch order so the verify-packed tensor lines
-        # up with the runner's prepared qo_indptr.
-        verify_tok_idx: list[int] = []   # absolute token ids -> verify runner
-        prompt_rows: list[tuple[int, int]] = []  # (lo, hi) absolute, prompt-prefill
-        n_verify_rows = 0
-        for i in range(num_decodes, num_reqs):
-            lo = int(qsl[i])
-            hi = int(qsl[i + 1])
-            if bool(mask[i]):
-                verify_tok_idx.extend(range(lo, hi))
-                n_verify_rows += 1
-            else:
-                prompt_rows.append((lo, hi))
-
-        # The verify-segment row count must equal num_verify (the prepared plan's
-        # request count). A mismatch means model_runner prepared a different set
-        # of verify rows than the mask routed here — fail loud, not silently
-        # producing garbage. (spec §V3 test note.)
-        if n_verify_rows != num_verify:
-            raise RuntimeError(
-                f"verify-prefill row mismatch in layer {self.layer_idx}: "
-                f"routed {n_verify_rows} verify rows but num_verify={num_verify} "
-                f"(spec_verify_mask must mark exactly the prepared verify rows, "
-                f"all within the prefill segment [{num_decodes}:{num_reqs}])."
+        plan = verify_split_plan
+        if plan is None:
+            plan = _build_verify_split_plan(
+                query_start_loc, spec_verify_mask, num_decodes, num_prefills,
+                num_verify, device=q.device, layer_idx=self.layer_idx,
+                host_qsl=host_qsl, host_mask=host_mask,
             )
-        n_verify_tokens = len(verify_tok_idx)
+
+        # Decode + verify with no genuine prompt-prefill rows: the entire prefill
+        # slice is verify tokens already packed contiguously in batch order.
+        if plan.all_prefill_verify:
+            verify_out = prefill_runner.run_only(
+                q[plan.prefill_tok_start:plan.prefill_tok_end].contiguous(),
+                kv_cache, self.layer_idx,
+            )
+            return verify_out.to(q.dtype)
 
         out = q.new_empty(
-            (num_prefill_tokens, self.num_heads, self.head_dim)
+            (plan.num_prefill_tokens, self.num_heads, self.head_dim)
         )
 
         # (a) Verify rows -> paged-prefill runner (one run_only over all verify
         #     query tokens, packed in batch order).
-        if n_verify_tokens > 0:
-            verify_idx_t = torch.as_tensor(
-                verify_tok_idx, dtype=torch.long, device=device
-            )
-            q_verify = q.index_select(0, verify_idx_t).contiguous()
+        if plan.verify_idx_t is not None:
+            q_verify = q.index_select(0, plan.verify_idx_t).contiguous()
             verify_out = prefill_runner.run_only(q_verify, kv_cache, self.layer_idx)
-            # Scatter back into the prefill-segment-relative output rows.
-            out.index_copy_(
-                0, verify_idx_t - prefill_tok_start, verify_out.to(out.dtype),
-            )
+            out.index_copy_(0, plan.verify_dst_t, verify_out.to(out.dtype))
 
-        # (b) Prompt-prefill rows -> prefix-blind prefill_attention. Pack their
-        #     query tokens contiguously and build a relative qsl.
-        if prompt_rows:
-            prompt_tok_idx: list[int] = []
-            prompt_qsl = [0]
-            for lo, hi in prompt_rows:
-                prompt_tok_idx.extend(range(lo, hi))
-                prompt_qsl.append(prompt_qsl[-1] + (hi - lo))
-            prompt_idx_t = torch.as_tensor(
-                prompt_tok_idx, dtype=torch.long, device=device
-            )
-            q_prompt = q.index_select(0, prompt_idx_t)
-            k_prompt = k.index_select(0, prompt_idx_t)
-            v_prompt = v.index_select(0, prompt_idx_t)
-            prompt_qsl_t = torch.as_tensor(
-                prompt_qsl, dtype=torch.int32, device=device
-            )
+        # (b) Prompt-prefill rows -> prefix-blind prefill_attention.
+        if plan.prompt_idx_t is not None:
+            q_prompt = q.index_select(0, plan.prompt_idx_t)
+            k_prompt = k.index_select(0, plan.prompt_idx_t)
+            v_prompt = v.index_select(0, plan.prompt_idx_t)
             prompt_out = prefill_attention(
                 q_prompt, k_prompt, v_prompt,
-                prompt_qsl_t, len(prompt_rows),
+                plan.prompt_qsl_t, plan.num_prompt_rows,
                 self.num_queries_per_kv,
             )
-            out.index_copy_(
-                0, prompt_idx_t - prefill_tok_start, prompt_out.to(out.dtype),
-            )
+            out.index_copy_(0, plan.prompt_dst_t, prompt_out.to(out.dtype))
 
         return out
 
@@ -747,6 +843,7 @@ class LlamaDecoderLayer(nn.Module):
         max_seq_len: int = 0,
         spec_verify_mask: torch.Tensor | None = None,
         num_verify: int = 0,
+        verify_split_plan: _VerifySplitPlan | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """vLLM-style residual threading.
 
@@ -761,11 +858,16 @@ class LlamaDecoderLayer(nn.Module):
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        attn_kw = (
+            {"verify_split_plan": verify_split_plan}
+            if verify_split_plan is not None else {}
+        )
         hidden_states = self.self_attn(
             hidden_states, positions, kv_cache, slot_mapping,
             block_table, seq_lens, query_start_loc,
             num_decodes, num_prefills, rotary, max_seq_len,
             spec_verify_mask, num_verify,
+            **attn_kw,
         )
 
         # MLP block
@@ -795,6 +897,12 @@ class TndLlamaForCausalLM(nn.Module):
     # `forward(sample_indices=...)` runs lm_head on those rows only. The model runner reads
     # this flag and passes the rows it samples, so a prompt chunk never builds [T, vocab].
     takes_sample_indices = True
+    # The runner hands each eager forward host copies of `(query_start_loc, positions)`
+    # (`_host_rows`) and the verify mask (`_host_verify_mask`) via `_hand_host_inputs`,
+    # eliminating the 2*L blocking `.tolist()` D2H syncs on mixed speculative-verify steps.
+    takes_host_rows = True
+    _host_rows = None
+    _host_verify_mask = None
     # The decoder layer this model stacks. A model that reuses this class's embedding,
     # rope, final norm and lm_head with a different block (gpt-oss) overrides it, so
     # the dense Llama layers are never built only to be replaced.
@@ -942,6 +1050,56 @@ class TndLlamaForCausalLM(nn.Module):
                 logits = logits[:, :self.vocab_size]
         return logits
 
+    def _resolve_verify_split_plan(
+        self,
+        query_start_loc: torch.Tensor,
+        spec_verify_mask: torch.Tensor | None,
+        num_decodes: int,
+        num_prefills: int,
+        num_verify: int,
+        kv_cache: PagedKVCache,
+        positions: torch.Tensor,
+        num_tokens: int,
+    ) -> _VerifySplitPlan | None:
+        """Build the per-step verify/prompt split plan once across all layers."""
+        if (
+            spec_verify_mask is None
+            or num_verify <= 0
+            or num_prefills <= 0
+            or (num_decodes == 0 and num_verify == num_prefills)
+        ):
+            return None
+        prefill_runner = getattr(kv_cache, "_flashinfer_prefill_runner", None)
+        if prefill_runner is None or not getattr(prefill_runner, "_plan_valid", False):
+            return None
+        capturing = positions.is_cuda and torch.cuda.is_current_stream_capturing()
+        host_qsl = None
+        host_mask = None
+        if not capturing:
+            num_reqs = num_decodes + num_prefills
+            if self._host_rows is not None:
+                qsl_h, pos_h = self._host_rows[0], self._host_rows[1]
+                if len(qsl_h) != num_reqs + 1 or len(pos_h) != num_tokens:
+                    raise ValueError(
+                        f"{type(self).__name__}: host rows describe another batch: "
+                        f"{len(qsl_h) - 1} rows and {len(pos_h)} tokens, forward got "
+                        f"{num_reqs} rows and {num_tokens} tokens"
+                    )
+                host_qsl = qsl_h
+            if self._host_verify_mask is not None:
+                if len(self._host_verify_mask) != int(spec_verify_mask.shape[0]):
+                    raise ValueError(
+                        f"{type(self).__name__}: host verify mask has "
+                        f"{len(self._host_verify_mask)} rows, forward got "
+                        f"{int(spec_verify_mask.shape[0])}"
+                    )
+                host_mask = self._host_verify_mask
+        return _build_verify_split_plan(
+            query_start_loc, spec_verify_mask, num_decodes, num_prefills,
+            num_verify, device=positions.device, layer_idx=0,
+            host_qsl=host_qsl, host_mask=host_mask,
+        )
+
     @torch.inference_mode()
     def forward(
         self,
@@ -1015,6 +1173,13 @@ class TndLlamaForCausalLM(nn.Module):
             )
         hidden_states = self._embed(token_ids)
         residual: torch.Tensor | None = None
+        verify_plan = self._resolve_verify_split_plan(
+            query_start_loc, spec_verify_mask, num_decodes, num_prefills,
+            num_verify, kv_cache, positions, int(token_ids.shape[0]),
+        )
+        layer_kw = (
+            {"verify_split_plan": verify_plan} if verify_plan is not None else {}
+        )
 
         for layer in self.layers:
             hidden_states, residual = layer(
@@ -1023,6 +1188,7 @@ class TndLlamaForCausalLM(nn.Module):
                 block_table, seq_lens, query_start_loc,
                 num_decodes, num_prefills, self.rotary, max_seq_len,
                 spec_verify_mask, num_verify,
+                **layer_kw,
             )
 
         # Final norm consumes the residual (one fused add+norm at the stack top).

@@ -245,6 +245,59 @@ public:
         scheduler_.set_spec_overlap_ok(ok);
     }
 
+    // Model-agnostic C++ n-gram speculative proposer + online adaptive-K
+    // governor (Track C PR 1). Off by default; call at startup or between
+    // steps.
+    void enable_ngram_proposer(const NgramProposerConfig& cfg) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.enable_ngram_proposer(cfg);
+    }
+    void enable_ngram_proposer(int32_t min_ngram, int32_t max_ngram,
+                               int32_t max_spec_tokens,
+                               int32_t slot_table_entries = 16384,
+                               bool shared_pool_enabled = false,
+                               int32_t shared_pool_entries = 65536,
+                               bool governor_enabled = true) {
+        NgramProposerConfig cfg;
+        cfg.max_num_seqs = assembler_.max_num_seqs();
+        cfg.min_ngram = min_ngram;
+        cfg.max_ngram = max_ngram;
+        cfg.max_spec_tokens = max_spec_tokens;
+        cfg.slot_table_entries = slot_table_entries;
+        cfg.shared_pool_enabled = shared_pool_enabled;
+        cfg.shared_pool_entries = shared_pool_entries;
+        cfg.governor_enabled = governor_enabled;
+        enable_ngram_proposer(cfg);
+    }
+    void disable_ngram_proposer() {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.disable_ngram_proposer();
+    }
+    bool ngram_proposer_enabled() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.ngram_proposer_enabled();
+    }
+    void observe_spec_accepts(const int32_t* pos_drafted,
+                              const int32_t* pos_accepted, int32_t k_len) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.observe_spec_accepts(pos_drafted, pos_accepted, k_len);
+    }
+    void observe_spec_step_time(int32_t num_decodes, int32_t num_decode_tokens,
+                                double step_ms) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.observe_spec_step_time(num_decodes, num_decode_tokens, step_ms);
+    }
+    NgramSuffixProposer::Stats spec_proposer_stats() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        const auto* p = scheduler_.spec_proposer();
+        return p ? p->stats() : NgramSuffixProposer::Stats{};
+    }
+    SpecBudgetGovernor::Stats spec_governor_stats() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        const auto* g = scheduler_.spec_governor();
+        return g ? g->stats() : SpecBudgetGovernor::Stats{};
+    }
+
     // BatchAssembler / SchedulerCore::set_pad_decode_rows. Before the first request.
     void set_pad_decode_rows(bool on) {
         std::lock_guard<std::mutex> lk(engine_mu_);
@@ -536,6 +589,15 @@ public:
         assembler_.set_request_slots(enable);
     }
 
+    // Each batch carries the slot owner table (batch["slot_owner"],
+    // BatchAssembler::set_slot_owner_table), for the hybrid linear-attention
+    // model that keys a slot's state by a KV block. Needs request slots. Call
+    // once at startup, before any request is added. Off by default.
+    void set_slot_owner_table(bool enable) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        assembler_.set_slot_owner_table(enable);
+    }
+
     // Window planes (BlockManager::enable_window_planes): call once at startup,
     // before any request is added. num_planes == 0 keeps them off.
     void set_window_planes(int32_t num_planes, int32_t window_tokens) {
@@ -588,6 +650,31 @@ public:
     bool state_checkpoints_enabled() const {
         std::lock_guard<std::mutex> lk(engine_mu_);
         return block_mgr_.state_checkpoints_enabled();
+    }
+    // State checkpoint planes (BlockManager::enable_state_checkpoints): call
+    // once at startup, before any request is added. num_planes == 0 keeps them
+    // off. The model copies its linear-attention state in and out of the plane
+    // checkpoint_block / restore_checkpoint name.
+    void set_state_checkpoints(int32_t num_planes) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        block_mgr_.enable_state_checkpoints(num_planes);
+    }
+    // Plane id the checkpoint of `req_idx` at `num_tokens` uses, or -1
+    // (BlockManager::checkpoint_block).
+    int32_t checkpoint_block(int32_t req_idx, int32_t num_tokens, bool turn_end = false) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return block_mgr_.checkpoint_block(req_idx, num_tokens, turn_end);
+    }
+    // Plane id to copy the state from, held for the request, or -1
+    // (BlockManager::restore_checkpoint).
+    int32_t restore_checkpoint(int32_t req_idx, int32_t num_tokens) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return block_mgr_.restore_checkpoint(req_idx, num_tokens);
+    }
+    // Give back the hold restore_checkpoint took (BlockManager::release_checkpoint).
+    bool release_checkpoint(int32_t req_idx, int32_t num_tokens) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return block_mgr_.release_checkpoint(req_idx, num_tokens);
     }
 
     // Host tier of the prefix cache (BlockManager::enable_host_tier): call once
@@ -790,6 +877,14 @@ public:
     int32_t num_total_blocks() const {
         std::lock_guard<std::mutex> lk(engine_mu_);
         return block_mgr_.num_total_blocks();
+    }
+    // The most KV blocks one sequence can ever hold here: the pool now plus
+    // what KV growth may still map (PromptMemoryBudget::growable_blocks). A
+    // sequence needing more waits forever or is cut empty.
+    int64_t kv_pool_ceiling_blocks() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return static_cast<int64_t>(block_mgr_.num_total_blocks()) +
+               scheduler_.prompt_memory_budget().growable_blocks();
     }
     // Read-only probe for replays and tests: how many leading full blocks of
     // `tokens` the prefix cache holds now, GPU and host tier together (the

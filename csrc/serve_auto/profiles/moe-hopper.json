@@ -1,6 +1,6 @@
 {
   "name": "moe-hopper",
-  "description": "Mixture-of-experts decoders on H100 / H200: gpt-oss-120b / 20b and Qwen3-MoE. Until this profile they matched none and ran as one process, so on 4x H200 three GPUs sat idle. One GPU is one process. On 2 or 4 GPUs a model whose estimated weights are at most 90% of one card runs as one whole copy per GPU behind the node router (the same per-GPU memory picture as the one-GPU rule, which is where gpt-oss-120b already runs); a larger one is spread by expert parallelism over the widest group of at most 4 that divides its expert count. The cut was 60% until 2026-11-21: that sent gpt-oss-120b (~65 GB, 81% of an 80 GiB H100) to an EP layout the model has no code for (python/tnd/models/gpt_oss.py has no expert-parallel path), so 2 or 4 H100s would have started a group that cannot serve. Tensor parallelism is not chosen. The estimate counts experts at their checkpoint precision (mxfp4 0.53 B, fp8 1 B, else 2 B per weight): gpt-oss-120b ~65 GB, Qwen3-235B-A22B-FP8 ~236 GB, Qwen3-30B-A3B bf16 ~61 GB. EVERY LAYOUT HERE IS UNMEASURED for these models, and the EP rule needs the model's expert-parallel path. On 2 or more B200 / B300 a model at most 90% of one card also runs as replicas (2026-11-25, UNMEASURED); other GPUs keep one process.",
+  "description": "Mixture-of-experts decoders on H100 / H200: gpt-oss-120b / 20b and Qwen3-MoE. Until this profile they matched none and ran as one process, so on 4x H200 three GPUs sat idle. One GPU is one process. On 2 or 4 GPUs a model whose estimated weights are at most 90% of one card runs as one whole copy per GPU behind the node router (the same per-GPU memory picture as the one-GPU rule, which is where gpt-oss-120b already runs); a larger one is spread by expert parallelism over the widest group of at most 4 that divides its expert count. The cut was 60% until 2026-11-21: that sent gpt-oss-120b (~65 GB, 81% of an 80 GiB H100) to an EP layout the model has no code for (python/tnd/models/gpt_oss.py has no expert-parallel path), so 2 or 4 H100s would have started a group that cannot serve. Tensor parallelism is not chosen. The estimate counts experts at their checkpoint precision (mxfp4 0.53 B, fp8 1 B, else 2 B per weight): gpt-oss-120b ~65 GB, Qwen3-235B-A22B-FP8 ~236 GB, Qwen3-30B-A3B bf16 ~61 GB. EVERY LAYOUT HERE IS UNMEASURED for these models, and the EP rule needs the model's expert-parallel path. On 2 or more B200 / B300 a model at most 90% of one card also runs as replicas (2026-11-25, UNMEASURED). A mixed rig of datacenter cards (H100 + H200, B200 + B300) keeps one process. On 2 or more of any other GPU (RTX, L4, A100, or one of them beside a datacenter card) a model whose weights at the precision the loader holds them (an fp8 checkpoint is bf16 unless TND_EXPERT_FP8_RESIDENT=1 or the checkpoint is block-FP8 [128, 128] e4m3), the headroom and the smallest KV pool fit the smallest card runs as replicas (2026-12-16, UNMEASURED); a larger one gets one process, which tnd-serve refuses with the numbers when it cannot fit: neither model has a tensor-parallel path (python/tnd/models/qwen3_moe.py and gpt_oss.py refuse TP), and expert parallelism over PCIe is unmeasured.",
   "match": {
     "architecture_contains": [
       "GptOssForCausalLM",
@@ -57,8 +57,32 @@
       "reason": "the estimated weights are at most 90% of one {gpu_name}, so each of the {gpus} GPUs holds a whole copy behind the node router instead of one GPU serving while the rest sit idle. Same cut as the Hopper rule. UNMEASURED for MoE models on Blackwell. gpt-oss stops on Blackwell before this matters: its expert GEMM is sm_90 only (python/tnd/models/gpt_oss.py)."
     },
     {
+      "when": {
+        "every_gpu_family_in": [
+          "h100",
+          "h200",
+          "b200",
+          "b300"
+        ],
+        "gpus_min": 2
+      },
       "layout": "single",
-      "reason": "no measured MoE rule for {gpu_name} yet; one process (this profile's rules cover H100 and H200 only)"
+      "reason": "the GPUs are datacenter cards of two families (an H100 beside an H200, or a B200 beside a B300), which no rule above was written for; one process, as before 2026-12-16. The absolute replica test below is for RTX, L4 and A100 nodes."
+    },
+    {
+      "when": {
+        "gpu_family": [
+          "other"
+        ],
+        "gpus_min": 2,
+        "copy_fits_smallest_gpu": true
+      },
+      "layout": "replicas",
+      "reason": "the weights at the precision the loader holds them, the headroom (max(2 GB, 5.1% of the card)) and the smallest KV pool the engine starts with (512 blocks of 16 tokens) fit the smallest {gpu_name}, so each of the {gpus} GPUs holds a whole copy behind the node router. UNMEASURED for MoE models on these cards."
+    },
+    {
+      "layout": "single",
+      "reason": "no measured MoE rule for {gpu_name} yet; one process (this profile's multi-GPU rules cover H100, H200, B200 and B300, and replicas where a copy fits; Qwen3-MoE and gpt-oss have no tensor-parallel path)"
     }
   ]
 }

@@ -57,7 +57,7 @@ def layer_norm_fwd_kernel_group(
     o_d = tl.arange(0, BD)
     b_x = tl.load(x + o_d, mask=o_d < D, other=0.).to(tl.float32)
     if HAS_GATE and not NORM_BEFORE_GATE:
-        b_g = tl.load(g + o_d, mask=o_d < D).to(tl.float32)
+        b_g = tl.load(g + o_d, mask=o_d < D, other=0.).to(tl.float32)
         b_x *= b_g * tl.sigmoid(b_g)
     if not IS_RMS_NORM:
         b_mean = tl.sum(b_x, axis=0) / D

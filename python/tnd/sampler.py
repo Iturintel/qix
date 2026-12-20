@@ -146,9 +146,12 @@ def _gumbel_argmax_seeded(logprobs: torch.Tensor, seeds_i64: torch.Tensor,
         positions_i64.to(device=logprobs.device, dtype=torch.int64),
         col,
     )
-    u = h.to(torch.float64) / float(_U32)
-    u = u.clamp_(min=1e-20)                       # avoid log(0)
-    gumbel = -torch.log(-torch.log(u))            # Gumbel(0,1)
+    # Midpoint-centered mapping keeps u strictly in (0, 1) (exact in float64:
+    # min = 0.5 / 2^32, max = 1 - 0.5 / 2^32). Dividing by _U32 (= 2^32 - 1)
+    # produced u = 1.0 when h == _U32 -> gumbel = +inf -> -inf + (+inf) = NaN
+    # on masked/filtered tokens, letting argmax pick a filtered token.
+    u = (h.to(torch.float64) + 0.5) / float(_U32 + 1)
+    gumbel = -torch.log(-torch.log(u))            # Gumbel(0,1), always finite
     scores = logprobs.to(torch.float64) + gumbel
     return scores.argmax(dim=1)
 
@@ -257,16 +260,25 @@ class RowSampling:
         if temp.shape[0] != n:
             raise ValueError(
                 f"row sampling arrays have {temp.shape[0]} rows, expected {n}")
-        return cls(
-            torch.from_numpy(np.ascontiguousarray(temp)).to(device),
-            torch.from_numpy(np.ascontiguousarray(
-                np.asarray(rows["top_p"], dtype=np.float32)[:n])).to(device),
-            torch.from_numpy(np.ascontiguousarray(
-                np.asarray(rows["top_k"], dtype=np.int64)[:n])).to(device),
-            torch.from_numpy(np.ascontiguousarray(
-                np.asarray(rows["min_p"], dtype=np.float32)[:n])).to(device),
-            all_greedy=bool((temp == 0.0).all()),
+        arrays = (
+            temp,
+            np.asarray(rows["top_p"], dtype=np.float32)[:n],
+            np.asarray(rows["top_k"], dtype=np.int64)[:n],
+            np.asarray(rows["min_p"], dtype=np.float32)[:n],
         )
+        # On CUDA each array is copied from its own pinned buffer with
+        # non_blocking=True: the copy is enqueued on the current stream and the host
+        # does not wait for the work queued before it (a prompt-graph replay). The
+        # buffers are allocated per call, so none is reused before its copy ends;
+        # the caching host allocator keeps a pinned block until that copy completes.
+        pin = torch.device(device).type == "cuda"
+        tensors = []
+        for a in arrays:
+            t = torch.from_numpy(np.ascontiguousarray(a))
+            if pin:
+                t = t.pin_memory()
+            tensors.append(t.to(device, non_blocking=pin))
+        return cls(*tensors, all_greedy=bool((temp == 0.0).all()))
 
 
 def row_filtered_probs(

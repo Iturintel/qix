@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -166,6 +167,30 @@ public:
                                    vocab_size),
         std::move(decode), metrics_page_.get());
     loop_->set_keep_special_decode(std::move(decode_keep_special));
+    // Streaming decode (step H3): each request
+    // gets its own Rust decode stream, so a character split across byte-level
+    // tokens is emitted once, whole. The window decode above cut it into
+    // U+FFFD. Without the patched shim the window decode stays.
+    if (tok_ptr->supports_decode_stream()) {
+      loop_->set_decode_stream_factory([tok_ptr](bool skip_special) {
+        DecodeStreamFns fns;
+        std::shared_ptr<tnd::tokenize::DecodeStream> s(
+            tok_ptr->new_decode_stream(skip_special));
+        if (!s)
+          return fns;
+        fns.step = [tok_ptr, s](int32_t id, std::string *out) {
+          return tok_ptr->decode_stream_step(*s, id, out);
+        };
+        fns.flush = [tok_ptr, s](std::string *out) {
+          return tok_ptr->decode_stream_flush(*s, out);
+        };
+        return fns;
+      });
+    }
+    std::fprintf(stderr, "[TND-ENGAGE][core] detokenizer: %s\n",
+                 tok_ptr->supports_decode_stream()
+                     ? "stream (Rust decode stream)"
+                     : "window (no decode stream in this build)");
     if (launch_cb && collect_cb) {
       const bool async_set = loop_->set_async_forward(make_python_async_bridge(
           std::move(launch_cb), std::move(collect_cb), max_blocks_per_seq,
@@ -234,9 +259,8 @@ public:
     });
 
 #ifdef TND_HAS_DISCOVERY
-    // The beacon advertises THIS engine's rank-0 HTTP endpoint. It is not
-    // available later (HttpServer binds inside listen(), after serve() has
-    // already started discovery), so capture the ctor's host/port now.
+    // The beacon advertises THIS engine's rank-0 HTTP endpoint: the ctor's
+    // host/port, captured now.
     gateway_self_host_ = host;
     gateway_self_port_ = port;
 #endif
@@ -315,6 +339,15 @@ public:
                                                  std::memory_order_acquire)) {
       return; // stop() won the race — publish nothing, start nothing
     }
+
+    // Bind before readiness is published and before the driver starts, so a
+    // port another process listens on fails the start with "cannot bind
+    // <host>:<port>: Address already in use", the error reaches Python as a
+    // RuntimeError, and the process exits non-zero. The socket takes
+    // SO_REUSEADDR only (tnd_httplib.h). A client that connects now
+    // waits in the listen backlog; no request is read until listen() below.
+    if (http_->prepare_and_bind() < 0)
+      throw std::runtime_error(http_->bind_error());
 
     // Past model load, CUDA-graph capture and calibration by the time serve()
     // is called, so this is the post-CUDA readiness point. Publish the KV
@@ -539,9 +572,75 @@ public:
   }
   bool host_restore_ahead() const { return loop_->host_restore_ahead(); }
   void set_request_slots(bool enable) { loop_->set_request_slots(enable); }
+  void set_slot_owner_table(bool enable) { loop_->set_slot_owner_table(enable); }
   int32_t set_window_ring(int32_t window_tokens, int32_t max_step_tokens,
                           int32_t window_layers) {
     return loop_->set_window_ring(window_tokens, max_step_tokens, window_layers);
+  }
+  void set_state_checkpoints(int32_t num_planes) { loop_->set_state_checkpoints(num_planes); }
+  int32_t checkpoint_block(int32_t req_idx, int32_t num_tokens, bool turn_end) {
+    return loop_->checkpoint_block(req_idx, num_tokens, turn_end);
+  }
+  int32_t restore_checkpoint(int32_t req_idx, int32_t num_tokens) {
+    return loop_->restore_checkpoint(req_idx, num_tokens);
+  }
+  bool release_checkpoint(int32_t req_idx, int32_t num_tokens) {
+    return loop_->release_checkpoint(req_idx, num_tokens);
+  }
+  void undo_failed_rows(py::array_t<uint64_t, py::array::c_style | py::array::forcecast> ids,
+                        py::array_t<int32_t, py::array::c_style | py::array::forcecast> num_tokens,
+                        py::array_t<uint8_t, py::array::c_style | py::array::forcecast> requeue) {
+    if (ids.size() != num_tokens.size() || ids.size() != requeue.size())
+      throw std::invalid_argument(
+          "undo_failed_rows: ids, num_tokens, requeue differ in length");
+    loop_->undo_failed_rows(ids.data(), num_tokens.data(), requeue.data(),
+                            static_cast<int32_t>(ids.size()));
+  }
+  void enable_ngram_proposer(int32_t min_ngram = 1, int32_t max_ngram = 4,
+                             int32_t max_spec_tokens = 4,
+                             int32_t slot_table_entries = 16384,
+                             bool shared_pool_enabled = false,
+                             int32_t shared_pool_entries = 65536,
+                             bool governor_enabled = true) {
+    loop_->enable_ngram_proposer(min_ngram, max_ngram, max_spec_tokens,
+                                 slot_table_entries, shared_pool_enabled,
+                                 shared_pool_entries, governor_enabled);
+  }
+  void disable_ngram_proposer() { loop_->disable_ngram_proposer(); }
+  bool ngram_proposer_enabled() const { return loop_->ngram_proposer_enabled(); }
+  py::dict spec_proposer_stats() const {
+    const auto s = loop_->spec_proposer_stats();
+    py::dict d;
+    d["max_num_seqs"] = s.max_num_seqs;
+    d["min_ngram"] = s.min_ngram;
+    d["max_ngram"] = s.max_ngram;
+    d["max_spec_tokens"] = s.max_spec_tokens;
+    d["slot_table_entries"] = s.slot_table_entries;
+    d["shared_pool_enabled"] = s.shared_pool_enabled;
+    d["proposals"] = s.proposals;
+    d["slot_hits"] = s.slot_hits;
+    d["shared_hits"] = s.shared_hits;
+    d["misses"] = s.misses;
+    d["hash_collisions_rejected"] = s.hash_collisions_rejected;
+    d["total_draft_tokens"] = s.total_draft_tokens;
+    d["tokens_ingested"] = s.tokens_ingested;
+    return d;
+  }
+  py::dict spec_governor_stats() const {
+    const auto s = loop_->spec_governor_stats();
+    py::dict d;
+    d["k_max"] = s.k_max;
+    d["last_k"] = s.last_k;
+    d["disabled"] = s.disabled;
+    d["time_model_ready"] = s.time_model_ready;
+    d["time_a"] = s.time_a;
+    d["time_b"] = s.time_b;
+    d["time_samples"] = s.time_samples;
+    d["total_verify_rows"] = s.total_verify_rows;
+    d["disabled_steps"] = s.disabled_steps;
+    d["reprobe_count"] = s.reprobe_count;
+    d["alpha"] = s.alpha;
+    return d;
   }
 
 private:
@@ -663,7 +762,13 @@ PYBIND11_MODULE(_tnd_server, m) {
       "The step a compile happens in: the EP convoy's last completed step, else "
       "the serve loop's count of launched steps.");
 
-  py::class_<tnd::server::Server>(m, "Server")
+  py::class_<tnd::server::Server> server_cls(m, "Server");
+  // Capability: this build's batches carry ckpt_save_plane and
+  // ckpt_restore_plane once set_state_checkpoints is on (H6b, H6c). The Python
+  // entry (serve.py, declare_state_checkpoint_entry) turns checkpoints on only
+  // when it is set; a build without it would hand the model batches it refuses.
+  server_cls.attr("state_checkpoint_batch_fields") = py::bool_(true);
+  server_cls
       .def(py::init<const std::string &, const std::string &, py::object,
                     const std::string &, int, int, int, int, int, int, int,
                     bool, int, float, float, int, float, float, int, bool, int, bool, int>(),
@@ -791,6 +896,11 @@ PYBIND11_MODULE(_tnd_server, m) {
            "Hand every admitted request a slot below max_num_seqs "
            "(batch['req_slots']) before serve(), for a model that keeps state "
            "per request.")
+      .def("set_slot_owner_table", &tnd::server::Server::set_slot_owner_table,
+           py::arg("enable"),
+           "Every batch carries batch['slot_owner'] (int32[max_num_seqs]): the "
+           "key KV block of each request slot, -1 for none. Needs request "
+           "slots; call before serve().")
       .def("set_window_ring", &tnd::server::Server::set_window_ring,
            py::arg("window_tokens"), py::arg("max_step_tokens") = 1,
            py::arg("window_layers") = 0,
@@ -799,6 +909,55 @@ PYBIND11_MODULE(_tnd_server, m) {
            "carries window_block_table / window_seq_lens / window_slot_mapping. "
            "With prefix caching on, window_layers (the model's count of window "
            "layers) sizes the hit back-off that refills the ring. Returns R.")
+      .def("set_state_checkpoints", &tnd::server::Server::set_state_checkpoints,
+           py::arg("num_planes"), py::call_guard<py::gil_scoped_release>(),
+           "Turn on state checkpoint planes of a hybrid model "
+           "(BlockManager::enable_state_checkpoints) before serve(); 0 keeps them "
+           "off. Every batch then names its saves and restores "
+           "(ckpt_save_plane, ckpt_restore_plane) and the model copies them.")
+      .def("checkpoint_block", &tnd::server::Server::checkpoint_block,
+           py::arg("req_idx"), py::arg("num_tokens"), py::arg("turn_end") = false,
+           py::call_guard<py::gil_scoped_release>(),
+           "Plane id the checkpoint of req_idx at num_tokens uses, or -1. Callable "
+           "from forward_cb: the step holds no engine lock while the forward runs.")
+      .def("restore_checkpoint", &tnd::server::Server::restore_checkpoint,
+           py::arg("req_idx"), py::arg("num_tokens"),
+           py::call_guard<py::gil_scoped_release>(),
+           "Plane id to copy the state from, held for the request, or -1.")
+      .def("release_checkpoint", &tnd::server::Server::release_checkpoint,
+           py::arg("req_idx"), py::arg("num_tokens"),
+           py::call_guard<py::gil_scoped_release>(),
+           "Give back the hold restore_checkpoint took. True when a hold was released.")
+      .def("undo_failed_rows", &tnd::server::Server::undo_failed_rows,
+           py::arg("req_ids"), py::arg("num_tokens"), py::arg("requeue"),
+           py::call_guard<py::gil_scoped_release>(),
+           "Rewind rows of the step being forwarded (EngineCore::undo_failed_rows), "
+           "from forward_cb before that step's forward: requeue=2 (a state restore "
+           "missed) puts the request back to recompute from token 0 and removes "
+           "only these rows from the step; requeue=1 is the out-of-memory retry "
+           "and keeps a good restore plane. The rows are recorded and the driver "
+           "applies them once the forward returns (before the fold) or, async, once "
+           "step k-1 is folded and before step k+1 is scheduled. The caller drops "
+           "the rows from the step's output.")
+      .def("enable_ngram_proposer", &tnd::server::Server::enable_ngram_proposer,
+           py::arg("min_ngram") = 1, py::arg("max_ngram") = 4,
+           py::arg("max_spec_tokens") = 4, py::arg("slot_table_entries") = 16384,
+           py::arg("shared_pool_enabled") = false,
+           py::arg("shared_pool_entries") = 65536,
+           py::arg("governor_enabled") = true,
+           py::call_guard<py::gil_scoped_release>(),
+           "Attach the zero-GIL C++ n-gram suffix proposer and online adaptive-K "
+           "governor before serve().")
+      .def("disable_ngram_proposer", &tnd::server::Server::disable_ngram_proposer,
+           py::call_guard<py::gil_scoped_release>(),
+           "Detach the C++ n-gram speculative proposer.")
+      .def("ngram_proposer_enabled", &tnd::server::Server::ngram_proposer_enabled,
+           py::call_guard<py::gil_scoped_release>(),
+           "True when the C++ n-gram speculative proposer is active.")
+      .def("spec_proposer_stats", &tnd::server::Server::spec_proposer_stats,
+           "C++ n-gram speculative proposer counters and configuration.")
+      .def("spec_governor_stats", &tnd::server::Server::spec_governor_stats,
+           "Online adaptive-K speculative governor acceptance and step-time model stats.")
       .def("failed", &tnd::server::Server::failed,
            "True when serving stopped because the engine died, not because a "
            "stop was requested. The caller exits non-zero on true.");

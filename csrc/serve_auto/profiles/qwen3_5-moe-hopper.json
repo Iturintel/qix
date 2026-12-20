@@ -1,0 +1,55 @@
+{
+  "name": "qwen3_5-moe-hopper",
+  "description": "Qwen3.5 and Qwen3.6 hybrid mixture-of-experts decoders (Qwen3_5MoeForCausalLM, and Qwen3_5MoeForConditionalGeneration for the multimodal checkpoint; the text tower is served): Gated DeltaNet linear-attention layers mixed with full-attention layers, every layer feeding routed experts plus one shared expert. Until this profile they matched no profile and ran as the built-in one process. The model is not a plain MoE decoder. Each request holds a fixed linear-attention state besides its KV blocks, so the `moe-hopper` memory picture does not apply to it, and the weight estimate in facts_from_config counts every layer as full attention and leaves out the shared expert. That estimate is therefore not used here: no rule reads weights_max_gpu_share. Written for one H100 or H200 (the Qwen3.6 Hopper plan, lane F), and one B200 or B300 by the same rule (no Qwen3.6 run on Blackwell exists). A node of 2 or more H100, H200, B200 or B300 runs one whole copy per GPU behind tnd-node-router (2026-12-17): the 35B-A3B checkpoint fits one card (FP8 about 36 GB), so a copy talks to no other GPU, and the router pins each session to one copy, where its KV blocks and linear-attention state live. Before that rule the node ran one process and left the other GPUs idle. EVERY LAYOUT HERE IS UNMEASURED.",
+  "match": {
+    "architecture_contains": [
+      "Qwen3_5MoeForCausalLM",
+      "Qwen3_5MoeForConditionalGeneration"
+    ]
+  },
+  "refuse_without_gpu": "no GPU is visible to this process",
+  "rules": [
+    {
+      "when": {
+        "gpu_family": [
+          "h100",
+          "h200"
+        ],
+        "gpus": 1
+      },
+      "layout": "single",
+      "reason": "one {gpu_name}: nothing to spread across. UNMEASURED: no Qwen3.6 concurrency curve exists yet."
+    },
+    {
+      "when": {
+        "gpu_family": [
+          "b200",
+          "b300"
+        ],
+        "gpus": 1
+      },
+      "layout": "single",
+      "reason": "one {gpu_name}: nothing to spread across. UNMEASURED: no Qwen3.6 run on Blackwell exists, so this is the Hopper rule carried over. The row count, the linear state, the checkpoint planes and the KV pool are priced from this card's memory at start (_hybrid_rows_planes_pool); its decode price is the 1x H200 one, also UNMEASURED here."
+    },
+    {
+      "when": {
+        "gpu_family": [
+          "h100",
+          "h200",
+          "b200",
+          "b300"
+        ],
+        "gpus_min": 2
+      },
+      "layout": "replicas",
+      "reason": "{gpus}x {gpu_name}: one whole copy per GPU, behind tnd-node-router, which pins each session to the copy that holds its KV blocks and linear-attention state. The copies exchange nothing: no all-reduce and no all-to-all on any layer. The layout needs a whole copy on one GPU, the same condition the one-GPU rule needs on this card, so it is no new memory risk. The fit check counts the hybrid layer by layer: FP8 experts, bf16 dense weights, KV on the 10 full-attention layers and 61.9 MiB of linear state per request row (Qwen3.6-35B-A3B-FP8: 41.85 GB of an H100's 85.90 GB); each copy still checks its pool after load, as one process does. tnd-serve sets TND_NODE_SERVER_PROCS, so each copy takes its share of host RAM and CPU. UNMEASURED: no multi-GPU Qwen3.6 run exists, and expert parallelism (DP+EP) is not compared yet (both are to be measured against vLLM's 4x TP=1 and DP+EP)."
+    },
+    {
+      "when": {
+        "gpus_min": 2
+      },
+      "layout": "single",
+      "reason": "{gpus}x {gpu_name}: no rule names this GPU family for a hybrid linear-attention model, and its memory is not known to hold a whole copy with room for the per-request state; one process. UNMEASURED."
+    }
+  ]
+}

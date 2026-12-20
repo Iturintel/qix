@@ -233,7 +233,7 @@ int main(int argc, char **argv) {
   try {
     tnd::distributed::NodeRouter router(cfg);
     if (router.bind() < 0) {
-      std::fprintf(stderr, "tnd-node-router: cannot bind %s:%d\n", cfg.host.c_str(), cfg.port);
+      std::fprintf(stderr, "tnd-node-router: FATAL: %s\n", router.bind_error().c_str());
       return 3;
     }
     if (cfg.host == "localhost" || cfg.host == "::1" || cfg.host.rfind("127.", 0) == 0)

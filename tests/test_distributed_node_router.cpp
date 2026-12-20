@@ -7,12 +7,14 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -560,6 +562,90 @@ struct Serving {
 };
 
 } // namespace
+
+namespace {
+
+// A loopback port held by a listening socket opened the way cpp-httplib v0.18.3
+// opens one by default, with SO_REUSEPORT: the stale tnd-node-router of.
+struct ReusePortListener {
+  int fd = -1;
+  int port = -1;
+  ReusePortListener() {
+    fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+      return;
+    int one = 1;
+#ifdef SO_REUSEPORT
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(addr);
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 &&
+        ::listen(fd, 16) == 0 &&
+        ::getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len) == 0)
+      port = ntohs(addr.sin_port);
+  }
+  ~ReusePortListener() {
+    if (fd >= 0)
+      ::close(fd);
+  }
+};
+
+} // namespace
+
+// a router started on a port another router still listens on fails
+// to bind, names the port and the reason, and serve() throws. Before the fix it
+// bound the port too, and the kernel sent about half the connections to the old one.
+TEST(NodeRouterBind, APortAnotherProcessListensOnIsRefusedWithItsReason) {
+  ReusePortListener stale;
+  ASSERT_GT(stale.port, 0);
+  const int dead = free_dead_port();
+  ASSERT_GT(dead, 0);
+  NodeRouterConfig cfg;
+  cfg.upstreams = {"http://127.0.0.1:" + std::to_string(dead)};
+  cfg.host = "127.0.0.1";
+  cfg.port = stale.port;
+  NodeRouter router(cfg);
+  ASSERT_EQ(router.bind(), -1) << "the port was shared: serve() would block";
+  const std::string why = router.bind_error();
+  EXPECT_NE(why.find("cannot bind 127.0.0.1:" + std::to_string(stale.port) + ": "),
+            std::string::npos) << why;
+  EXPECT_NE(why.find(std::strerror(EADDRINUSE)), std::string::npos) << why;
+  EXPECT_THROW(router.serve(), std::runtime_error);
+}
+
+// The socket keeps SO_REUSEADDR: a router stopped after it answered requests
+// leaves its connections in TIME_WAIT, and a new router binds the same port at once.
+TEST(NodeRouterBind, AStoppedRoutersPortRebindsAtOnce) {
+  FakeCopy a("a");
+  NodeRouterConfig cfg;
+  cfg.upstreams = {"http://127.0.0.1:" + std::to_string(a.port)};
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.health_interval_s = 60;
+  int port = -1;
+  {
+    NodeRouter first(cfg);
+    port = first.bind();
+    ASSERT_GT(port, 0);
+    Serving serving(first);
+    ASSERT_TRUE(wait_ready(port, 10));
+    for (int i = 0; i < 4; ++i) {
+      httplib::Client cli("127.0.0.1", port);
+      cli.set_keep_alive(false);
+      auto r = cli.Get("/health");
+      ASSERT_TRUE(r);
+    }
+  }
+  cfg.port = port;
+  NodeRouter second(cfg);
+  EXPECT_EQ(second.bind(), port) << second.bind_error();
+  Serving serving(second);
+  EXPECT_TRUE(wait_ready(port, 10));
+}
 
 TEST(NodeRouterProxy, StreamsEachChunkAsItArrives) {
   FakeCopy a("a");

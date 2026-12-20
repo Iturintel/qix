@@ -23,7 +23,7 @@
 
 namespace tnd::serve_auto {
 
-const std::vector<std::string> kLayoutFlags = {"--tensor-parallel-size", "--expert-parallel-size",
+const std::vector<std::string> kLayoutFlags = {"--tensor-parallel-size", "--tp", "--expert-parallel-size",
                                                "--ep-rank", "--tp-rank"};
 const std::vector<std::string> kLayoutEnv = {"TND_AUTOCONFIG_CHILD", "TND_EP_WORLD_SIZE",
                                              "TND_EP_RANK",          "TND_TP_WORLD_SIZE",
@@ -122,9 +122,14 @@ std::vector<std::string> env_for(const ProcCmd &c) {
   return env;
 }
 
-bool alive(pid_t pid) {
+// Reaps `pid` when it has exited; `how` then says how ("exit 3", "signal 9").
+bool alive(pid_t pid, std::string *how = nullptr) {
   int status = 0;
   const pid_t r = ::waitpid(pid, &status, WNOHANG);
+  if (r == pid && how != nullptr)
+    *how = WIFEXITED(status)     ? "exit " + std::to_string(WEXITSTATUS(status))
+           : WIFSIGNALED(status) ? "signal " + std::to_string(WTERMSIG(status))
+                                 : "status " + std::to_string(status);
   return r == 0;
 }
 
@@ -149,7 +154,7 @@ namespace {
 // Until 2026-11-10 `TND_EP_WORLD_SIZE=1` counted as a layout: the profile was skipped (one B200
 // lost its gpu-memory-utilization 0.95) and the rank attached the EP convoy at world 1.
 bool trivial_layout_value(const std::string &name, const std::string &value) {
-  if (name == "--expert-parallel-size" || name == "--tensor-parallel-size" ||
+  if (name == "--expert-parallel-size" || name == "--tensor-parallel-size" || name == "--tp" ||
       name == "TND_EP_WORLD_SIZE" || name == "TND_TP_WORLD_SIZE")
     return value == "1";
   if (name == "--ep-rank" || name == "--tp-rank" || name == "TND_EP_RANK" || name == "TND_TP_RANK")
@@ -230,9 +235,49 @@ std::string added_plan_arg_names(const std::vector<std::string> &argv,
   return out;
 }
 
+bool needs_router(const GroupSpec &s) { return s.layout != "tp" || s.groups > 1; }
+
+std::optional<int> operator_tp_group(const std::vector<std::string> &argv,
+                                     const std::function<const char *(const char *)> &getenv_fn,
+                                     std::string *error) {
+  std::optional<std::string> size = flag_value(argv, "--tensor-parallel-size");
+  if (const auto alias = flag_value(argv, "--tp")) size = alias;  // argparse: both set one dest
+  if (!size || *size == "1") return std::nullopt;
+  // A rank of a group some other launcher started (tnd-serve-tp-launch, a manifest): it already
+  // has its place in the group, so it runs as given.
+  if (has_flag(argv, "--tp-rank") || has_flag(argv, "--tp-master-port")) return std::nullopt;
+  for (const char *var : {"TND_TP_RANK", "TND_TP_WORLD_SIZE", "TND_DISTRIBUTED_MANIFEST", "TND_AUTOCONFIG_CHILD"}) {
+    const char *v = getenv_fn(var);
+    if (v && *v) return std::nullopt;
+  }
+  if (*size == "auto") return 0;
+  char *end = nullptr;
+  errno = 0;
+  const long v = std::strtol(size->c_str(), &end, 10);
+  if (size->empty() || *end != '\0' || errno != 0 || v < 2 || v > 1024) {
+    if (error) *error = "--tensor-parallel-size must be a positive integer or auto (got '" + *size + "')";
+    return std::nullopt;
+  }
+  return static_cast<int>(v);
+}
+
+std::vector<std::string> strip_tp_size_flags(const std::vector<std::string> &argv) {
+  std::vector<std::string> out;
+  for (size_t i = 0; i < argv.size(); ++i) {
+    const auto &t = argv[i];
+    if (t == "--tensor-parallel-size" || t == "--tp") {
+      ++i;
+      continue;
+    }
+    if (t.rfind("--tensor-parallel-size=", 0) == 0 || t.rfind("--tp=", 0) == 0) continue;
+    out.push_back(t);
+  }
+  return out;
+}
+
 std::vector<ProcCmd> rank_commands(const GroupSpec &s) {
-  if (s.layout != "ep" && s.layout != "replicas")
-    throw std::invalid_argument("layout must be ep or replicas (got '" + s.layout + "')");
+  if (s.layout != "ep" && s.layout != "replicas" && s.layout != "tp")
+    throw std::invalid_argument("layout must be ep, replicas or tp (got '" + s.layout + "')");
   if (s.group_size < 1 || s.groups < 1)
     throw std::invalid_argument("group size and group count must be positive");
   if (s.rank_cmd.empty()) throw std::invalid_argument("no rank command");
@@ -259,19 +304,31 @@ std::vector<ProcCmd> rank_commands(const GroupSpec &s) {
     }
   }
   std::vector<ProcCmd> out;
+  const bool tp = s.layout == "tp";
   for (int g = 0; g < groups; ++g) {
+    // A TP rank binds GPU `rank` of what it sees (python/tnd/serve.py: set_device(tp_rank)), so every
+    // rank of a group sees the group's GPUs, in order (scripts/deb/tnd-serve-tp-launch, "EVERY RANK
+    // SEES EVERY GPU").
+    std::string group_gpus;
+    if (tp)
+      for (int r = 0; r < s.group_size; ++r)
+        group_gpus += (r ? "," : "") + s.gpu_ids[static_cast<size_t>(g * s.group_size + r)];
     for (int r = 0; r < s.group_size; ++r) {
       const int i = g * s.group_size + r;
       ProcCmd c;
       c.port = s.rank_port + i;
-      // Rendezvous family per group (ep) or per copy (replicas). TND binds
+      // One TP group runs without a router: its rank 0 binds the operator's address. Ranks 1..
+      // build no HTTP server (python/tnd/_tp_runner.py), so their port is never bound.
+      const bool public_rank0 = tp && groups == 1 && r == 0;
+      if (public_rank0) c.port = s.port;
+      // Rendezvous family per group (ep, tp) or per copy (replicas). TND binds
       // MASTER_PORT..+4 even at world size 1, so families are 10 apart.
-      const int family = s.master_port + 10 * (s.layout == "ep" ? g : i);
+      const int family = s.master_port + 10 * (s.layout == "replicas" ? i : g);
       c.argv = s.rank_cmd;
       c.argv.insert(c.argv.end(), s.serve_args.begin(), s.serve_args.end());
-      c.argv.insert(c.argv.end(), {"--host", "127.0.0.1", "--port", std::to_string(c.port)});
+      c.argv.insert(c.argv.end(), {"--host", public_rank0 ? s.host : "127.0.0.1", "--port", std::to_string(c.port)});
       c.env = s.env;
-      c.env["CUDA_VISIBLE_DEVICES"] = s.gpu_ids[i];
+      c.env["CUDA_VISIBLE_DEVICES"] = tp ? group_gpus : s.gpu_ids[i];
       c.env["TND_AUTOCONFIG_CHILD"] = "1";
       c.env["MASTER_PORT"] = std::to_string(family);
       c.env["TND_TP_MASTER_PORT"] = std::to_string(family);
@@ -283,7 +340,8 @@ std::vector<ProcCmd> rank_commands(const GroupSpec &s) {
       // Which layout this process serves in, and over how many processes the router spreads
       // the sessions: `total`, not node_procs (another launch's processes get none of them).
       c.env[kServeLayoutEnv] = s.layout;
-      c.env[kServeRanksEnv] = std::to_string(total);
+      // Under TP one scheduler (rank 0) serves each group, so the sessions split over the groups.
+      c.env[kServeRanksEnv] = std::to_string(tp ? groups : total);
       // This process's index among the rank processes the node launches: on the
       // ep layout every group restarts r at 0, so r alone is not unique across
       // groups — g * group_size + r is. The engine metrics page keys off it:
@@ -297,6 +355,18 @@ std::vector<ProcCmd> rank_commands(const GroupSpec &s) {
                                      "--ep-rank", std::to_string(r), "--ep-master-addr",
                                      "127.0.0.1", "--ep-master-port", std::to_string(family)});
         c.env["MASTER_ADDR"] = "127.0.0.1";
+      } else if (tp) {
+        c.name = groups == 1 ? "rank" + std::to_string(r) : "g" + std::to_string(g) + "r" + std::to_string(r);
+        c.argv.insert(c.argv.end(), {"--tensor-parallel-size", std::to_string(s.group_size), "--tp-rank",
+                                     std::to_string(r), "--tp-master-addr", "127.0.0.1",
+                                     "--tp-master-port", std::to_string(family)});
+        c.env["MASTER_ADDR"] = "127.0.0.1";
+        c.env["TND_TP_MASTER_ADDR"] = "127.0.0.1";
+        c.env["TND_TP_WORLD_SIZE"] = std::to_string(s.group_size);
+        c.env["TND_TP_RANK"] = std::to_string(r);
+        // As tnd-serve-tp-launch: no hybrid EP inside a TP group unless the plan asks for it.
+        if (!c.env.count("TND_MOE_EP_HYBRID")) c.env["TND_MOE_EP_HYBRID"] = "0";
+        c.unset = {"TND_EP_WORLD_SIZE", "TND_EP_RANK"};
       } else {
         c.name = "copy" + std::to_string(r);
         c.argv.insert(c.argv.end(), {"--ep-master-port", std::to_string(family),
@@ -311,10 +381,21 @@ std::vector<ProcCmd> rank_commands(const GroupSpec &s) {
   return out;
 }
 
+std::vector<size_t> served_ranks(const GroupSpec &s, const std::vector<ProcCmd> &ranks) {
+  std::vector<size_t> out;
+  for (size_t i = 0; i < ranks.size(); ++i)
+    if (s.layout != "tp" || i % static_cast<size_t>(s.group_size) == 0) out.push_back(i);
+  return out;
+}
+
 ProcCmd router_command(const GroupSpec &s, const std::vector<ProcCmd> &ranks) {
+  if (!needs_router(s)) throw std::invalid_argument("one TP group runs without a router");
   std::string ups;
-  for (const auto &r : ranks) ups += (ups.empty() ? "" : ",") + std::string("http://127.0.0.1:") + std::to_string(r.port);
-  const bool ep = s.layout == "ep";
+  // Under TP only rank 0 of each group serves HTTP.
+  for (const size_t i : served_ranks(s, ranks))
+    ups += (ups.empty() ? "" : ",") + std::string("http://127.0.0.1:") + std::to_string(ranks[i].port);
+  // A TP group, like an EP group, cannot lose a rank and go on: --on-dead fail.
+  const bool ep = s.layout == "ep" || s.layout == "tp";
   const bool by_load = s.route_key == "load" || s.route_key == "pending";
   if (s.route_key != "session" && !by_load)
     throw std::invalid_argument("TND_ROUTE_KEY must be session, load or pending (got '" +
@@ -331,8 +412,10 @@ ProcCmd router_command(const GroupSpec &s, const std::vector<ProcCmd> &ranks) {
   // TND_NODE_ROUTER still starts. Replica copies are independent, so the router
   // sees groups of 1; there group_size counts the copies, not ranks that serve
   // in lockstep.
-  if (by_load || ep)
-    c.argv.insert(c.argv.end(), {"--group-size", std::to_string(ep ? s.group_size : 1)});
+  // TP groups reach the router as one upstream each (their rank 0), so the router sees groups of 1.
+  const int lockstep = s.layout == "ep" ? s.group_size : 1;
+  if (by_load || s.layout == "ep")
+    c.argv.insert(c.argv.end(), {"--group-size", std::to_string(lockstep)});
   // tnd-node-router falls back to TND_ROUTE_KEY; the flag above is the only source.
   c.unset = {"TND_ROUTE_KEY"};
   c.log = s.log_dir + "/router.log";
@@ -372,15 +455,19 @@ int run_group(const GroupSpec &spec) {
     log_line(std::string("FATAL: ") + e.what());
     return kExitBadArgs;
   }
-  if (spec.router.empty()) {
+  const bool with_router = needs_router(spec);
+  const std::vector<size_t> served = served_ranks(spec, cmds);
+  if (with_router && spec.router.empty()) {
     log_line("FATAL: tnd-node-router not found (install the DEB, or set TND_NODE_ROUTER)");
     return kExitNotStarted;
   }
-  try {
-    cmds.push_back(router_command(spec, cmds));
-  } catch (const std::invalid_argument &e) {
-    log_line(std::string("FATAL: ") + e.what());
-    return kExitBadArgs;
+  if (with_router) {
+    try {
+      cmds.push_back(router_command(spec, cmds));
+    } catch (const std::invalid_argument &e) {
+      log_line(std::string("FATAL: ") + e.what());
+      return kExitBadArgs;
+    }
   }
 
   struct sigaction sa {};
@@ -413,13 +500,18 @@ int run_group(const GroupSpec &spec) {
   };
 
   const int groups = spec.layout == "replicas" ? 1 : spec.groups;
+  const size_t n_ranks = cmds.size() - (with_router ? 1 : 0);
   log_line("mode=" + spec.layout + " group_size=" + std::to_string(spec.group_size) +
-           " groups=" + std::to_string(groups) + " -> " + std::to_string(cmds.size() - 1) +
-           " rank(s); router on " + spec.host + ":" + std::to_string(spec.port));
+           " groups=" + std::to_string(groups) + " -> " + std::to_string(n_ranks) + " rank(s); " +
+           (with_router ? "router" : "TP rank 0") + " on " + spec.host + ":" + std::to_string(spec.port));
   for (auto &c : cmds) {
-    // The router starts last, so every copy's pid is known: it stops waiting
+    // The router starts last, so every served copy's pid is known: it stops waiting
     // at start-up for a copy whose process has exited.
-    if (&c == &cmds.back()) set_copy_pids(c, std::vector<int>(pids.begin(), pids.end()));
+    if (with_router && &c == &cmds.back()) {
+      std::vector<int> up;
+      for (const size_t i : served) up.push_back(pids[i]);
+      set_copy_pids(c, up);
+    }
     int fds[2];
     if (::pipe(fds) != 0) {
       log_line("FATAL: pipe: " + std::string(std::strerror(errno)));
@@ -443,7 +535,7 @@ int run_group(const GroupSpec &spec) {
     std::string where = c.port ? ", GPU " + c.env.at("CUDA_VISIBLE_DEVICES") + ", port " + std::to_string(c.port) : "";
     log_line("  " + c.name + where + ", pid " + std::to_string(pid) + ", log " + c.log);
   }
-  const pid_t router_pid = pids.back();
+  const pid_t router_pid = with_router ? pids.back() : -1;
   log_line("send traffic to " + spec.host + ":" + std::to_string(spec.port));
 
   while (true) {
@@ -457,16 +549,20 @@ int run_group(const GroupSpec &spec) {
     for (size_t i = 0; i < pids.size(); ++i) {
       if (reported[i]) continue;
       const pid_t p = pids[i];
-      if (alive(p)) {
+      std::string how = "exit status unknown";
+      if (alive(p, &how)) {
         if (p != router_pid) ++live_ranks;
         continue;
       }
       reported[i] = true;
       if (spec.layout == "replicas" && p != router_pid) {
-        log_line(cmds[i].name + " exited; the router reroutes its traffic");
+        log_line(cmds[i].name + " exited (" + how + "); the router reroutes its traffic");
         continue;
       }
-      log_line(cmds[i].name + " exited while serving -- tearing the launch down");
+      // The process's own last line says why (a router that cannot bind its port
+      // prints "tnd-node-router: FATAL: cannot bind ...", exit 3).
+      log_line(cmds[i].name + " exited (" + how + ") -- tearing the launch down; its log: " +
+               cmds[i].log);
       stop_all();
       drain();
       return kExitDied;

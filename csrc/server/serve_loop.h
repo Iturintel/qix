@@ -103,6 +103,12 @@ struct ServeConfig {
   // The model's trash block id (V4ForCausalLM._trash_block), for the async
   // verify rows' block-table column. Read only when async_spec is set.
   int spec_trash_block = -1;
+  // Lossless non-greedy speculative verification (csrc/sampling/spec_verify.cu).
+  // When true (or when enable_ngram_proposer() is active), admit_one lifts the
+  // temperature != 0 refusal in ServerSamplingParams::no_draft_reason so T > 0
+  // requests draft and verify via exact one-hot rejection sampling. Default false
+  // preserves greedy-only admission for raw-argmax MTP models.
+  bool spec_non_greedy_verify = false;
   // Detached async host-tier restore-ahead (TND_KV_HOST_RESTORE_AHEAD, default
   // true when host tier and restore callbacks are active; false restores
   // legacy synchronous in-step restores bit-for-bit).
@@ -149,17 +155,50 @@ bool kv_admission_auto_on(bool enable_caching);
 
 // The queue cap: the most requests that may wait without ever having been
 // placed.
-//   max(max_num_seqs, (num_total_blocks + host_block_slots) / max_blocks_per_seq)
+//   max(max_num_seqs, (num_total_blocks + host_block_slots) / blocks_per_session)
 // The second term is the number of sessions the GPU KV pool plus the host tier
-// hold when each is as long as the per-sequence cap. It is the count
-// python/tnd/serve.py http_sessions_held sizes the HTTP worker pool for, from
-// the same inputs: host_block_slots is TND_KV_HOST_SLOTS (0 with no host
-// tier), counted whether the tier is on or armed on demand, as Python counts
-// it. So every session Python keeps a worker for may wait. max_num_seqs is the
-// floor: one more full batch may always wait behind the running one. Counting
-// requests and not prompt tokens is UNMEASURED.
+// hold at blocks_per_session (queue_session_blocks) each. host_block_slots is
+// TND_KV_HOST_SLOTS (0 with no host tier), counted whether the tier is on or
+// armed on demand, as Python counts it. max_num_seqs is the floor: one more
+// full batch may always wait behind the running one. Counting requests and not
+// prompt tokens is UNMEASURED.
 int64_t queue_cap_sessions(int max_num_seqs, int64_t num_total_blocks, int64_t host_block_slots,
-                           int max_blocks_per_seq);
+                           int64_t blocks_per_session);
+
+// The KV blocks one session is counted at in the queue cap:
+//   - observed_blocks > 0: the mean length of the conversations that came back
+//     (KvDemand), in blocks;
+//   - else the GPU pool's share per running row, num_total_blocks / max_num_seqs.
+// At least 1, at most max_blocks_per_seq (when that is positive). Counting every
+// session at max_blocks_per_seq refused sessions that fit
+// (2x B300, 2026-12-11), 8,192 blocks against ~1,600 real ones, a cap of 128 for
+// 256 sessions a rank, 130,251 of 132,216 requests answered 503. The share per
+// row as the length before any conversation returns is UNMEASURED.
+int64_t queue_session_blocks(int max_num_seqs, int64_t num_total_blocks, int max_blocks_per_seq,
+                             int64_t observed_blocks);
+
+// The HTTP worker pool's size: TND_SERVER_HTTP_THREADS, else 256. The HTTP
+// server builds its pool with it and the queue cap is bounded by it.
+int64_t http_worker_threads();
+
+// Workers the queue cap leaves free for /health, /metrics and the other
+// control endpoints: python/tnd/serve.py _HTTP_CONTROL_HEADROOM.
+constexpr int64_t kHttpControlWorkers = 8;
+
+// `cap` bounded by the HTTP pool. Every running or waiting request holds one
+// worker, so a cap above http_threads - max_num_seqs - kHttpControlWorkers would
+// let waiting requests take the workers /health needs; the router then marks the
+// server down. Never below `cap_at_longest`, the cap with
+// every session at max_blocks_per_seq: a request that rule admitted is admitted.
+int64_t queue_cap_within_http(int64_t cap, int64_t cap_at_longest, int64_t http_threads,
+                              int max_num_seqs);
+
+// The KV blocks a waiting request counts for in submit's pool check:
+// ceil((prompt_tokens + max_new_tokens) / block_size), at most
+// max_blocks_per_seq (a request past it is refused later, at placement).
+// max_new_tokens <= 0 (no limit stated) counts max_blocks_per_seq.
+int64_t queue_blocks_for(int64_t prompt_tokens, int64_t max_new_tokens, int block_size,
+                         int max_blocks_per_seq);
 
 // Depth-cap arithmetic used by ServeLoop::recover_forward_oom_:
 // depth_cap_fit: the measured fit fraction when it lies in [0.5, 0.9], else 0.5.
@@ -185,9 +224,12 @@ public:
   //   predicted wait = never_placed_ x admit_interval_ns_
   // (the requests ahead times the measured mean time per admission). That rule
   // refuses no request before the loop has measured one admission.
-  // Any request, deadline or not, is refused when never_placed_ has reached
-  // queue_cap() (queue_cap_sessions). Below the cap a request with no deadline
-  // is never refused for the queue's length.
+  // Any request, deadline or not, is refused when the waiting requests fill
+  // the KV pool: never_placed_ has reached queue_cap() and the blocks they
+  // need (never_placed_blocks_) plus this request's (queue_blocks_for) pass
+  // the pool (GPU blocks + host tier slots). Short requests can wait many
+  // more than queue_cap(); full-length ones exactly queue_cap(). A request
+  // that fits is never refused for the queue's length.
   // stop_strings are threaded into the per-request IncrementalDetokenizer
   // (§4.6). The 3-arg overload (no stop strings) keeps the Phase-2 test valid.
   // handler_entry_ns is the caller's now_ns() stamp taken as the first
@@ -221,6 +263,17 @@ public:
   const std::string &grammar_refusal() const { return grammar_refusal_; }
   // Bits per row of the token mask the engine assembles (ServeConfig::vocab_size).
   int mask_vocab_size() const { return cfg_.vocab_size; }
+  // Empty when a request of `prompt_tokens` tokens and `max_new_tokens` output
+  // tokens fits this engine. Otherwise the reason it never can: prompt plus
+  // output past the per-sequence capacity (max_blocks_per_seq x block_size),
+  // or past the KV pool's ceiling (the blocks mapped now plus what KV growth
+  // may still map, EngineCore::kv_pool_ceiling_blocks;), or, under
+  // atomic prefill, past what one step holds. admit_pending refuses such a
+  // request with "prompt_too_long"; the HTTP handlers call this before submit
+  // and answer 400 with the text. The pool ceiling only falls once
+  // growth stops, so the later check refuses whatever the earlier one did.
+  // Thread-safe.
+  std::string length_refusal(int64_t prompt_tokens, int max_new_tokens) const;
 
   SubmitResult submit(std::vector<int32_t> prompt_tokens,
                       ServerSamplingParams sp,
@@ -287,6 +340,13 @@ public:
   // other request. Unset: every request uses the constructor's DecodeFn.
   // MUST be installed before start().
   void set_keep_special_decode(DecodeFn fn) { decode_keep_special_ = std::move(fn); }
+  // Per-request streaming decode (detokenizer.h, DecodeStreamFns). When set
+  // and it returns a stream, the request's detokenizer runs in stream mode;
+  // otherwise it uses the window DecodeFn above. MUST be installed before
+  // start().
+  void set_decode_stream_factory(DecodeStreamFactory fn) {
+    decode_stream_factory_ = std::move(fn);
+  }
   // True once the driver has stopped because of such a failure (as opposed to a
   // requested stop). The process must exit non-zero in that case so a service
   // manager restarts it rather than recording a clean stop.
@@ -435,6 +495,7 @@ public:
     e.kv_host_plane_evictions_reuse_first = k.host.plane_host_evictions_reuse_first;
     e.kv_host_plane_restored = k.host.plane_restored;
     e.kv_host_plane_restore_failed = k.host.plane_restore_failed;
+    e.kv_host_plane_unsaved_skipped = k.host.plane_unsaved_skipped;
     e.preemptions = preemptions();
     e.kv_fit_cap_refusals = static_cast<uint64_t>(k.fit_cap_refusals);
     e.kv_stay_drops = static_cast<uint64_t>(k.stay_drops);
@@ -509,12 +570,85 @@ public:
   // Request slots for a model that keeps state per request
   // (EngineCore::set_request_slots). Call before start().
   void set_request_slots(bool enable) { engine_.set_request_slots(enable); }
+  // Slot owner table in every batch (EngineCore::set_slot_owner_table).
+  // Call before start().
+  void set_slot_owner_table(bool enable) { engine_.set_slot_owner_table(enable); }
   // Window ring for a model whose window layers keep only their last window
   // of KV (EngineCore::set_window_ring). Call before start(). Returns R.
   int32_t set_window_ring(int32_t window_tokens, int32_t max_step_tokens,
                           int32_t window_layers) {
     return engine_.set_window_ring(window_tokens, max_step_tokens, window_layers);
   }
+  // State checkpoint planes of a hybrid model (EngineCore::set_state_checkpoints,
+  //). set_state_checkpoints: call before start; 0 keeps them off.
+  // The other three are called by the model from forward_cb. step_once and
+  // step_once_async hold no lock while forward_ runs (engine_mu_ is taken and
+  // released inside each engine_ step call, and mu_ is taken only after the
+  // forward returns), so the EngineCore wrappers' engine_mu_ is free there:
+  // no self-deadlock, and a call serialises against admission only for its own
+  // duration. They add nothing to the step path.
+  void set_state_checkpoints(int32_t num_planes) { engine_.set_state_checkpoints(num_planes); }
+  int32_t checkpoint_block(int32_t req_idx, int32_t num_tokens, bool turn_end) {
+    return engine_.checkpoint_block(req_idx, num_tokens, turn_end);
+  }
+  int32_t restore_checkpoint(int32_t req_idx, int32_t num_tokens) {
+    return engine_.restore_checkpoint(req_idx, num_tokens);
+  }
+  bool release_checkpoint(int32_t req_idx, int32_t num_tokens) {
+    return engine_.release_checkpoint(req_idx, num_tokens);
+  }
+  bool state_checkpoints_enabled() const { return engine_.state_checkpoints_enabled(); }
+  // Model-agnostic C++ n-gram speculative proposer + online adaptive-K
+  // governor (Track C PR 1). Off by default; call before start().
+  // Clamps max_spec_tokens against cfg_.num_spec_tokens when positive so upper
+  // governor alpha positions are never left permanently unobserved.
+  void enable_ngram_proposer(int32_t min_ngram = 1, int32_t max_ngram = 4,
+                             int32_t max_spec_tokens = 4,
+                             int32_t slot_table_entries = 16384,
+                             bool shared_pool_enabled = false,
+                             int32_t shared_pool_entries = 65536,
+                             bool governor_enabled = true) {
+    int32_t eff_k =
+        max_spec_tokens > 0 ? max_spec_tokens : cfg_.num_spec_tokens;
+    if (cfg_.num_spec_tokens > 0)
+      eff_k = std::min(eff_k, cfg_.num_spec_tokens);
+    engine_.enable_ngram_proposer(min_ngram, max_ngram, eff_k,
+                                  slot_table_entries, shared_pool_enabled,
+                                  shared_pool_entries, governor_enabled);
+    cpp_spec_proposer_.store(true, std::memory_order_release);
+  }
+  void disable_ngram_proposer() {
+    engine_.disable_ngram_proposer();
+    cpp_spec_proposer_.store(false, std::memory_order_release);
+  }
+  bool ngram_proposer_enabled() const { return engine_.ngram_proposer_enabled(); }
+  // Enable or query lossless non-greedy speculative verification admission
+  // (lifting T != 0 refusal in ServerSamplingParams::no_draft_reason). Automatically
+  // active whenever the C++ n-gram proposer is enabled.
+  void set_spec_non_greedy_verify(bool enable) {
+    spec_non_greedy_verify_.store(enable, std::memory_order_release);
+  }
+  bool spec_non_greedy_verify_enabled() const {
+    return spec_non_greedy_verify_.load(std::memory_order_acquire) ||
+           cpp_spec_proposer_.load(std::memory_order_acquire);
+  }
+  NgramSuffixProposer::Stats spec_proposer_stats() const {
+    return engine_.spec_proposer_stats();
+  }
+  SpecBudgetGovernor::Stats spec_governor_stats() const {
+    return engine_.spec_governor_stats();
+  }
+  // A model runner that found a state restore it cannot satisfy rewinds the rows
+  // (EngineCore::undo_failed_rows), from forward_cb, BEFORE the forward of the
+  // step that holds them; the runner drops those rows from the step's output.
+  // The call only records the rows (any thread, undo_mu_). The driver applies
+  // them in apply_pending_undos_: after the forward returns and before the fold
+  // (synchronous), or after step k-1 is collected and folded and before step
+  // k+1 is scheduled (async). A direct engine call here would run while step k-1
+  // is still unfolded in the async loop, the order recover_forward_oom_ avoids by
+  // collecting first. Throws std::invalid_argument for n < 0 or a null array.
+  void undo_failed_rows(const uint64_t *req_ids, const int32_t *num_tokens,
+                        const uint8_t *requeue, int32_t n);
   // The per-request token counters. Thread-safe.
   WindowStats &window_stats() { return window_stats_; }
   const WindowStats &window_stats() const { return window_stats_; }
@@ -674,6 +808,8 @@ private:
     uint64_t handler_entry_ns = 0;
     AdmissionDeadline deadline;
     uint64_t submit_ns = 0; // now_ns() at submit
+    // KV blocks this request adds to never_placed_blocks_ (queue_blocks_for).
+    int64_t queue_blocks = 0;
     std::shared_ptr<tnd::GrammarState> grammar; // null: no structured output
     // The request context, or null for the zero context (no plugin). Frozen after
     // submit. Held behind a pointer: a 96-byte member made Pending 256 bytes
@@ -718,6 +854,9 @@ private:
     // The deadline the client stated, if any (expire_deadlines).
     AdmissionDeadline deadline;
     uint64_t submit_ns = 0; // now_ns() at submit (record_admission_)
+    // Pending::queue_blocks, taken out of never_placed_blocks_ when the
+    // request is placed or finishes unplaced.
+    int64_t queue_blocks = 0;
   };
 
   // Drain the admit queue into the engine (driver thread only).
@@ -916,6 +1055,9 @@ private:
   // again if a request of that run is then failed (see oom_chain_caps_).
   // Prints one [TND-OOM] line. False when the collect failed (fail_forward ran).
   bool recover_forward_oom_(const ScheduleResult &s, const ForwardOutOfMemory &e);
+  // Apply the rows undo_failed_rows recorded to the engine. Driver thread only.
+  // One relaxed-load check when nothing is pending.
+  void apply_pending_undos_();
   // Process the engine's finish snapshots (length / EOS retirements).
   void process_finished();
   // Shutdown helper (driver thread already joined): abort every in-flight and
@@ -982,6 +1124,7 @@ private:
   ForwardSampleFn forward_;
   DecodeFn decode_;
   DecodeFn decode_keep_special_;  // see set_keep_special_decode()
+  DecodeStreamFactory decode_stream_factory_;  // see set_decode_stream_factory()
 
   EngineCore engine_;
 
@@ -1040,6 +1183,7 @@ private:
     // step's time is a function of, and when its launch call began.
     int32_t obs_prefill_tokens = 0;
     int32_t obs_decode_rows = 0;
+    int32_t obs_decode_tokens = 0;
     double obs_depth_work = -1.0; // prefill_depth_work; -1 = not known
     uint64_t launch_ns = 0;
     // Convoy wire v7: the step's round and lockstep route, for rank 0's price.
@@ -1081,6 +1225,8 @@ private:
   std::atomic<uint64_t> spec_draft_tokens_{0};
   std::atomic<uint64_t> spec_accepted_tokens_{0};
   std::unique_ptr<std::atomic<uint64_t>[]> spec_accepted_per_pos_;
+  std::atomic<bool> cpp_spec_proposer_{false};
+  std::atomic<bool> spec_non_greedy_verify_{false};
   // Adds one step's verify rows to the counters above. out_ids/acc are the
   // forward's outputs; row_ids/row_k the launched batch's request ids and
   // spec_k, in batch-row order (n_rows of them).
@@ -1193,16 +1339,35 @@ private:
   // finished, in admit_queue_ or waiting. Written under mu_ at submit and on
   // the driver thread after; read by submit.
   std::atomic<int64_t> never_placed_{0};
-  // The ceiling on never_placed_ that submit enforces (queue_cap_sessions).
-  // Written by refresh_queue_cap_: in the constructor, and on the thread that
-  // calls grow_kv_blocks. Read by submit.
+  // The KV blocks the never-placed requests will need: the sum of their
+  // queue_blocks. Moves with never_placed_, at the same sites.
+  std::atomic<int64_t> never_placed_blocks_{0};
+  // The fewest requests submit always lets wait: queue_cap_sessions at the
+  // session length in use (queue_session_blocks), bounded by the HTTP pool
+  // (queue_cap_within_http) and never below the full-length cap. Past it,
+  // requests still wait while their blocks fit held_blocks_. Written by
+  // refresh_queue_cap_: in the constructor, on grow_kv_blocks, and on the
+  // driver thread when the conversations' mean length changes
+  // (note_session_length_). Read by submit and queue_cap().
   std::atomic<int64_t> queue_cap_{0};
+  // GPU KV blocks + host tier slots, the pool submit measures waiting
+  // requests against. Written with queue_cap_.
+  std::atomic<int64_t> held_blocks_{0};
+  // The cap in the last `queue cap` log line, 0 before the first.
+  std::atomic<int64_t> queue_cap_logged_{0};
+  // The mean length of the conversations that came back, in blocks; 0 while
+  // none has. Written by note_session_length_ on the driver thread.
+  std::atomic<int64_t> observed_session_blocks_{0};
   // The host tier's block slots (TND_KV_HOST_SLOTS), 0 with no host tier. Set
   // once in the constructor, before refresh_queue_cap_.
   int64_t host_block_slots_ = 0;
-  // Recompute queue_cap_ from the pool's current size; one log line when the
-  // value changes (so one at start-up). `why` names the caller in that line.
+  // Recompute queue_cap_ from the pool's current size and the session length in
+  // use. One log line at start-up, then one each time the cap has doubled or
+  // halved since the last line. `why` names the caller in that line.
   void refresh_queue_cap_(const char *why);
+  // Read the returning conversations' mean length and refresh the cap when it
+  // changed. Driver thread, every 64 steps (note_kv_pressure).
+  void note_session_length_();
   // The last max_num_seqs admission intervals (one turnover of the running
   // set; the window length is UNMEASURED), their sum, and the time of the last
   // first placement. An interval is `now - max(last first placement, the
@@ -1331,6 +1496,15 @@ private:
   // Cross-thread admit queue + id assignment.
   mutable std::mutex mu_;
   std::condition_variable cv_;
+  // Rows a model runner asked to rewind (undo_failed_rows), applied by the driver.
+  struct PendingUndo {
+    uint64_t id;
+    int32_t ntok;
+    uint8_t requeue;
+  };
+  std::mutex undo_mu_;
+  std::vector<PendingUndo> pending_undos_;
+  std::atomic<bool> has_pending_undos_{false};
   std::queue<Pending> admit_queue_;
   std::unordered_set<uint64_t> cancel_set_;
   // Chunked prefill: per-step req-ids whose row was an intermediate chunk

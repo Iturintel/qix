@@ -609,5 +609,84 @@ class TestFp8LoaderEndToEnd(unittest.TestCase):
             tensors["model.embed_tokens.weight"]))
 
 
+@unittest.skipUnless(_TORCH_OK, _TORCH_SKIP)
+class TestExpertResidencyAutoDecision(unittest.TestCase):
+    """Routed-expert FP8 residency is derived from the checkpoint, not an env flag."""
+
+    ENV = "TND_EXPERT_FP8_RESIDENT"
+
+    def _decide(self, fp8q, env=None):
+        from unittest import mock
+        from tnd.config import expert_fp8_resident_for
+
+        clean = {k: v for k, v in os.environ.items() if k != self.ENV}
+        if env is not None:
+            clean[self.ENV] = env
+        with mock.patch.dict(os.environ, clean, clear=True):
+            return expert_fp8_resident_for(fp8q)
+
+    def test_decision_from_checkpoint_config(self):
+        from tnd.model_loader import _Fp8BlockQuant
+
+        native = _Fp8BlockQuant((128, 128), [], "e4m3")
+        on, reason = self._decide(native)
+        self.assertTrue(on)
+        self.assertIn("UNMEASURED", reason)
+        # An explicit env value always wins, in both directions.
+        off, reason = self._decide(native, env="0")
+        self.assertFalse(off)
+        self.assertIn("explicit", reason)
+        self.assertTrue(self._decide(None, env="1")[0])
+        # BF16 checkpoint (no quantization_config): stays off without the env.
+        self.assertFalse(self._decide(None)[0])
+        # A different grid or fmt is not the resident expert format.
+        self.assertFalse(self._decide(_Fp8BlockQuant((64, 64), [], "e4m3"))[0])
+        self.assertFalse(self._decide(_Fp8BlockQuant((128, 128), [], "e5m2"))[0])
+        # DeepSeek-V4: ue8m0 `.scale` companions, which the resident builder cannot read.
+        from tnd.model_loader import _fp8_block_quant_config
+        from types import SimpleNamespace
+        v4 = _fp8_block_quant_config(SimpleNamespace(quantization_config={
+            "quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128],
+            "scale_fmt": "ue8m0"}))
+        self.assertFalse(self._decide(v4)[0])
+
+    def test_model_check_falls_back_when_residency_cannot_be_built(self):
+        """Auto-on must not raise on a dense FP8 model or on edge tiles."""
+        import torch.nn as nn
+        from unittest import mock
+        from tnd.model_loader import _Fp8BlockQuant, _expert_fp8_residency_decision
+
+        class Expert(nn.Module):
+            def __init__(self, inter, hidden):
+                super().__init__()
+                self.gate_up_proj = nn.Linear(hidden, 2 * inter, bias=False, device="meta")
+                self.down_proj = nn.Linear(inter, hidden, bias=False, device="meta")
+
+        class Moe(nn.Module):
+            def __init__(self, inter, hidden):
+                super().__init__()
+                self.n_routed_local = 2
+                self.experts = nn.ModuleList([Expert(inter, hidden) for _ in range(2)])
+
+        def model_with(inter, hidden):
+            m = nn.Module()
+            m.moe = Moe(inter, hidden)
+            return m
+
+        fp8q = _Fp8BlockQuant((128, 128), [], "e4m3")
+        env = {k: v for k, v in os.environ.items() if k != self.ENV}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(_expert_fp8_residency_decision(model_with(128, 256), fp8q)[0])
+            on, reason = _expert_fp8_residency_decision(model_with(64, 128), fp8q)
+            self.assertFalse(on)
+            self.assertIn("do not tile", reason)
+            on, reason = _expert_fp8_residency_decision(nn.Linear(4, 4), fp8q)
+            self.assertFalse(on)
+            self.assertIn("no routed MoE", reason)
+        # Explicit =1 keeps the loud Fp8ExpertResidency errors (no silent fallback).
+        with mock.patch.dict(os.environ, {**env, self.ENV: "1"}, clear=True):
+            self.assertTrue(_expert_fp8_residency_decision(model_with(64, 128), fp8q)[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

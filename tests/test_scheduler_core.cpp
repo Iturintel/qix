@@ -977,6 +977,31 @@ TEST_F(CacheAwareSchedulingTest, LPMOrdersHighCacheFirst) {
   EXPECT_EQ(result.req_ids[1], 200u); // B second
 }
 
+// Requests with the same cache hit keep arrival order. The hit key is
+// -hits x 1e6 + priority x 1e-3; with the steady_clock ms as the priority
+// (~1e9 on a host up for weeks) back-to-back arrivals rounded to one key and
+// the heap position broke the tie. The arrival ordinal keeps them apart.
+TEST_F(CacheAwareSchedulingTest, EqualHitsKeepArrivalOrder) {
+  std::vector<int32_t> shared(64);
+  for (int i = 0; i < 64; ++i)
+    shared[i] = i + 1;
+  addRequest(100, shared, 1);
+  completeRequest(100);
+
+  scheduler_->enable_lpm_scheduling(true);
+  std::vector<uint64_t> want;
+  for (uint64_t id = 1; id <= 24; ++id) {
+    std::vector<int32_t> t(shared);
+    for (int i = 0; i < 16; ++i)
+      t.push_back(static_cast<int32_t>(10000 + id * 100 + i));
+    addRequest(id, t);  // 4 cached blocks each, a distinct last block
+    want.push_back(id);
+  }
+  const auto &result = scheduler_->schedule();
+  ASSERT_EQ(result.num_scheduled, 24);
+  EXPECT_EQ(std::vector<uint64_t>(result.req_ids.begin(), result.req_ids.begin() + 24), want);
+}
+
 TEST_F(CacheAwareSchedulingTest, FallbackToFCFSOnColdCache) {
   // No cached blocks → LPM should fall back to FCFS (no priority changes)
   scheduler_->enable_lpm_scheduling(true);

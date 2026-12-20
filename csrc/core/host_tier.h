@@ -31,6 +31,12 @@ namespace tnd {
 //      spill wrote (the staging copy, or the host slot once the copy lands).
 //   3. Every restore lands before the step's forward reads KV.
 //   4. Step k's copies finish (or are stream-ordered) before step k+1's.
+//   7. State-checkpoint planes (BlockManager::enable_state_checkpoints): the
+//      step's plane saves (slot -> plane, ScheduleResult::save_plane) run after
+//      every spill and restore of this list. A save that took a plane from an
+//      older block lists that block's spill in this same list (schedule() calls
+//      hand_restore_planes_ before the hand-over), so the spill reads the old
+//      bytes and the save then overwrites them.
 // Within one list a slot appears at most once, and a block appears at most once.
 //
 // Rotation lists (BlockManager::host_spill_conversation). A rotated-out
@@ -146,6 +152,12 @@ struct HostTierStats {
                                     // not spilled, no hit can end there while it runs
                                     // (BlockManager::plane_live_reply_)
     uint64_t plane_spill_present = 0;
+    // Planes the LRU took in the same schedule() that attached them, before
+    // take_host_copies handed the lists over. A state-checkpoint plane is
+    // attached by checkpoint_block, but the runner writes its bytes only when
+    // the step runs, so a copy of it would carry the previous tenant's state
+    // under the new block's hash. Not copied (BlockManager::plane_save_pending_).
+    uint64_t plane_unsaved_skipped = 0;
     // Interior planes that left their block (plane classes). A returning turn
     // does not end its hit there, but a NEW conversation's hit on a shared
     // prefix can, so an interior plane is copied into a free or reuse-first
@@ -160,12 +172,17 @@ struct HostTierStats {
     uint64_t plane_dropped = 0;     // no plane slot, past the plane bound, or the gate closed (all three)
     uint64_t plane_dropped_bound = 0;  // of plane_dropped: past max_plane_spill_per_step
     uint64_t plane_restored = 0;
-    uint64_t plane_restore_failed = 0;  // the hit's end block got no GPU plane (pool sized so this stays 0)
+    // The hit's end block got no GPU plane (pool sized so this stays 0), or a
+    // state-checkpoint hit's last block had a plane on neither side
+    // (BlockManager::prepare_async_restore refuses it before any change).
+    uint64_t plane_restore_failed = 0;
+    uint64_t plane_host_dropped_bad = 0;  // host checkpoint copies dropped after a restore failed its token check
     uint64_t plane_host_evictions = 0;      // host plane slots taken from an older content
     uint64_t plane_host_evictions_reuse_first = 0;  // of those, slots taken from the reuse-first list
     uint64_t rotated = 0;          // block copies listed for rotated-out conversations
     uint64_t rotated_conversations = 0;  // host_spill_conversation calls that listed a copy
     uint64_t rotate_skipped_planes = 0;  // host_spill_conversation calls skipped: window planes on
+    uint64_t rotate_planes = 0;     // checkpoint planes listed for a copy by a rotation (state checkpoints)
     uint64_t rotate_present = 0;    // rotated blocks whose content was already on the host: no copy
     uint64_t rotate_no_slot = 0;    // rotated blocks not copied: every host slot was pinned
     uint64_t rotate_flushed = 0;    // rotated blocks that got a new owner (rotate_flush entries)
@@ -330,6 +347,25 @@ public:
             }
         }
         pin_list_.clear();
+    }
+
+    // Drop one hash: the next find() misses. A pinned slot keeps its pin (a
+    // listed copy or an in-flight async restore still names it) and becomes
+    // free once unpinned, as in clear_map(). Returns the slot, -1 when the hash
+    // is not in the pool.
+    int32_t erase(uint64_t lo, uint64_t hi) {
+        auto it = map_.find(Key{lo, hi});
+        if (it == map_.end()) return -1;
+        const int32_t s = it->second;
+        map_.erase(it);
+        mapped_[s] = 0;
+        --used_;
+        if (!pinned_[s] && async_pin_cnt_[s] == 0) {
+            cold_[s] = 0;
+            lru_unlink(s);
+            free_.push_back(s);
+        }
+        return s;
     }
 
     // Drop every hash. Pinned slots stay pinned (a listed copy or in-flight

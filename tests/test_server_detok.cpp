@@ -463,3 +463,158 @@ TEST(Detok, StopWindowDecodeWorkIsFlat) {
   // The full decode re-reads the whole stream, so its work grows with it.
   EXPECT_GT(full_8000, 10 * full_100);
 }
+
+// ---------------------------------------------------------------------------
+// Stream mode (step H3). A fake stream returns
+// one fixed whole-character piece per id, as the Rust decode stream does once
+// a character is complete.
+namespace {
+
+const std::vector<std::string>& StreamVocab() {
+  static const std::vector<std::string> v = {
+      "a", "b", " ", "S", "T", "O", "P", "ST", "OP", "n", "d",
+      "\xC3\xA9", "\xE2\x82\xAC", "\xE2\x82\xACn", "", "X", "Y"};
+  return v;
+}
+
+DecodeStreamFns FakeStream() {
+  DecodeStreamFns f;
+  f.step = [](int32_t id, std::string* out) {
+    const std::string& p = StreamVocab().at(static_cast<size_t>(id));
+    out->append(p);
+    return !p.empty();
+  };
+  f.flush = [](std::string*) { return false; };
+  return f;
+}
+
+std::string StreamVocabDecode(const std::vector<int32_t>& ids) {
+  std::string out;
+  for (int32_t id : ids) out += StreamVocab().at(static_cast<size_t>(id));
+  return out;
+}
+
+}  // namespace
+
+// A stop string split across pieces ends the stream; the text before it is
+// emitted once, and a fragment that may grow into the stop string is held.
+TEST(Detok, StreamModeStopStraddlesPieces) {
+  IncrementalDetokenizer d(FakeStream(), {"XY"});
+  ASSERT_TRUE(d.streaming());
+  EXPECT_EQ(d.push(0), "a");
+  EXPECT_EQ(d.push(15), "");  // "X" may start "XY": held
+  EXPECT_EQ(d.push(16), "");  // "XY" matched: nothing after "a"
+  EXPECT_TRUE(d.stopped());
+  EXPECT_EQ(d.finish_reason(), "stop");
+  EXPECT_EQ(d.text(), "a");
+  EXPECT_EQ(d.push(0), "");
+  EXPECT_EQ(d.flush(), "");
+}
+
+// A held fragment that never completes a stop string is released by the next
+// piece or by flush(), so no text is lost.
+TEST(Detok, StreamModeFlushReleasesTheHoldback) {
+  IncrementalDetokenizer d(FakeStream(), {"XY"});
+  EXPECT_EQ(d.push(1), "b");
+  EXPECT_EQ(d.push(15), "");
+  EXPECT_EQ(d.push(0), "Xa");
+  EXPECT_EQ(d.push(15), "");
+  EXPECT_EQ(d.flush(), "X");
+  EXPECT_EQ(d.text(), "bXaX");
+  EXPECT_FALSE(d.stopped());
+}
+
+// On whole-character pieces the two modes see the same text, so they must
+// agree on the text and the stop decision, on random streams with stop strings
+// (ASCII and multi-byte) cut across pieces.
+TEST(Detok, StreamModeEqualsWindowModeOnWholeCharacters) {
+  const std::vector<std::vector<std::string>> stop_sets = {
+      {}, {"STOP"}, {"\xE2\x82\xACnd"}, {"STOP", "\xC3\xA9\xC3\xA9", "ab b"}, {"P"}};
+  uint32_t lcg = 777u;
+  auto next = [&lcg]() {
+    lcg = lcg * 1664525u + 1013904223u;
+    return lcg >> 8;
+  };
+  const size_t vocab = StreamVocab().size();
+  int stopped_runs = 0;
+  for (int seed = 0; seed < 400; ++seed) {
+    const size_t len = 20 + next() % 200;
+    std::vector<int32_t> ids(len);
+    for (auto& id : ids) id = static_cast<int32_t>(next() % vocab);
+    const auto& stops = stop_sets[seed % stop_sets.size()];
+    IncrementalDetokenizer win(StreamVocabDecode, stops);
+    IncrementalDetokenizer str(FakeStream(), stops);
+    std::string win_all, str_all;
+    for (int32_t id : ids) {
+      win_all += win.push(id);
+      str_all += str.push(id);
+    }
+    win_all += win.flush();
+    str_all += str.flush();
+    ASSERT_EQ(str_all, win_all) << "seed " << seed;
+    ASSERT_EQ(str.text(), win.text()) << "seed " << seed;
+    ASSERT_EQ(str.stopped(), win.stopped()) << "seed " << seed;
+    if (str.stopped()) ++stopped_runs;
+  }
+  EXPECT_GT(stopped_runs, 0);
+  EXPECT_LT(stopped_runs, 400);
+}
+
+// A fragment held back as a possible stop-string prefix is emitted later, even
+// when the push that held it also emitted text. Window mode used to mark the
+// held bytes as read: ids "S","S" with stop "STOP" streamed "S".
+TEST(Detok, HeldStopPrefixIsNotLost) {
+  IncrementalDetokenizer d(H1Decode, {"STOP"});
+  std::string all = d.push(3);  // "S": held
+  all += d.push(3);             // "SS": first "S" out, second held
+  all += d.flush();
+  EXPECT_EQ(all, "SS");
+  EXPECT_EQ(d.text(), "SS");
+}
+
+// The oracle: the streamed text equals the full decode cut at the first stop
+// string, on random streams whose full decode is valid UTF-8. Before the
+// holdback fix 3,936 of 40,272 such streams came out wrong.
+TEST(Detok, WindowTextEqualsTruncatedFullDecode) {
+  auto valid_utf8 = [](const std::string& s) {
+    size_t i = 0;
+    while (i < s.size()) {
+      const unsigned char c = static_cast<unsigned char>(s[i]);
+      const size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3
+                                                    : (c >> 3) == 30 ? 4 : 0;
+      if (n == 0 || i + n > s.size()) return false;
+      for (size_t k = 1; k < n; ++k)
+        if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+      i += n;
+    }
+    return true;
+  };
+  const std::vector<std::vector<std::string>> stop_sets = {
+      {"STOP"}, {"\xE2\x82\xACnd"}, {"STOP", "\xC3\xA9\xC3\xA9", "ab b"},
+      {"P"}, {"TOP", "OPS"}};
+  uint32_t lcg = 99u;
+  auto next = [&lcg]() {
+    lcg = lcg * 1664525u + 1013904223u;
+    return lcg >> 8;
+  };
+  int checked = 0;
+  for (int seed = 0; seed < 20000; ++seed) {
+    const size_t len = 1 + next() % 12;
+    std::vector<int32_t> ids(len);
+    for (auto& id : ids) id = static_cast<int32_t>(next() % H1Vocab().size());
+    const std::string full = H1Decode(ids);
+    if (!valid_utf8(full)) continue;
+    ++checked;
+    const auto& stops = stop_sets[seed % stop_sets.size()];
+    size_t cut = std::string::npos;
+    for (const auto& s : stops) cut = std::min(cut, full.find(s));
+    const std::string want = cut == std::string::npos ? full : full.substr(0, cut);
+    IncrementalDetokenizer d(H1Decode, stops);
+    std::string got;
+    for (int32_t id : ids) got += d.push(id);
+    got += d.flush();
+    ASSERT_EQ(got, want) << "seed " << seed;
+    ASSERT_EQ(d.text(), want) << "seed " << seed;
+  }
+  EXPECT_GT(checked, 1000);
+}

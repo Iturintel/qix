@@ -188,7 +188,7 @@ int main(int argc, char **argv) {
   DecodeFn decode = [](const std::vector<int32_t> &ids) { return std::string(ids.size(), 'x'); };
 
 #ifdef TND_REPLAY_HAS_PLUGIN_HOST
-  char why[512];
+  char why[1024];  // the error names the config path twice; 512 cut a long checkout path short
   if (tnd_ph_load(TND_PH_ROLE_TEST, nullptr, why, sizeof why) != TND_PH_OK) {
     std::fprintf(stderr, "replay: plugin host: %s\n", why);
     return 2;

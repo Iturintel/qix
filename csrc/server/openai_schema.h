@@ -84,15 +84,23 @@ struct ServerSamplingParams {
     }
 
     // Why this request takes no draft on a server that runs speculative decoding, or
-    // nullptr when it may draft. A verify row accepts a draft against the main model's
-    // raw argmax (model_runner.py `_per_position_argmax`): it applies no temperature and
-    // no penalty and returns no logprobs. So only a greedy request with no penalty and no
-    // logprobs gets the same tokens with a draft as without. Every other request runs
-    // with K = 0, at plain speed, with its own sampling.
-    // The default temperature is 1.0, so
-    // a client that sends none does not draft.
-    const char *no_draft_reason() const {
-        if (temperature != 0.0f) return "its temperature is not 0";
+    // nullptr when it may draft.
+    //
+    // When `allow_non_greedy_verify` is false (raw-argmax verify only), a verify
+    // row accepts against the main model's argmax without temperature scaling, so
+    // only a greedy request with no penalty and no logprobs may draft.
+    //
+    // When `allow_non_greedy_verify` is true (lossless one-hot rejection sampling,
+    // csrc/sampling/spec_verify.cu / python/tnd/speculative.py), any non-negative
+    // temperature (with top_k, top_p, min_p) verifies exactly against the target
+    // distribution without draft probability tensors; only penalties and logprobs
+    // still run with K = 0.
+    const char *no_draft_reason(bool allow_non_greedy_verify = false) const {
+        if (allow_non_greedy_verify) {
+            if (temperature < 0.0f) return "its temperature is negative";
+        } else {
+            if (temperature != 0.0f) return "its temperature is not 0";
+        }
         if (penalties_active()) return "it has a repetition, frequency or presence penalty";
         if (logprobs != 0) return "it asks for logprobs";
         return nullptr;
@@ -200,6 +208,11 @@ struct ChatCompletionRequest {
 struct CompletionRequest {
     std::string model;
     std::string prompt;
+    // A prompt sent as token ids ("prompt": [1, 2, 3] or [[1, 2, 3]], as in the
+    // OpenAI and vLLM APIs). When set, the handler submits these ids and does
+    // not tokenize `prompt`.
+    std::vector<int32_t> prompt_token_ids;
+    bool has_prompt_token_ids = false;
     bool stream = false;
     bool include_usage = false;
     std::vector<std::string> stop;

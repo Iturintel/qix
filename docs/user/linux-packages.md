@@ -1,9 +1,5 @@
 # Linux packages: install qix with apt or dnf
 
-**Not built yet.** No release has the `.deb` and `.rpm` files or `SHA256SUMS` yet, so the download commands below
-return 404 today. This page describes the packages as they will be once a release carries them. Until then, install
-from PyPI ([installation.md](installation.md)) or with the install script ([install-script.md](install-script.md)).
-
 qix ships as `.deb` files for apt (Ubuntu, Debian) and `.rpm` files for dnf (RHEL, Rocky, Alma, Fedora). Together
 they install one self-contained tree, `/opt/qix`, that holds its own Python, PyTorch, CUDA runtime libraries and
 FlashInfer's prebuilt kernels. Nothing else on the machine needs a Python or a torch. The `qix` package adds the
@@ -12,8 +8,16 @@ FlashInfer's prebuilt kernels. Nothing else on the machine needs a Python or a t
 Each release has five packages per format, because one would be too big for a release file
 ([below](#why-several-files)). Install all five together.
 
-The packages are files attached to a GitHub release (none has them yet, see the note above). There is no apt or dnf repository
+The packages are files attached to each GitHub release from v0.1.3 on. Earlier releases (0.1.0, 0.1.2) have none;
+install those from PyPI ([installation.md](installation.md)). There is no apt or dnf repository
 ([below](#a-signed-apt-and-dnf-repository)).
+
+**Verified 2026-12-16:** v0.1.3 on Ubuntu 24.04, a GCP g2-standard-8 with one NVIDIA L4 (driver 580.196.07), model
+`Qwen/Qwen2.5-0.5B-Instruct`. The five `.deb` files matched `SHA256SUMS`. `sudo apt-get install` took 1 min 45 s and
+left the service disabled and inactive. `qix-serve --model` as the user answered `/health` with 200 after 79 s. The
+service, with `QIX_MODEL` in `/etc/qix/qix.env`, answered after 78 s on `127.0.0.1:8000`; `systemctl stop` took 1 s.
+`apt-get remove` removed `/opt/qix`. The `.rpm` files, other GPUs, other models and the driver-only path (a machine
+without `nvcc`) are not verified.
 
 ## What the machine needs
 
@@ -23,7 +27,8 @@ The packages are files attached to a GitHub release (none has them yet, see the 
 | Package manager | Ubuntu 22.04 or newer, Debian 12 or newer; RHEL, Rocky or Alma 8 or newer, Fedora | The packages are compressed with zstd. Older dpkg (Debian 11) and rpm cannot read it. |
 | NVIDIA driver | R570 or newer | The bundled torch is built for CUDA 12.8, and a CUDA 12.8 build needs an R570 driver. `nvidia-smi` must work. |
 | FlashInfer kernels | a CUDA toolkit with nvcc, or FlashInfer's prebuilt kernels (see [installation.md](installation.md)) | The `qix-flashinfer-cu12` package carries the prebuilt kernels, so the driver is enough. A release without that package needs a CUDA toolkit 12.x with `nvcc` on the machine; the install prints a line saying so. |
-| Disk | about 10 GB for `/opt/qix`, plus the model | The bundle holds torch, the CUDA libraries and the prebuilt kernels (unmeasured; the compressed packages are about 5 GB). Models go to `/var/lib/qix/huggingface` for the service, or `~/.cache/huggingface` for you. |
+| C compiler | `gcc` (and `libc6-dev` on Debian and Ubuntu), which the package depends on from the release after 0.1.3 | Triton builds a small C launcher with it at the first start. apt and dnf install it with the package; on 0.1.3 install it yourself (`sudo apt install gcc`, `sudo dnf install gcc`). |
+| Disk | 9.5 GB for `/opt/qix`, plus the model | The bundle holds torch, the CUDA libraries and the prebuilt kernels (9.5 GB by `du -sh` on Ubuntu 24.04, v0.1.3; the five compressed packages are 4.2 GB as `.deb`, 4.8 GB as `.rpm`). Models go to `/var/lib/qix/huggingface` for the service, or `~/.cache/huggingface` for you. |
 
 **The package does not install the NVIDIA driver, and does not depend on a driver package.** A driver
 package has a different name on each distribution and each driver branch, and a container host has no
@@ -35,8 +40,9 @@ driver package at all. Install the driver first:
 ## Install
 
 Download the five packages for your system from the release page, then install them with the package manager in
-one command, so it can check the dependencies. Replace `0.1.3` with the release you want, once a release has the
-package files.
+one command, so it can check the dependencies. Replace `0.1.3` with the release you want (0.1.3 or newer; older
+releases have no package files). The download is 4.2 GB (`.deb`) or 4.8 GB (`.rpm`); `apt-get install` took 1 min
+45 s on the test machine above.
 
 ```bash
 # Ubuntu, Debian
@@ -108,7 +114,7 @@ The service runs `/opt/qix/bin/qix-service`. That script turns `QIX_MODEL`, `QIX
 last value of a flag wins. `--print-command` prints the command instead of running it:
 `QIX_MODEL=Qwen/Qwen2.5-7B-Instruct /opt/qix/bin/qix-service --print-command`.
 
-When no model is given (`QIX_MODEL`, `--model` in `QIX_ARGS`, or on the command line), or `QIX_PORT` is not a number, the service exits with code 78 and does not
+When no model is given (`QIX_MODEL`, `--model` in `QIX_ARGS`, or on the command line), `QIX_PORT` is not a port number (1-65535), or `QIX_ARGS` cannot be split like a shell command line, the service exits with code 78 and does not
 restart. `journalctl -u qix` names the setting.
 
 `/etc/qix/qix.env` is readable by root only (mode 0600), because it may hold `HF_TOKEN`. systemd reads it
@@ -187,17 +193,16 @@ without a GPU: it splits and packs a small stand-in bundle and installs the `.de
 GitHub refuses a release file over 2 GiB (2,147 MB). The compressed wheels a bundle holds add up to about 5.2 GB
 (PyPI and the FlashInfer index, 2026-12-03, torch 2.8.0):
 
-| Package | Holds | Wheel size |
-|---|---|---|
-| `qix` | Python, the venv, qix and its small dependencies, the launcher, the service | small (unmeasured) |
-| `qix-runtime-cu12-torch` | torch, triton, CUDA runtime, nvrtc, cupti, curand, nvjitlink, nvtx, cufile | about 1,250 MB |
-| `qix-runtime-cu12-dnn` | cuDNN, cuBLAS | about 1,300 MB |
-| `qix-runtime-cu12-libs` | NCCL, cuSPARSE, cuSPARSELt, cuSOLVER, cuFFT | about 1,360 MB |
-| `qix-flashinfer-cu12` | FlashInfer's prebuilt JIT kernels | about 1,280 MB |
+| Package | Holds | Wheel size | Package size (0.1.3, `.deb` / `.rpm`) |
+|---|---|---|---|
+| `qix` | Python, the venv, qix and its small dependencies, the launcher, the service | small (unmeasured) | 123 / 134 MB |
+| `qix-runtime-cu12-torch` | torch, triton, CUDA runtime, nvrtc, cupti, curand, nvjitlink, nvtx, cufile | about 1,250 MB | 912 / 1,031 MB |
+| `qix-runtime-cu12-dnn` | cuDNN, cuBLAS | about 1,300 MB | 1,078 / 1,171 MB |
+| `qix-runtime-cu12-libs` | NCCL, cuSPARSE, cuSPARSELt, cuSOLVER, cuFFT | about 1,360 MB | 1,252 / 1,415 MB |
+| `qix-flashinfer-cu12` | FlashInfer's prebuilt JIT kernels | about 1,280 MB | 871 / 1,017 MB |
 
-zstd does not shrink compressed CUDA libraries much, so each package should land near its wheel size. The real
-package sizes are not measured yet. The workflow measures each file and fails, naming it, when one is over the
-limit.
+The largest file in 0.1.3, the `qix-runtime-cu12-libs` `.rpm`, is 1,415 MB, under the 2,147 MB limit. The workflow
+measures each file and fails, naming it, when one is over the limit.
 
 ## A signed apt and dnf repository
 

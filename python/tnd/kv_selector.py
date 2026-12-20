@@ -62,6 +62,12 @@ __all__ = [
     "DEFAULT_MIN_CLIFF_MS",
     "DEFAULT_PARETO_EPS",
     "DEFAULT_WORTH_SAFETY_MARGIN",
+    "DEFAULT_READER_RTOL",
+    "DEFAULT_READER_ATOL",
+    "REDUCTION_READER_RTOL",
+    "REDUCTION_READER_ATOL",
+    "ReaderAccuracyError",
+    "check_reader_accuracy",
     "analytical_select_enabled",
     "PhaseTiming",
     "RooflineResult",
@@ -98,8 +104,21 @@ DEFAULT_PARETO_EPS: float = 0.01
 #: Safety multiplier on eager peak transient bytes for chunk-graph deferral.
 DEFAULT_WORTH_SAFETY_MARGIN: float = 1.15
 
-#: Disk cache schema version; bump if verdict serialization changes.
-_CACHE_SCHEMA_VERSION = 1
+#: Default relative and absolute tolerances for exact-unpack/gather reader probes
+#: (UNMEASURED on GPU; provisional elementwise parity bound pending hardware measurement).
+DEFAULT_READER_RTOL: float = 1e-2
+DEFAULT_READER_ATOL: float = 1e-2
+
+#: Relative and absolute tolerances for reduction/attention/scoring reader probes
+#: (``index_score_gathered``, ``sparse_attn_2src``, ``decode_fp8_page``), where bf16
+#: tensor-core accumulation order and FP8/MXFP4 dequantization rounding accumulate
+#: across the head dimension (UNMEASURED on GPU; provisional bound pending hardware
+#: measurement).
+REDUCTION_READER_RTOL: float = 2e-2
+REDUCTION_READER_ATOL: float = 2e-2
+
+#: Disk cache schema version; bumped to 2 when reader accuracy verification was added.
+_CACHE_SCHEMA_VERSION = 2
 
 #: ``(read path, format) -> probe_fn(lane, device, *, block_size=128) -> Sequence[PhaseTiming]``.
 _PHASE_PROBES: dict[tuple[str, str], Callable] = {}
@@ -115,9 +134,59 @@ def analytical_select_enabled(env: Mapping[str, str] | None = None) -> bool:
     return raw not in ("0", "off", "false", "no")
 
 
+class ReaderAccuracyError(RuntimeError):
+    """Raised when a compact KV reader output diverges from the native reader."""
+
+
+def check_reader_accuracy(
+    compact_out: torch.Tensor,
+    native_out: torch.Tensor,
+    *,
+    phase: str,
+    kernel_name: str,
+    rtol: float = DEFAULT_READER_RTOL,
+    atol: float = DEFAULT_READER_ATOL,
+) -> float:
+    """Verify compact-vs-native reader outputs agree on identical grid-aligned inputs.
+
+    Returns the maximum absolute difference as a finite float. Raises
+    ``ReaderAccuracyError`` (converted by ``evaluate_lane_format`` into a
+    fail-closed ``mode="accuracy"`` rejection) on shape mismatch, non-finite
+    values, or elementwise error exceeding ``atol + rtol * |native_out|``.
+    """
+    if compact_out.shape != native_out.shape:
+        raise ReaderAccuracyError(
+            f"phase {phase} ({kernel_name}): output shape {tuple(compact_out.shape)} "
+            f"does not match native {tuple(native_out.shape)}"
+        )
+    c = compact_out.float()
+    n = native_out.float()
+    if not bool(torch.isfinite(n).all()):
+        raise ReaderAccuracyError(
+            f"phase {phase} ({kernel_name}): native reference output contains non-finite values"
+        )
+    if not bool(torch.isfinite(c).all()):
+        raise ReaderAccuracyError(
+            f"phase {phase} ({kernel_name}): compact reader output contains non-finite values"
+        )
+    diff = (c - n).abs()
+    max_abs = float(diff.max().item()) if diff.numel() else 0.0
+    limit = float(atol) + float(rtol) * n.abs()
+    bad = diff > limit
+    if bool(bad.any()):
+        n_bad = int(bad.sum().item())
+        worst_rel = float((diff / n.abs().clamp(min=1e-6)).max().item())
+        raise ReaderAccuracyError(
+            f"phase {phase} ({kernel_name}): compact reader diverges from native "
+            f"(max_abs={max_abs:.4g}, max_rel={worst_rel:.4g}, "
+            f"{n_bad}/{diff.numel()} elements exceed atol={atol:g}, rtol={rtol:g})"
+        )
+    return max_abs
+
+
 @dataclass(frozen=True)
 class PhaseTiming:
-    """Measured latency of one execution phase for compact vs native storage."""
+    """Measured latency and numerical check of one execution phase for compact vs native storage."""
     phase: str
     format: str
     kernel_name: str
@@ -125,6 +194,8 @@ class PhaseTiming:
     compact_ms: float
     native_kernel: str = "native"
     weight: float = 1.0
+    max_abs_err: float | None = None
+    accuracy_ok: bool = True
 
     def __post_init__(self):
         if self.phase not in PHASES:
@@ -139,6 +210,11 @@ class PhaseTiming:
             )
         if not math.isfinite(self.weight) or self.weight < 0.0:
             raise ValueError(f"phase weight must be finite and non-negative, got {self.weight}")
+        if self.max_abs_err is not None:
+            if not math.isfinite(self.max_abs_err) or self.max_abs_err < 0.0:
+                raise ValueError(
+                    f"max_abs_err must be finite and non-negative, got {self.max_abs_err}"
+                )
 
     @property
     def delta_ms(self) -> float:
@@ -159,10 +235,13 @@ class PhaseTiming:
             "compact_ms": float(self.compact_ms),
             "native_kernel": self.native_kernel,
             "weight": float(self.weight),
+            "max_abs_err": None if self.max_abs_err is None else float(self.max_abs_err),
+            "accuracy_ok": bool(self.accuracy_ok),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PhaseTiming":
+        raw_err = data.get("max_abs_err")
         return cls(
             phase=str(data["phase"]),
             format=str(data["format"]),
@@ -171,6 +250,8 @@ class PhaseTiming:
             compact_ms=float(data["compact_ms"]),
             native_kernel=str(data.get("native_kernel", "native")),
             weight=float(data.get("weight", 1.0)),
+            max_abs_err=None if raw_err is None else float(raw_err),
+            accuracy_ok=bool(data.get("accuracy_ok", True)),
         )
 
 
@@ -219,7 +300,10 @@ class AnalyticalVerdict:
             f"step delta {self.step_delta_ms:+.3f} ms ({self.step_delta_pct * 100.0:+.2f}%)"
         )
         if self.cliff_phase:
-            msg += f", cliff in {self.cliff_phase} ({self.culprit})"
+            if self.mode == "accuracy":
+                msg += f", accuracy mismatch in {self.cliff_phase} ({self.culprit})"
+            else:
+                msg += f", cliff in {self.cliff_phase} ({self.culprit})"
         elif self.culprit:
             msg += f", culprit {self.culprit}"
         if self.reason:
@@ -845,6 +929,24 @@ def evaluate_lane_format(
             assert fn is not None
             try:
                 pts = _invoke_probe(fn, lane, device, block_size, env=env)
+            except ReaderAccuracyError as exc:
+                verdict = AnalyticalVerdict(
+                    lane=lane.name,
+                    format=fmt,
+                    accept=False,
+                    mode="accuracy",
+                    bytes_before=bytes_before,
+                    bytes_after=bytes_after,
+                    step_delta_ms=0.0,
+                    step_delta_pct=0.0,
+                    cliff_phase=None,
+                    culprit=path,
+                    reason=str(exc),
+                )
+                if use_cache and timings is None:
+                    _VERDICT_CACHE[mem_key] = verdict
+                    _store_disk_verdict(disk_root, disk_key, verdict)
+                return verdict
             except Exception as exc:  # noqa: BLE001 -- probe error falls back safely
                 return AnalyticalVerdict(
                     lane=lane.name,
@@ -901,12 +1003,39 @@ def evaluate_lane_format(
     else:
         step_delta_pct = float("inf")
 
-    # Gate 2: fallback cliff detector
+    # Gate 1b: reader numerical accuracy (always fail closed to native before timing gates)
+    inaccurate = [t for t in measured if not t.accuracy_ok]
     cliffs = [
         t for t in measured
         if t.ratio > cliff_ratio and t.delta_ms > min_cliff_ms
     ]
-    if cliffs:
+    if inaccurate:
+        worst = max(inaccurate, key=lambda t: (t.max_abs_err or 0.0))
+        err_str = (
+            f"max_abs={worst.max_abs_err:.4g}"
+            if worst.max_abs_err is not None else "failed tolerance"
+        )
+        culprit = f"{worst.kernel_name} vs {worst.native_kernel} ({err_str})"
+        verdict = AnalyticalVerdict(
+            lane=lane.name,
+            format=fmt,
+            accept=False,
+            mode="accuracy",
+            bytes_before=bytes_before,
+            bytes_after=bytes_after,
+            step_delta_ms=step_delta_ms,
+            step_delta_pct=step_delta_pct,
+            cliff_phase=worst.phase,
+            culprit=culprit,
+            reason=(
+                f"reader accuracy check failed in phase {worst.phase}: "
+                f"{worst.kernel_name} vs {worst.native_kernel} ({err_str})"
+            ),
+            timings=measured,
+            needed_speedup_ms=0.0,
+        )
+    # Gate 2: fallback cliff detector
+    elif cliffs:
         worst = max(cliffs, key=lambda t: (t.delta_ms, t.ratio))
         culprit = (
             f"{worst.kernel_name} vs {worst.native_kernel} "
@@ -1128,18 +1257,91 @@ def _cuda_median_ms(
     return samples[len(samples) // 2]
 
 
+def _make_mxfp4_probe_tables(
+    name: str,
+    n_blocks: int,
+    epb: int,
+    width: int,
+    dtype: torch.dtype,
+    device,
+    *,
+    tile_blocks: int = 8,
+):
+    """Build matched, finite, round-trip-packed MXFP4 and native probe tables.
+
+    Packs a small finite tile through ``Mxfp4Lane.store``, unpacks it to form
+    the exact grid-aligned native counterpart, and tiles both to ``n_blocks``
+    so cold-L2 HBM timing and compact-vs-native accuracy read identical values
+    with zero random NaN/Inf bytes."""
+    from tnd.kv_storage import Mxfp4Lane
+
+    tb = max(1, min(int(n_blocks), int(tile_blocks)))
+    tile_entries = tb * epb
+    raw = torch.randn((tile_entries, width), device=device, dtype=dtype) * 0.5
+    b_ids = torch.arange(tb, device=device, dtype=torch.long).repeat_interleave(epb)
+    e_ids = torch.arange(epb, device=device, dtype=torch.long).repeat(tb)
+    tile_lane = Mxfp4Lane(name, 1, tb, epb, width, dtype=dtype, device=device)
+    tile_lane.store(0, b_ids, e_ids, raw, check=False)
+    native_tile = tile_lane.load(0, b_ids, e_ids).reshape(tb, epb, width)
+    reps = (int(n_blocks) + tb - 1) // tb
+    packed = Mxfp4Lane(name, 1, int(n_blocks), epb, width, dtype=dtype, device=device)
+    packed.data[0].copy_(tile_lane.data[0].repeat(reps, 1)[: int(n_blocks)])
+    native_flat = native_tile.repeat(reps, 1, 1)[: int(n_blocks)].reshape(
+        int(n_blocks) * epb, width
+    ).contiguous()
+    return native_flat, packed
+
+
+def _make_fp8_page_probe_tables(
+    name: str,
+    n_blocks: int,
+    epb: int,
+    width: int,
+    rope: int,
+    dtype: torch.dtype,
+    device,
+    *,
+    tile_blocks: int = 8,
+):
+    """Build matched, finite, round-trip-packed FP8-page and native probe tables.
+
+    Avoids raw random bytes (which inject FP8 NaNs ``0x7F``/``0xFF`` and
+    non-finite scales) and ensures compact and native tables carry identical
+    mathematical values for accuracy verification."""
+    from tnd.kv_storage import Fp8PageLane
+
+    tb = max(1, min(int(n_blocks), int(tile_blocks)))
+    tile_entries = tb * epb
+    raw = torch.randn((tile_entries, width), device=device, dtype=dtype) * 0.5
+    b_ids = torch.arange(tb, device=device, dtype=torch.long).repeat_interleave(epb)
+    e_ids = torch.arange(epb, device=device, dtype=torch.long).repeat(tb)
+    tile_lane = Fp8PageLane(
+        name, 1, tb, epb, width, rope=rope, dtype=dtype, rope_dtype=dtype, device=device,
+    )
+    tile_lane.store(0, b_ids, e_ids, raw, check=False)
+    native_tile = tile_lane.load(0, b_ids, e_ids).reshape(tb, epb, width)
+    reps = (int(n_blocks) + tb - 1) // tb
+    packed = Fp8PageLane(
+        name, 1, int(n_blocks), epb, width, rope=rope, dtype=dtype, rope_dtype=dtype, device=device,
+    )
+    packed.data[0].copy_(tile_lane.data[0].repeat(reps, 1)[: int(n_blocks)])
+    native_flat = native_tile.repeat(reps, 1, 1)[: int(n_blocks)].reshape(
+        int(n_blocks) * epb, width
+    ).contiguous()
+    return native_flat, packed
+
+
 def _probe_index_score_mxfp4(
     lane: LaneSpec,
     device,
     *,
     block_size: int = 128,
 ) -> tuple[PhaseTiming, ...]:
-    """Micro-timing probe comparing native vs MXFP4 gathered index scoring on cold-L2 HBM."""
+    """Micro-timing and accuracy probe comparing native vs MXFP4 gathered index scoring."""
     dev = _cuda_ready(device)
     if dev is None:
         return ()
     from tnd.kernels import v4_index_score as vis
-    from tnd.kv_storage import Mxfp4Lane
 
     if not getattr(vis, "_HAS_TRITON", False):
         return ()
@@ -1156,14 +1358,21 @@ def _probe_index_score_mxfp4(
 
     with torch.cuda.device(dev), torch.inference_mode():
         l2_flush = _l2_flush_buffer(dev)
-        q = torch.randn((batch, heads, width), device=dev, dtype=dtype)
+        q = torch.randn((batch, heads, width), device=dev, dtype=dtype) * 0.5
         hw = torch.ones((batch, heads), device=dev, dtype=torch.float32)
         ids = torch.randint(0, n_entries, (batch, kc), device=dev, dtype=torch.int64)
-        native_flat = torch.randn((n_entries, width), device=dev, dtype=dtype)
-        packed = Mxfp4Lane(lane.name, 1, n_blocks, epb, width, dtype=dtype, device=dev)
-        packed.data[0].random_(0, 254)
+        native_flat, packed = _make_mxfp4_probe_tables(
+            lane.name, n_blocks, epb, width, dtype, dev,
+        )
 
         handle = vis.Mx4Pages(packed.data[0], epb, width)
+        nat_out = vis.index_score_gathered(q, native_flat, ids, hw)
+        cmp_out = vis.index_score_gathered(q, handle, ids, hw)
+        max_err = check_reader_accuracy(
+            cmp_out, nat_out, phase="decode", kernel_name="index_score_gathered_mxfp4",
+            rtol=REDUCTION_READER_RTOL, atol=REDUCTION_READER_ATOL,
+        )
+        del nat_out, cmp_out
         native_ms = _cuda_median_ms(
             lambda: vis.index_score_gathered(q, native_flat, ids, hw),
             device=dev, l2_flush=l2_flush,
@@ -1182,6 +1391,8 @@ def _probe_index_score_mxfp4(
             native_ms=native_ms,
             compact_ms=compact_ms,
             native_kernel="index_score_gathered_native",
+            max_abs_err=max_err,
+            accuracy_ok=True,
         ),
     )
 
@@ -1192,12 +1403,11 @@ def _probe_index_gather_mxfp4(
     *,
     block_size: int = 128,
 ) -> tuple[PhaseTiming, ...]:
-    """Micro-timing probe comparing native indexing vs MXFP4 ``mx4_gather`` on cold-L2 HBM."""
+    """Micro-timing and accuracy probe comparing native indexing vs MXFP4 ``mx4_gather``."""
     dev = _cuda_ready(device)
     if dev is None:
         return ()
     from tnd.kernels import v4_index_score as vis
-    from tnd.kv_storage import Mxfp4Lane
 
     if not getattr(vis, "_HAS_TRITON", False):
         return ()
@@ -1215,10 +1425,17 @@ def _probe_index_gather_mxfp4(
     with torch.cuda.device(dev), torch.inference_mode():
         l2_flush = _l2_flush_buffer(dev)
         ids = torch.randint(0, n_entries, (n_read,), device=dev, dtype=torch.int64)
-        native_flat = torch.randn((n_entries, width), device=dev, dtype=dtype)
-        packed = Mxfp4Lane(lane.name, 1, n_blocks, epb, width, dtype=dtype, device=dev)
-        packed.data[0].random_(0, 254)
+        native_flat, packed = _make_mxfp4_probe_tables(
+            lane.name, n_blocks, epb, width, dtype, dev,
+        )
 
+        nat_out = native_flat[ids]
+        cmp_out = vis.mx4_gather(packed.data[0], ids, epb, width)
+        max_err = check_reader_accuracy(
+            cmp_out, nat_out, phase="prefill", kernel_name="mx4_gather",
+            rtol=DEFAULT_READER_RTOL, atol=DEFAULT_READER_ATOL,
+        )
+        del nat_out, cmp_out
         native_ms = _cuda_median_ms(
             lambda: native_flat[ids], device=dev, l2_flush=l2_flush,
         )
@@ -1236,6 +1453,8 @@ def _probe_index_gather_mxfp4(
             native_ms=native_ms,
             compact_ms=compact_ms,
             native_kernel="native_index_gather",
+            max_abs_err=max_err,
+            accuracy_ok=True,
         ),
     )
 
@@ -1255,20 +1474,18 @@ def _probe_sparse_attn_page_fp8(
     block_size: int = 128,
     env: Mapping[str, str] | None = None,
 ) -> tuple[PhaseTiming, ...]:
-    """Micro-timing probe comparing native vs FP8-page decode & ragged attention on CUDA.
+    """Micro-timing and accuracy probe comparing native vs FP8-page decode & ragged attention.
 
     On SM100/SM103 with FlashInfer sparse MLA decode available, compares the active
     decode winner (``min(sparse_attn_2src, fi_decode)`` for native vs
     ``min(sparse_attn_2src_fp8_page, decode_fp8_page)`` when ``TND_V4_FI_DECODE_FP8_PAGE!=0``)
-    so the fallback cliff detector catches any native-FlashInfer vs Triton-only cliff
-    and evaluates the selected-entry FP8-page FlashInfer bridge head-to-head.
+    and verifies compact-vs-native numerical agreement before timing.
     """
     dev = _cuda_ready(device)
     if dev is None:
         return ()
     from tnd.kernels import v4_fi_sparse_decode as fi_dec
     from tnd.kernels import v4_sparse_attn_split as vsas
-    from tnd.kv_storage import Fp8PageLane
 
     if not getattr(vsas, "HAVE_TRITON", False):
         return ()
@@ -1291,18 +1508,27 @@ def _probe_sparse_attn_page_fp8(
 
     with torch.cuda.device(dev), torch.inference_mode():
         l2_flush = _l2_flush_buffer(dev)
-        tab1 = torch.randn((4096, width), device=dev, dtype=dtype)
-        tab2_native = torch.randn((n_entries, width), device=dev, dtype=dtype)
-        packed = Fp8PageLane(lane.name, 1, n_blocks, epb, width, rope=rope, dtype=dtype, device=dev)
-        packed.data[0].random_(0, 240)
+        tab1 = torch.randn((4096, width), device=dev, dtype=dtype) * 0.5
+        tab2_native, packed = _make_fp8_page_probe_tables(
+            lane.name, n_blocks, epb, width, rope, dtype, dev,
+        )
         sink = torch.zeros((heads,), device=dev, dtype=torch.float32)
 
         def _measure_phase(phase: str, rows: int) -> PhaseTiming:
-            q = torch.randn((rows, heads, width), device=dev, dtype=dtype)
+            q = torch.randn((rows, heads, width), device=dev, dtype=dtype) * 0.5
             idx1 = torch.randint(0, tab1.shape[0], (rows, k_win), device=dev, dtype=torch.int64)
             idx2 = torch.randint(0, n_entries, (rows, k_ent), device=dev, dtype=torch.int64)
             nat_kernel = "sparse_attn_2src_native"
             cmp_kernel = "sparse_attn_2src_fp8_page"
+            nat_out = vsas.sparse_attn_2src(q, tab1, idx1, tab2_native, idx2, sink, scale)
+            cmp_out = vsas.sparse_attn_2src(
+                q, tab1, idx1, packed.data[0], idx2, sink, scale, t2_page=epb, page_rope=rope,
+            )
+            max_err = check_reader_accuracy(
+                cmp_out, nat_out, phase=phase, kernel_name=cmp_kernel,
+                rtol=REDUCTION_READER_RTOL, atol=REDUCTION_READER_ATOL,
+            )
+            del nat_out, cmp_out
             nat_ms = _cuda_median_ms(
                 lambda: vsas.sparse_attn_2src(q, tab1, idx1, tab2_native, idx2, sink, scale),
                 device=dev, l2_flush=l2_flush,
@@ -1318,6 +1544,9 @@ def _probe_sparse_attn_page_fp8(
                 if fi_dec.supported(q4, None, k_win):
                     w32 = idx1.int()
                     e32 = idx2.int()
+                    fi_nat_out = fi_dec.decode(
+                        q4, tab1, tab2_native, fi_dec.index_table(w32, e32), sink, scale,
+                    )
                     fi_nat_ms = _cuda_median_ms(
                         lambda: fi_dec.decode(
                             q4, tab1, tab2_native, fi_dec.index_table(w32, e32), sink, scale
@@ -1330,6 +1559,16 @@ def _probe_sparse_attn_page_fp8(
                     if fi_page_allowed:
                         scratch = torch.empty((rows * k_ent, 1, width), dtype=dtype, device=dev)
                         try:
+                            fi_cmp_out = fi_dec.decode_fp8_page(
+                                q4, tab1, packed.data[0], w32, e32, epb, rope,
+                                sink, scale, scratch=scratch,
+                            )
+                            fi_err = check_reader_accuracy(
+                                fi_cmp_out, fi_nat_out, phase=phase,
+                                kernel_name="fi_sparse_decode_fp8_page",
+                                rtol=REDUCTION_READER_RTOL, atol=REDUCTION_READER_ATOL,
+                            )
+                            del fi_cmp_out
                             fi_cmp_ms = _cuda_median_ms(
                                 lambda: fi_dec.decode_fp8_page(
                                     q4, tab1, packed.data[0], w32, e32, epb, rope,
@@ -1342,6 +1581,8 @@ def _probe_sparse_attn_page_fp8(
                         if fi_cmp_ms < cmp_ms:
                             cmp_ms = fi_cmp_ms
                             cmp_kernel = "fi_sparse_decode_fp8_page"
+                            max_err = fi_err
+                    del fi_nat_out
             return PhaseTiming(
                 phase=phase,
                 format=FP8_PAGE,
@@ -1349,6 +1590,8 @@ def _probe_sparse_attn_page_fp8(
                 native_ms=nat_ms,
                 compact_ms=cmp_ms,
                 native_kernel=nat_kernel,
+                max_abs_err=max_err,
+                accuracy_ok=True,
             )
 
         out = (
@@ -1368,12 +1611,11 @@ def _probe_entries_gather_fp8(
     *,
     block_size: int = 128,
 ) -> tuple[PhaseTiming, ...]:
-    """Micro-timing probe comparing native vs FP8-page ``gather_workspace`` on CUDA."""
+    """Micro-timing and accuracy probe comparing native vs FP8-page ``gather_workspace``."""
     dev = _cuda_ready(device)
     if dev is None:
         return ()
     from tnd.kernels import v4_flashmla_prefill as vfmp
-    from tnd.kv_storage import Fp8PageLane
 
     if not getattr(vfmp, "HAVE_TRITON", False):
         return ()
@@ -1392,13 +1634,22 @@ def _probe_entries_gather_fp8(
 
     with torch.cuda.device(dev), torch.inference_mode():
         l2_flush = _l2_flush_buffer(dev)
-        tab1 = torch.randn((n1, width), device=dev, dtype=dtype)
+        tab1 = torch.randn((n1, width), device=dev, dtype=dtype) * 0.5
         rows1 = torch.arange(n1, device=dev, dtype=torch.int64)
-        tab2_native = torch.randn((n_entries, width), device=dev, dtype=dtype)
         rows2 = torch.randint(0, n_entries, (n2,), device=dev, dtype=torch.int64)
-        packed = Fp8PageLane(lane.name, 1, n_blocks, epb, width, rope=rope, dtype=dtype, device=dev)
-        packed.data[0].random_(0, 240)
+        tab2_native, packed = _make_fp8_page_probe_tables(
+            lane.name, n_blocks, epb, width, rope, dtype, dev,
+        )
 
+        nat_out = vfmp.gather_workspace(tab1, rows1, tab2_native, rows2, dtype=dtype)
+        cmp_out = vfmp.gather_workspace(
+            tab1, rows1, packed.data[0], rows2, dtype=dtype, t2_page=epb, page_rope=rope,
+        )
+        max_err = check_reader_accuracy(
+            cmp_out, nat_out, phase="prefill", kernel_name="gather_workspace_fp8_page",
+            rtol=DEFAULT_READER_RTOL, atol=DEFAULT_READER_ATOL,
+        )
+        del nat_out, cmp_out
         native_ms = _cuda_median_ms(
             lambda: vfmp.gather_workspace(tab1, rows1, tab2_native, rows2, dtype=dtype),
             device=dev, l2_flush=l2_flush,
@@ -1419,6 +1670,8 @@ def _probe_entries_gather_fp8(
             native_ms=native_ms,
             compact_ms=compact_ms,
             native_kernel="gather_workspace_native",
+            max_abs_err=max_err,
+            accuracy_ok=True,
         ),
     )
 

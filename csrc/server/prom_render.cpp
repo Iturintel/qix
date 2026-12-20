@@ -328,9 +328,14 @@ std::string render_engine_prometheus(const EnginePromSnapshot &e, const std::str
   sample(o, "tnd_kv_host_plane_restored_total", m, e.kv_host_plane_restored);
 
   family(o, "tnd_kv_host_plane_restore_failed_total", "counter",
-         "Window planes a prefix hit found on the host but could not restore: no GPU plane was free. "
-         "Since process start.");
+         "Window planes a prefix hit could not restore: no GPU plane was free, or (state checkpoints) the hit's "
+         "last block had a plane on neither the GPU nor the host. Since process start.");
   sample(o, "tnd_kv_host_plane_restore_failed_total", m, e.kv_host_plane_restore_failed);
+
+  family(o, "tnd_kv_host_plane_unsaved_skipped_total", "counter",
+         "State-checkpoint planes the LRU took in the same schedule that attached them, before the step wrote "
+         "their bytes: not copied to the host tier. Since process start.");
+  sample(o, "tnd_kv_host_plane_unsaved_skipped_total", m, e.kv_host_plane_unsaved_skipped);
 
   family(o, "tnd_preemptions_total", "counter",
          "Requests preempted by the step loop. Since process start.");

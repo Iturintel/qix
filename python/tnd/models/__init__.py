@@ -22,8 +22,8 @@ _MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     # interleaved 3:1 with gated full-attention layers, 256 experts plus a gated shared expert.
     # The text tower; the multimodal wrapper below unwraps to it
     #.
-    "Qwen3_5MoeForCausalLM": ("tnd.models.qwen3_5_moe", "TndQwen3_5MoeForCausalLM"),
-    "Qwen3_5MoeForConditionalGeneration": ("tnd.models.qwen3_5_moe", "TndQwen3_5MoeForCausalLM"),
+    "Qwen3_5MoeForCausalLM": ("tnd.models.qwen3_x_moe", "TndQwen3XMoeForCausalLM"),
+    "Qwen3_5MoeForConditionalGeneration": ("tnd.models.qwen3_x_moe", "TndQwen3XMoeForCausalLM"),
     # DeepSeek-V2 / V2-Lite / V3 / R1 — Multi-head Latent Attention (MLA).
     "DeepseekV2ForCausalLM": ("tnd.models.deepseek", "TndDeepseekV2ForCausalLM"),
     "DeepseekV3ForCausalLM": ("tnd.models.deepseek", "TndDeepseekV2ForCausalLM"),
@@ -85,7 +85,7 @@ _WRAPPER_ARCHITECTURES: dict[str, tuple[str, str]] = {
     # Qwen3.5/3.6-MoE: text tower under `model.language_model.`, vision tower and MTP layer
     # dropped with a count.
     "Qwen3_5MoeForConditionalGeneration": (
-        "tnd.models.qwen3_5_moe", "unwrap_text_config",
+        "tnd.models.qwen3_x_moe", "unwrap_text_config",
     ),
 }
 
@@ -149,6 +149,10 @@ def get_model_class(architecture: str) -> type[nn.Module]:
     # (tnd/nvrtc_toolchain.py). A log line only; it refuses nothing.
     from tnd import nvrtc_toolchain
     nvrtc_toolchain.report()
+    # One line: the CUDA runtime, cuBLASLt and driver this process runs on, and the
+    # nvcc that built the core library (tnd/cuda_runtime_report.py). Refuses nothing.
+    from tnd import cuda_runtime_report
+    cuda_runtime_report.report()
     if architecture in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"):
         from tnd import flashinfer_toolchain
         # V4's default route loads FlashInfer modules. With no nvcc, refuse a start
@@ -161,6 +165,9 @@ def get_model_class(architecture: str) -> type[nn.Module]:
         flashinfer_toolchain.report()
     if architecture in TRITON_REQUIRED_ARCHITECTURES:
         triton_toolchain.require_for(architecture)
+    # Every model samples with Triton kernels (tnd/kernels/argmax_rows.py): refuse when the host
+    # cannot build Triton's C launcher, instead of dying on the first request.
+    triton_toolchain.require_launcher()
     # A refusing entry resolves to a class that raises with the details; that is
     # the point of registering it, so do not short-circuit here.
     module_path, class_name = _MODEL_REGISTRY[architecture]

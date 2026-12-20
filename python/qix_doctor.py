@@ -9,18 +9,26 @@ The checks:
   OS and CPU        Linux on x86_64
   glibc             2.28 or newer (the wheel's tag is manylinux_2_28)
   engine modules    tnd._paged_core loads in this Python
-  NVIDIA driver     present, and new enough for the CUDA series in abi.json
-  GPUs              every GPU's compute capability is one qix has kernels for
+  NVIDIA driver     present, and new enough for the CUDA series in abi.json (WARN between the CUDA
+                    minor-version compatibility floor, 525.60.13 for 12.x, and the series' own floor;
+                    a Blackwell GPU needs the CUDA 12.8 driver, 570, either way)
+  GPUs              every GPU runs this build's kernels and is compute capability 8.0 or newer
+                    (WARN for a covered card no qix run is recorded on, e.g. 8.6)
   Python            3.10 or newer
   torch             exactly the release abi.json names
-  FlashInfer        installed, at least the wheel's floor (WARN at 0.7 or later: not supported yet)
+  FlashInfer        installed, at least the wheel's floor (WARN at 0.7 or later: not supported yet;
+                    WARN with no flashinfer-jit-cache, no flashinfer-cubin and no nvcc)
   nvcc              found (WARN only: FlashInfer may compile a kernel at first start)
   FlashInfer kernels  FAIL when the server would refuse to start: no prebuilt kernels and no nvcc
                     (asks tnd.flashinfer_toolchain.startup_check; skipped when this build has none)
   NVRTC             torch's run-time compiler can target every GPU (WARN only: asks tnd.nvrtc_toolchain.check;
                     `--fix` installs nvidia-cuda-nvrtc-cu12>=12.9 with --no-deps and checks again;
                     the NVRTC 12.8 that torch 2.8.0 installs does not know the B300; skipped with no GPU)
-  C toolchain       a C compiler and Python.h (WARN only: Triton builds its launcher with them)
+  C toolchain       a C compiler (CC, gcc or clang) and Python.h. FAIL without them: Triton builds its launcher
+                    with them, the server refuses to start (tnd.triton_toolchain.require_launcher)
+  C++ compiler      the compilers FlashInfer 0.6.17 runs to build a kernel at first start preprocess C++: nvcc's
+                    host compiler (CC when set, else NVCC_CCBIN, else gcc) and CXX (else c++). WARN only;
+                    a gcc without cc1plus, as on a host without g++, does not count
   /dev/shm          1 GiB or more when there is more than one GPU
   disk              free space where the weights go (HF_HUB_CACHE, else HF_HOME/hub) and under QIX_CACHE_DIR
   model             with --model: the checkpoint's size against total GPU memory
@@ -47,6 +55,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -54,20 +63,45 @@ import sysconfig
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
+# qix serves on NVIDIA GPUs only; there is no CPU fallback (operator decision, small-GPU audit 2026-12-16).
+CPU_ONLY = "CPU-only hosts are not supported: qix needs an NVIDIA GPU"
 GIB = 1 << 30
 
 # Compute capabilities the engine has kernels for: A100, L40S, H100/H200, B200, B300, and since
 # the RTX 50-series / RTX PRO 6000 Blackwell (12.0). This says which GPUs qix can have code
 # for; whether THIS build has it is `build_covers` on abi.json's cuda_archs, so a build without 120
 # still fails a 12.0 card, with a rebuild fix rather than "qix has no kernels for it".
+#
+# SUPPORTED_CAPS is the MEASURED list: a card on it passes. A card off it passes the GPUs check with a
+# WARN when the build's own code runs on it (`build_covers`; e.g. 8.6 runs the sm_80 SASS, the same rule
+# scripts/deb/tnd-abi-activate applies), because no engine run on it is recorded (audit BLD-1).
 SUPPORTED_CAPS: Tuple[Tuple[int, int], ...] = ((8, 0), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0))
-SUPPORTED_NAMES = ("A100, L40S, H100, H200, B200, B300 or an RTX 50-series / RTX PRO 6000 Blackwell "
+# The same list as an architecture list, for `build_covers` when this install has no abi.json.
+SUPPORTED_ARCHS = ";".join(f"{a}{b}" for a, b in SUPPORTED_CAPS)
+# The oldest major qix runs on: the lowest measured one (8.0, A100). Below it there is no bf16
+# tensor-core MMA (PTX `mma.sync ... .bf16` needs sm_80), so a 7.x card is refused outright.
+MIN_MAJOR = min(SUPPORTED_CAPS)[0]
+SUPPORTED_NAMES = ("A100, L4, L40S, H100, H200, B200, B300 or an RTX 50-series / RTX PRO 6000 Blackwell "
                    "(compute capability 8.0, 8.9, 9.0, 10.0, 10.3 or 12.0)")
-# Well-known GPUs below the supported set, named in the refusal so the reader recognises theirs.
-OLD_GPU_HINTS = {(7, 0): "V100", (7, 5): "T4 or RTX 20xx", (8, 6): "A10, A40 or RTX 30xx", (6, 0): "P100"}
+# Well-known GPUs off the measured list, named in a refusal or warning so the reader recognises theirs.
+GPU_CLASS_HINTS = {(6, 0): "P100", (7, 0): "V100", (7, 5): "T4 or RTX 20xx",
+                   (8, 6): "A10, A40, RTX A6000 or RTX 30xx", (12, 1): "DGX Spark GB10"}
 
-# The oldest driver branch for each CUDA series (NVIDIA's CUDA release notes, table 3).
+# The oldest driver branch for each CUDA series (NVIDIA's CUDA release notes, table 3). Below it the
+# toolkit is not fully supported; the build may still run under minor-version compatibility (below).
 DRIVER_FLOOR = {"12.4": 550, "12.5": 555, "12.6": 560, "12.8": 570, "12.9": 575, "13.0": 580}
+# The oldest driver that runs any build of a CUDA major series under CUDA minor-version compatibility
+# (NVIDIA's CUDA Toolkit release notes, table 2 "CUDA Toolkit and Minimum Required Driver Version for
+# CUDA Minor Version Compatibility": CUDA 12.x >= 525.60.13, CUDA 13.x >= 580; also the 525 cited in
+# scripts/bench-node.sh for cu129 builds on a 12.x driver). Between it and DRIVER_FLOOR the doctor
+# WARNs: TND on a 535 or 550 driver is UNMEASURED (audit BLD-4; to measure: one A100 or L4 run on R535
+# or R550 covering prefill, decode and the FlashInfer JIT path).
+MINOR_COMPAT_FLOOR = {12: (525, 60, 13), 13: (580,)}
+# GPUs whose architecture first appears in a CUDA series: the driver must be at least that series'
+# floor, compatibility or not. Keyed by the full compute capability, since a minor can be newer than
+# its major: sm_100 and sm_120 are new in CUDA 12.8 (B200, RTX 50-series: R570), sm_103 and sm_121
+# in CUDA 12.9 (B300, DGX Spark GB10: R575) (CUDA release notes; README.md "CUDA >= 12.9" for sm_103).
+ARCH_FIRST_CUDA = {(10, 0): "12.8", (10, 3): "12.9", (12, 0): "12.8", (12, 1): "12.9"}
 # The published wheel's series: assumed when this install has no abi.json.
 DEFAULT_CUDA = "12.8"
 
@@ -88,6 +122,9 @@ FLASHINFER_UNSUPPORTED = "0.7"
 FLASHINFER_INSTALL = (f'pip install "flashinfer-python>={FLASHINFER_FLOOR},<{FLASHINFER_CEILING}" '
                       f"(FlashInfer {FLASHINFER_UNSUPPORTED} is not supported yet)")
 FLASHINFER_DISTS = ("flashinfer-python", "flashinfer")
+# FlashInfer's prebuilt kernels: the compiled ops (flashinfer-jit-cache, FlashInfer's own index only) and
+# the trtllm-gen cubins (flashinfer-cubin, PyPI). With neither and no nvcc, every op it lacks cannot load.
+FLASHINFER_PREBUILT_DISTS = ("flashinfer-jit-cache", "flashinfer-cubin")
 SHM_FLOOR = GIB
 DISK_FAIL = 5 * GIB
 DISK_WARN = 50 * GIB
@@ -129,6 +166,8 @@ class Facts:
     nvrtc: Optional[List[dict]] = None
     cc: Optional[str] = "cc"             # the C compiler Triton would use; None: none found
     python_h: bool = True                # Python.h is present for this Python
+    # The compilers FlashInfer's JIT runs, as (role, command) pairs, that do not preprocess C++; empty: all do
+    cxx_missing: List[Tuple[str, str]] = dataclasses.field(default_factory=list)
     shm_bytes: Optional[int] = None
     # (label, path, free bytes or None when it cannot be read)
     disks: List[Tuple[str, str, Optional[int]]] = dataclasses.field(default_factory=list)
@@ -175,6 +214,15 @@ def driver_floor(cuda: str) -> Optional[int]:
         if v > known[-1][0]:
             return known[-1][1]
     return None
+
+
+def arch_first_cuda(cap: Tuple[int, int]) -> Optional[str]:
+    """The CUDA series that first knows this GPU's architecture, or None for an older architecture.
+    An unlisted minor of a listed major takes the newest series among that major's lower minors."""
+    if cap in ARCH_FIRST_CUDA:
+        return ARCH_FIRST_CUDA[cap]
+    lower = [(version_tuple(s), s) for c, s in ARCH_FIRST_CUDA.items() if c[0] == cap[0] and c[1] <= cap[1]]
+    return max(lower)[1] if lower else None
 
 
 def arch_codes(cuda_archs: str) -> List[Tuple[int, str]]:
@@ -275,7 +323,7 @@ def _no_gpu_check(f: Facts, name: str) -> Check:
     if f.in_container:
         return Check(name, FAIL, f"no NVIDIA GPU is visible in this container{why}",
                      "start the container with `--gpus all` (Docker with the NVIDIA Container Toolkit)")
-    return Check(name, FAIL, f"no NVIDIA driver or GPU found{why}",
+    return Check(name, FAIL, f"no NVIDIA driver or GPU found{why}; {CPU_ONLY}",
                  "install the NVIDIA driver, then check with `nvidia-smi`")
 
 
@@ -297,9 +345,25 @@ def check_driver(f: Facts) -> Check:
     if need is None:
         return Check(name, WARN, f"driver {f.driver_version}; no known floor for CUDA {cuda} ({where})",
                      "if the server fails to start, update the driver to the newest production branch")
+    fix = f"install NVIDIA driver {need} or newer (e.g. `apt install nvidia-driver-{need}`), then reboot"
+    # A GPU whose architecture is newer than minor-version compatibility reaches (Blackwell: CUDA 12.8).
+    for g in f.gpus:
+        series = arch_first_cuda(g.cap)
+        arch_need = driver_floor(series) if series else None
+        if arch_need and (not have or have[0] < arch_need):
+            return Check(name, FAIL, f"driver {f.driver_version} is older than {arch_need}: {g.name} "
+                         f"(compute capability {cap_text(g.cap)}) needs a CUDA {series} driver",
+                         f"install NVIDIA driver {max(need, arch_need)} or newer "
+                         f"(e.g. `apt install nvidia-driver-{max(need, arch_need)}`), then reboot")
     if not have or have[0] < need:
-        return Check(name, FAIL, f"driver {f.driver_version} is older than {need}, the floor for CUDA {cuda} ({where})",
-                     f"install NVIDIA driver {need} or newer (e.g. `apt install nvidia-driver-{need}`), then reboot")
+        compat = MINOR_COMPAT_FLOOR.get(version_tuple(cuda)[0]) if version_tuple(cuda) else None
+        if have and compat and have >= compat:
+            return Check(name, WARN, f"driver {f.driver_version} is older than {need}, the floor for CUDA {cuda} "
+                         f"({where}); it runs CUDA {cuda} through minor-version compatibility "
+                         f"({'.'.join(map(str, compat))} or newer), which is not measured with qix", fix)
+        floor = ".".join(map(str, compat)) if compat else str(need)
+        return Check(name, FAIL, f"driver {f.driver_version} is older than {floor}, the oldest driver that runs "
+                     f"CUDA {cuda} ({where})", fix)
     # No floor from `cuda_build` (the nvcc that compiled the kernels): under CUDA minor-version
     # compatibility a 12.9-compiled cubin should load on a 12.8 driver, and no driver floor for it has
     # been measured (CMakeLists.txt, `_tnd_cuda_build`). UNMEASURED until a 570 run is recorded.
@@ -310,17 +374,24 @@ def check_gpus(f: Facts) -> Check:
     name = "GPUs"
     if not f.gpus:
         return _no_gpu_check(f, name)
-    bad, uncovered, missing = [], [], []
+    bad, uncovered, missing, unmeasured = [], [], [], []
     archs = str((f.abi or {}).get("cuda_archs") or "")
     for i, g in enumerate(f.gpus):
-        if g.cap not in SUPPORTED_CAPS:
-            hint = OLD_GPU_HINTS.get(g.cap)
-            bad.append(f"GPU {i} {g.name} is compute capability {cap_text(g.cap)}"
-                       + (f" ({hint} class)" if hint else ""))
-        elif build_covers(archs, g.cap) is False:
+        hint = GPU_CLASS_HINTS.get(g.cap)
+        label = f"GPU {i} {g.name} is compute capability {cap_text(g.cap)}" + (f" ({hint} class)" if hint else "")
+        # No abi.json: judge against what qix can have code for (the measured list as an arch list).
+        covered = build_covers(archs, g.cap) if archs else build_covers(SUPPORTED_ARCHS, g.cap)
+        if g.cap[0] < MIN_MAJOR:
+            bad.append(label)
+        elif covered:
+            if g.cap not in SUPPORTED_CAPS:
+                unmeasured.append(label)
+        elif archs and build_covers(SUPPORTED_ARCHS, g.cap):
             uncovered.append(f"GPU {i} {g.name} ({cap_text(g.cap)})")
             if g.cap not in missing:
                 missing.append(g.cap)
+        else:
+            bad.append(label)
     if bad:
         return Check(name, FAIL, "; ".join(bad) + ": qix has no kernels for it",
                      "use an NVIDIA " + SUPPORTED_NAMES)
@@ -331,6 +402,11 @@ def check_gpus(f: Facts) -> Check:
         if missing == [(10, 3)]:
             fix += "; compute capability 10.3 needs a build made with CUDA 12.9 or newer"
         return Check(name, FAIL, f"this build has no code for {', '.join(uncovered)} (built for {archs})", fix)
+    if unmeasured:
+        return Check(name, WARN, "; ".join(unmeasured) + ": this build's kernels run on it "
+                     f"(built for {archs or SUPPORTED_ARCHS}), but no qix run on it is recorded",
+                     "it should serve; if a kernel fails, report it with the GPU name, or use an NVIDIA "
+                     + SUPPORTED_NAMES)
     g0 = f.gpus[0]
     if len(f.gpus) > 1 and len({(g.name, g.cap, g.memory_bytes) for g in f.gpus}) == 1:
         return Check(name, PASS, f"{len(f.gpus)} x {g0.name} ({cap_text(g0.cap)}, {fmt_bytes(g0.memory_bytes)})")
@@ -356,7 +432,8 @@ def check_torch(f: Facts) -> Check:
     if not have:
         return Check(name, FAIL, "torch is not installed", f"pip install {want} --index-url {index}")
     if "+cpu" in have:
-        return Check(name, FAIL, f"torch {have} is a CPU-only build", f"pip install --force-reinstall {want} --index-url {index}")
+        return Check(name, FAIL, f"torch {have} is a CPU-only build; {CPU_ONLY}",
+                     f"pip install --force-reinstall {want} --index-url {index}")
     if not built:
         return Check(name, WARN, f"torch {have}; no abi.json, so the torch this build needs is unknown",
                      "if `import tnd.sampler` names another torch, install that one")
@@ -501,7 +578,42 @@ def check_flashinfer(f: Facts) -> Check:
         # upgrade it, so the doctor does not pass it ( review).
         return Check(name, WARN, f"flashinfer {have} is below {got[0]}, the release qix picks for this GPU and CUDA "
                      "(tnd-setup upgrades it)", flashinfer_install(f))
+    if not f.nvcc and not any(f.packages.get(d) for d in FLASHINFER_PREBUILT_DISTS):
+        # Audit BLD-8 / RT-4: a driver-only host with the wheel's FlashInfer has nothing that can load an op.
+        # A WARN, not a FAIL: the "FlashInfer kernels" row carries the engine's own start-up verdict.
+        cmd = jit_cache_command(f, have)
+        fix = (f"`{cmd}` (`{KERNELS_FIX}` prints every line), or install a CUDA toolkit with nvcc" if cmd
+               else f"install a CUDA toolkit with nvcc ({NO_PREBUILT})")
+        return Check(name, WARN, f"flashinfer {have}, but no prebuilt kernels ({', '.join(FLASHINFER_PREBUILT_DISTS)}) "
+                     "and no nvcc: FlashInfer cannot load an attention kernel it would have to compile", fix)
     return Check(name, PASS, f"flashinfer {have}" + (f", prebuilt kernels {jit}" if jit else ""))
+
+
+# FlashInfer's index of flashinfer-jit-cache wheels for one CUDA variant: tnd.flashinfer_toolchain's
+# JIT_CACHE_LINKS, repeated for an install without that file (tests/test_doctor.py keeps the two equal).
+JIT_CACHE_LINKS = "https://flashinfer.ai/whl/cu{variant}/flashinfer-jit-cache/"
+
+
+def jit_cache_command(f: Facts, have: str, toolchain=None) -> Optional[str]:
+    """The pip line that installs flashinfer-jit-cache matching flashinfer-python ``have`` (FlashInfer refuses a
+    jit-cache of another version) for torch's CUDA. None when torch's CUDA is unknown or the toolchain says no
+    jit-cache is published for this release, GPU and CUDA."""
+    tc = _toolchain() if toolchain is None else toolchain
+    cu = torch_cuda_variant(f)
+    if cu is None:
+        return None
+    variant: Optional[int] = cu
+    links = JIT_CACHE_LINKS
+    if tc:
+        try:
+            variant = tc.published_jit_cache(cu, [g.cap for g in f.gpus], release(have))
+        except Exception:  # noqa: BLE001 -- an older toolchain without it: torch's own variant
+            variant = cu
+        links = getattr(tc, "JIT_CACHE_LINKS", links)
+    if variant is None:
+        return None
+    return (f'pip install "flashinfer-jit-cache=={release(have)}" --no-index '
+            f"--find-links {links.format(variant=variant)}")
 
 
 def check_nvcc(f: Facts) -> Check:
@@ -523,6 +635,27 @@ def check_nvcc(f: Facts) -> Check:
 KERNELS_FIX = "python -m tnd.flashinfer_toolchain prebuilt"
 
 
+# tnd.flashinfer_toolchain.PREBUILT_ENV, repeated for an install without that file: `0` stops qix-serve from
+# installing FlashInfer's prebuilt kernels at start.
+PREBUILT_ENV = "QIX_PREBUILT_KERNELS"
+
+
+def fetch_enabled(env=None) -> bool:
+    """qix-serve installs FlashInfer's prebuilt kernels at start unless QIX_PREBUILT_KERNELS turns it off."""
+    env = os.environ if env is None else env
+    return (env.get(PREBUILT_ENV) or "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def fetch_will_run(f: Facts) -> bool:
+    """qix-serve's start-up install (`tnd.flashinfer_toolchain.fetch_prebuilt`) can run here: it is on, torch's
+    CUDA variant is known (else the server has no command to run), a jit-cache is published, and this
+    environment's site-packages is writable by the user running the doctor (a `User=qix` service over a
+    root-owned /opt/qix is not)."""
+    import sysconfig
+    return (fetch_enabled() and torch_cuda_variant(f) is not None and kernels_published(f)
+            and os.access(sysconfig.get_paths()["purelib"], os.W_OK))
+
+
 def check_kernels(f: Facts) -> Optional[Check]:
     """The engine's own start-up verdict on FlashInfer's kernels; None when this build cannot give one."""
     if f.kernels is None:
@@ -532,6 +665,11 @@ def check_kernels(f: Facts) -> Optional[Check]:
                     if "flashinfer" in ln) or "FlashInfer can load its kernels"
     text = text.split("\n")[0]
     published = kernels_published(f)
+    if level == "fail" and fetch_will_run(f):
+        # tnd.flashinfer_toolchain.fetch_prebuilt installs them when qix-serve starts.
+        return Check("FlashInfer kernels", WARN, "qix-serve installs FlashInfer's prebuilt kernels when it starts "
+                     "(a download from flashinfer.ai): " + text,
+                     f"to install them now, run `{KERNELS_FIX}`; {PREBUILT_ENV}=0 makes qix-serve refuse instead")
     if level == "fail":
         return Check("FlashInfer kernels", FAIL, "the server would refuse to start: " + text,
                      f"run `{KERNELS_FIX}` for the commands that install FlashInfer's prebuilt kernels, "
@@ -582,11 +720,36 @@ def check_nvrtc(f: Facts) -> Optional[Check]:
 
 def check_c_toolchain(f: Facts) -> Check:
     name = "C toolchain"
-    missing = [w for w, ok in (("no C compiler (CC, gcc, clang, cc)", f.cc), ("no Python.h", f.python_h)) if not ok]
+    missing = [w for w, ok in (("no C compiler (CC, gcc or clang)", f.cc), ("no Python.h", f.python_h)) if not ok]
     if not missing:
         return Check(name, PASS, f"{f.cc} and Python.h")
-    return Check(name, WARN, " and ".join(missing) + ": Triton builds its launcher with them at first use",
-                 "install g++ (it brings gcc) and the Python headers (Debian/Ubuntu: apt-get install g++ python3-dev)")
+    return Check(name, FAIL, " and ".join(missing) + ": Triton builds its kernel launcher with them, so the server "
+                 "refuses to start",
+                 "install g++ (it brings gcc) and the Python headers (Debian/Ubuntu: apt-get install g++ python3-dev; "
+                 "Fedora/RHEL: dnf install gcc-c++ python3-devel), or use uv's own Python "
+                 "(uv venv --python-preference only-managed)")
+
+
+def check_cxx(f: Facts) -> Check:
+    """The C++ compilers FlashInfer's JIT runs. Without them, a FlashInfer kernel that is not prebuilt fails to
+    compile at warm-up and the server stops. A WARN, not a FAIL: prebuilt kernels or ones compiled earlier may
+    cover every kernel the model uses, and the doctor cannot tell which kernels that is."""
+    name = "C++ compiler"
+    if not f.cxx_missing:
+        return Check(name, PASS, "nvcc's host compiler and CXX (else c++) preprocess C++")
+    found = "; ".join(f"{role} {cmd} cannot preprocess C++" for role, cmd in f.cxx_missing)
+    found += " (a gcc without cc1plus, as on a host without g++, cannot)"
+    failure = "\"nvcc fatal : Failed to preprocess host compiler properties\""
+    if f.packages.get("flashinfer-jit-cache"):
+        why = f"a FlashInfer kernel not in flashinfer-jit-cache fails to compile at first start with {failure}"
+    elif fetch_will_run(f):
+        why = ("flashinfer-jit-cache is not installed; qix-serve installs it when it starts, and a FlashInfer kernel "
+               f"outside it then fails to compile with {failure}")
+    else:
+        why = ("flashinfer-jit-cache is not installed, so FlashInfer compiles its kernels at first start "
+               f"and that fails with {failure}")
+    return Check(name, WARN, f"{found}: {why}",
+                 "install g++ (Debian/Ubuntu: apt-get install g++)")
 
 
 def check_shm(f: Facts) -> Check:
@@ -666,7 +829,8 @@ def run_checks(f: Facts, model: Optional[str] = None,
     ]
     kernels = check_kernels(f)
     nvrtc = check_nvrtc(f)
-    checks += ([kernels] if kernels else []) + ([nvrtc] if nvrtc else []) + [check_c_toolchain(f), check_shm(f)]
+    checks += ([kernels] if kernels else []) + ([nvrtc] if nvrtc else []) + [check_c_toolchain(f), check_cxx(f),
+                                                                               check_shm(f)]
     size = model_size[0] if model_size else None
     local = bool(model) and os.path.isdir(model)
     checks += check_disks(f, None if local or weights_cached else size)
@@ -877,13 +1041,38 @@ def _nvrtc(caps: Sequence[Tuple[int, int]]) -> Optional[List[dict]]:
 
 
 def _c_compiler() -> Optional[str]:
-    return os.environ.get("CC") or next((c for c in (shutil.which(n) for n in ("gcc", "clang", "cc")) if c), None)
+    """Triton 3.4's choice (triton/runtime/build.py `_build`): CC, else gcc, else clang. Never `cc`."""
+    return os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
+
+
+def _cxx_missing() -> List[Tuple[str, str]]:
+    """The compilers FlashInfer 0.6.17's JIT runs that cannot preprocess C++ (`-x c++ -E -`).
+
+    From flashinfer/jit/cpp_ext.py of 0.6.17: nvcc gets `-ccbin $CC` when CC is set; otherwise nvcc picks its own
+    host compiler (NVCC_CCBIN when set, else gcc), and preprocesses C++ with it. The ninja C++ rule runs
+    `$CXX`, else `c++`. A gcc without cc1plus fails: "cannot execute 'cc1plus'"."""
+    host = os.environ.get("CC") or os.environ.get("NVCC_CCBIN") or "gcc"
+    missing: List[Tuple[str, str]] = []
+    for role, cmd in (("nvcc host compiler", host), ("CXX", os.environ.get("CXX") or "c++")):
+        try:
+            r = subprocess.run([*shlex.split(cmd), "-x", "c++", "-E", "-"], input="", capture_output=True,
+                               text=True, timeout=30, check=False)
+            ok = r.returncode == 0
+        except (OSError, ValueError, subprocess.SubprocessError):
+            ok = False
+        if not ok:
+            missing.append((role, cmd))
+    return missing
 
 
 def _python_h() -> bool:
+    """Python.h where Triton 3.4 looks: the default scheme's include, Debian's posix_local as posix_prefix."""
     try:
-        return os.path.isfile(os.path.join(sysconfig.get_paths()["include"], "Python.h"))
-    except (KeyError, OSError):
+        get_scheme = getattr(sysconfig, "get_default_scheme", None) or getattr(sysconfig, "_get_default_scheme")
+        scheme = get_scheme()
+        scheme = "posix_prefix" if scheme == "posix_local" else scheme
+        return os.path.isfile(os.path.join(sysconfig.get_paths(scheme=scheme)["include"], "Python.h"))
+    except (AttributeError, KeyError, OSError):
         return False
 
 
@@ -929,7 +1118,7 @@ def gather_facts() -> Facts:
     else:
         f.gpu_error = f"{f.system} has no NVIDIA driver"
     f.abi, f.abi_path = find_abi()
-    for d in ("torch", *FLASHINFER_DISTS, "flashinfer-jit-cache"):
+    for d in ("torch", *FLASHINFER_DISTS, *FLASHINFER_PREBUILT_DISTS):
         f.packages[d] = _dist_version(d)
     f.packages["tnd-dist"] = _tnd_dist()
     f.engine_error = _engine_error()
@@ -937,6 +1126,7 @@ def gather_facts() -> Facts:
     f.kernels = None if f.engine_error else _kernels()
     f.nvrtc = None if f.engine_error or not f.gpus else _nvrtc(sorted({g.cap for g in f.gpus}))
     f.cc, f.python_h = _c_compiler(), _python_h()
+    f.cxx_missing = _cxx_missing()
     f.shm_bytes = _free_or_size("/dev/shm")
     # One row per file system: two cache directories on one disk share its free space.
     by_dev: Dict[object, int] = {}

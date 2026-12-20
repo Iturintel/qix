@@ -304,3 +304,119 @@ def test_a_detected_lane_counts_the_store_that_missed():
     lane.store(0, torch.tensor([2]), torch.tensor([3]), bad)
     with pytest.raises(OffGridError, match="block 2, entry 3"):
         lane.raise_if_missed()
+
+
+@pytest.mark.parametrize("dtype,want_bytes", [
+    (torch.bfloat16, 584),
+    (torch.float16, 584),
+    (torch.float32, 712),
+])
+def test_detect_fp8_page_preserves_rope_dtype_for_fp16_and_fp32(dtype, want_bytes):
+    """`detect_format` forwards `rope_dtype=dt` to `round_trip_rows` so valid
+    fp16/fp32 FP8-page lanes are not falsely rejected by bf16 RoPE truncation."""
+    from tnd.kv_storage import detect_format
+    g = torch.Generator().manual_seed(17)
+    kv = torch.randn(32, 512, generator=g).to(dtype)
+    rows = torch.cat([fp8_round_trip(kv[:, :448], 64), kv[:, 448:]], -1)
+    assert detect_format(rows, ("fp8_page",), rope=64) == ("fp8_page", want_bytes)
+    # Explicitly asking for bf16 storage on float32 RoPE values still rejects off-grid RoPE
+    if dtype == torch.float32:
+        assert detect_format(rows, ("fp8_page",), rope=64, dtype=torch.bfloat16)[0] == "native"
+
+
+def test_detect_and_round_trip_fp8_b32_fp8_split_and_fp4_e4m3():
+    """`round_trip_rows` and `detect_format` support `FP8_B32`, `FP8_SPLIT`, and `FP4_E4M3`."""
+    from tnd.kv_spec import FP4_E4M3, FP8_B32, FP8_SPLIT
+    from tnd.kv_storage import detect_format, round_trip_rows
+    from tnd.models.deepseek_v4_paged_window import V4PagedWindow
+    from tnd.models.deepseek_v4_quant import fp4_act_quant_e4m3
+    from tnd.models.deepseek_v41_window import dequant_window, quant_window
+
+    g = torch.Generator().manual_seed(23)
+    raw = torch.randn(32, 512, generator=g).to(torch.bfloat16)
+
+    # FP8_B32: V4.1 window store format (512 + 16 = 528 B/entry)
+    q, sc = quant_window(raw)
+    b32_rows = dequant_window(q, sc)
+    assert detect_format(b32_rows, (FP8_B32,)) == (FP8_B32, 528)
+    assert_bit_equal(round_trip_rows(FP8_B32, b32_rows), b32_rows)
+    assert detect_format(raw, (FP8_B32,))[0] == "native"
+
+    # FP8_SPLIT: V4 split FP8 window format (448 + 7 + 128 = 583 B/entry)
+    win = V4PagedWindow(1, 2, 16, 512, device="cpu", fp8=True, rope_dim=64)
+    split_rows = win.round_trip(raw)
+    assert detect_format(split_rows, (FP8_SPLIT,), rope=64) == (FP8_SPLIT, 583)
+    assert_bit_equal(round_trip_rows(FP8_SPLIT, split_rows, rope=64), split_rows)
+    assert detect_format(raw, (FP8_SPLIT,), rope=64)[0] == "native"
+
+    # FP4_E4M3: V4.1 compressed KV format (256 + 32 = 288 B/entry), normal & subnormal scales
+    for scale in (0.01, 1.0, 50.0):
+        fp4_rows = fp4_act_quant_e4m3((raw.float() * scale).to(torch.bfloat16), 16)
+        assert detect_format(fp4_rows, (FP4_E4M3,)) == (FP4_E4M3, 288), scale
+        assert_bit_equal(round_trip_rows(FP4_E4M3, fp4_rows), fp4_rows)
+    assert detect_format(raw, (FP4_E4M3,))[0] == "native"
+
+
+def test_store_unpacks_once_when_both_check_and_verify_are_enabled(monkeypatch):
+    """`Fp8PageLane.store` and `Mxfp4Lane.store` reuse one unpack across
+    `check=True` and `enable_verify()` instead of unpacking twice."""
+    import tnd.kv_storage as kvs
+
+    calls = {"fp8": 0, "mx4": 0}
+    orig_fp8 = kvs.fp8_page_unpack_rows
+    orig_mx4 = kvs.mx4_unpack_rows
+
+    def count_fp8(*a, **kw):
+        calls["fp8"] += 1
+        return orig_fp8(*a, **kw)
+
+    def count_mx4(*a, **kw):
+        calls["mx4"] += 1
+        return orig_mx4(*a, **kw)
+
+    monkeypatch.setattr(kvs, "fp8_page_unpack_rows", count_fp8)
+    monkeypatch.setattr(kvs, "mx4_unpack_rows", count_mx4)
+
+    fp8_lane = Fp8PageLane("e", 1, 2, 4, 512, rope=64, dtype=torch.bfloat16)
+    fp8_lane.enable_verify()
+    fp8_lane.store(0, torch.tensor([0, 0]), torch.tensor([0, 1]), kv_rows(2), check=True)
+    assert calls["fp8"] == 1
+
+    mx4_lane = Mxfp4Lane("k", 1, 2, 4, 128, dtype=torch.bfloat16)
+    mx4_lane.enable_verify()
+    mx4_lane.store(0, torch.tensor([0, 0]), torch.tensor([0, 1]), index_keys(2), check=True)
+    assert calls["mx4"] == 1
+
+
+@pytest.mark.parametrize("dtype,want_bytes,rope_fine", [
+    (torch.bfloat16, 584, 1.0 + 2.0 ** -7),
+    (torch.float16, 584, 1.0 + 2.0 ** -10),
+    (torch.float32, 712, 1.0 + 2.0 ** -20),
+])
+def test_lane_for_fp8_page_forwards_rope_dtype_and_matches_detect_format(
+    dtype, want_bytes, rope_fine
+):
+    """Regression: `lane_for("fp8_page", ..., dtype=dtype, rope=64)` forwards
+    `rope_dtype=dtype` so `float16` and `float32` lanes match `detect_format`'s
+    byte size, pass `store(..., check=True)` without `OffGridError`, and keep
+    exact RoPE tail fidelity on round trip."""
+    from tnd.kv_storage import detect_format, lane_for
+
+    g = torch.Generator().manual_seed(31)
+    kv = torch.randn(4, 512, generator=g).to(dtype)
+    kv[:, 448] = rope_fine
+    rows = torch.cat([fp8_round_trip(kv[:, :448], 64), kv[:, 448:]], -1)
+
+    assert detect_format(rows, ("fp8_page",), rope=64) == ("fp8_page", want_bytes)
+    lane = lane_for("fp8_page", "entries", 1, 2, 4, 512, dtype=dtype, device="cpu", rope=64)
+    assert lane.rope_dtype == dtype
+    assert lane.bytes_per_entry() == want_bytes
+
+    b = torch.tensor([0, 0, 1, 1])
+    e = torch.tensor([0, 1, 2, 3])
+    lane.enable_verify()
+    lane.store(0, b, e, rows, check=True)
+    lane.raise_if_missed()
+    got = lane.load(0, b, e)
+    assert got.dtype == dtype
+    assert_bit_equal(got, rows)

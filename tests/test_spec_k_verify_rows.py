@@ -284,5 +284,154 @@ class ModelRunnerMaskFromSpecKTest(unittest.TestCase):
         self.assertEqual(mask.tolist(), [True, False])
 
 
+class _ReachedEagerVerify(RuntimeError):
+    """Sentinel raised when `_forward_impl` cleanly bypasses the verify CUDA graph
+    and enters the eager verify path."""
+
+
+class VerifyGraphUniformKGateTest(unittest.TestCase):
+    """Audit CRITICAL fix: VerifyCUDAGraphRunner assumes constant-stride
+    `qo_indptr = [0, K+1, 2(K+1), ...]`, so it must verify uniform row lengths
+    via `query_start_loc` and match the captured runner's `K`."""
+
+    def test_unequal_lengths_averaging_to_integer_returns_none(self):
+        from tnd.model_runner import _verify_graph_uniform_k
+
+        # B=2, spec_k=[1, 3] -> row lens [2, 4], qsl=[0, 2, 6], 6 % 2 == 0!
+        batch = {"query_start_loc": np.array([0, 2, 6], dtype=np.int32)}
+        self.assertIsNone(_verify_graph_uniform_k(batch, num_reqs=2, num_tokens=6))
+
+    def test_uniform_lengths_returns_k(self):
+        from tnd.model_runner import _verify_graph_uniform_k
+
+        batch = {"query_start_loc": np.array([0, 3, 6], dtype=np.int32)}
+        self.assertEqual(_verify_graph_uniform_k(batch, num_reqs=2, num_tokens=6), 2)
+
+        # Extra trailing slots in reused buffer are ignored past num_reqs + 1.
+        batch_padded = {"query_start_loc": np.array([0, 5, 10, 99], dtype=np.int32)}
+        self.assertEqual(_verify_graph_uniform_k(batch_padded, num_reqs=2, num_tokens=10), 4)
+
+    def test_plain_one_token_rows_returns_none(self):
+        from tnd.model_runner import _verify_graph_uniform_k
+
+        batch = {"query_start_loc": np.array([0, 1, 2], dtype=np.int32)}
+        self.assertIsNone(_verify_graph_uniform_k(batch, num_reqs=2, num_tokens=2))
+
+    def test_missing_or_malformed_query_start_loc_returns_none(self):
+        from tnd.model_runner import _verify_graph_uniform_k
+
+        self.assertIsNone(_verify_graph_uniform_k({}, num_reqs=2, num_tokens=6))
+        self.assertIsNone(_verify_graph_uniform_k({"query_start_loc": None}, 2, 6))
+        self.assertIsNone(
+            _verify_graph_uniform_k({"query_start_loc": np.array([0, 3], dtype=np.int32)}, 2, 6)
+        )
+        self.assertIsNone(
+            _verify_graph_uniform_k({"query_start_loc": np.array([1, 4, 7], dtype=np.int32)}, 2, 6)
+        )
+        self.assertIsNone(
+            _verify_graph_uniform_k({"query_start_loc": np.array([0, 3, 7], dtype=np.int32)}, 2, 6)
+        )
+        self.assertIsNone(_verify_graph_uniform_k({"query_start_loc": np.array([0, 3])}, 0, 0))
+
+    def _stub_runner_for_verify_graph(self, vg_runner):
+        from tnd.model_runner import GenerationModelRunner
+
+        r = GenerationModelRunner.__new__(GenerationModelRunner)
+        r.model = types.SimpleNamespace(handles_spec_verify=False, records_graph_hits=True)
+        r.kv_cache = types.SimpleNamespace(
+            dtype=None,
+            cache=None,
+            _flashinfer_runner=None,
+            _flashinfer_prefill_runner=object(),
+            _mla_runner=None,
+            block_size=16,
+            head_dim=64,
+        )
+        r._use_cuda_graph = True
+        r._verify_graph_disabled = False
+        r._verify_graph_runner = vg_runner
+        r._graph_runner = None
+        r._step_plan = None
+        r.max_batch_size = 8
+        r.device = "cpu"
+        r._h2d_long = mock.Mock(side_effect=_ReachedEagerVerify("eager verify"))
+        return r
+
+    def _pure_verify_batch(self, spec_k_list):
+        lens = [k + 1 for k in spec_k_list]
+        qsl = np.concatenate([[0], np.cumsum(lens)]).astype(np.int32)
+        n_reqs = len(spec_k_list)
+        n_toks = int(qsl[-1])
+        return {
+            "num_reqs": n_reqs,
+            "num_tokens": n_toks,
+            "num_decodes": 0,
+            "num_prefills": n_reqs,
+            "max_seq_len": 32,
+            "req_ids": np.arange(1, n_reqs + 1, dtype=np.uint64),
+            "req_indices": np.arange(n_reqs, dtype=np.int32),
+            "token_ids": np.arange(100, 100 + n_toks, dtype=np.int32),
+            "positions": np.arange(n_toks, dtype=np.int32),
+            "slot_mapping": np.arange(n_toks, dtype=np.int32),
+            "block_table": np.zeros((n_reqs, 4), dtype=np.int32),
+            "seq_lens": np.full(n_reqs, 32, dtype=np.int32),
+            "query_start_loc": qsl,
+            "sample_indices": (qsl[1:] - 1).astype(np.int32),
+            "spec_k": np.asarray(spec_k_list, dtype=np.int32),
+        }
+
+    def _greedy_sp(self):
+        return types.SimpleNamespace(
+            temperature=0.0,
+            penalties_active=False,
+            logprobs=None,
+            seed=None,
+        )
+
+    def test_k_mismatch_cleanly_skips_verify_graph_without_warning_or_error(self):
+        import tnd.model_runner as mr
+
+        fake_vg = types.SimpleNamespace(
+            K=4,
+            run=mock.Mock(side_effect=AssertionError("verify graph must not run on K mismatch")),
+        )
+        r = self._stub_runner_for_verify_graph(fake_vg)
+        batch = self._pure_verify_batch([2, 2])  # uniform _vg_k=2 != runner.K=4
+        with mock.patch.object(mr.logger, "warning") as warn_mock:
+            with self.assertRaises(_ReachedEagerVerify):
+                r._forward_impl(batch, sampling_params=self._greedy_sp(), output_token_ids=None)
+        fake_vg.run.assert_not_called()
+        warn_mock.assert_not_called()
+
+    def test_unequal_qsl_cleanly_skips_verify_graph_without_warning_or_error(self):
+        import tnd.model_runner as mr
+
+        fake_vg = types.SimpleNamespace(
+            K=2,
+            run=mock.Mock(side_effect=AssertionError("verify graph must not run on unequal qsl")),
+        )
+        r = self._stub_runner_for_verify_graph(fake_vg)
+        batch = self._pure_verify_batch([1, 3])  # qsl=[0, 2, 6], avg row_len=3, non-uniform!
+        with mock.patch.object(mr.logger, "warning") as warn_mock:
+            with self.assertRaises(_ReachedEagerVerify):
+                r._forward_impl(batch, sampling_params=self._greedy_sp(), output_token_ids=None)
+        fake_vg.run.assert_not_called()
+        warn_mock.assert_not_called()
+
+    def test_matching_uniform_k_replays_verify_graph(self):
+        import tnd.model_runner as mr
+
+        ppa_flat = np.arange(10, 20, dtype=np.int32)
+        fake_vg = types.SimpleNamespace(K=4, run=mock.Mock(return_value=ppa_flat))
+        r = self._stub_runner_for_verify_graph(fake_vg)
+        batch = self._pure_verify_batch([4, 4])
+        with mock.patch.object(mr.logger, "warning") as warn_mock:
+            out = r._forward_impl(batch, sampling_params=self._greedy_sp(), output_token_ids=None)
+        fake_vg.run.assert_called_once()
+        warn_mock.assert_not_called()
+        self.assertEqual([a.tolist() for a in out["per_position_argmax"]],
+                         [[10, 11, 12, 13, 14], [15, 16, 17, 18, 19]])
+
+
 if __name__ == "__main__":
     unittest.main()

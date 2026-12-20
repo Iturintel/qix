@@ -6,6 +6,7 @@
 #include "csrc/distributed/rank_bind.h"
 
 #include <algorithm>
+#include <climits>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -539,12 +540,24 @@ TpBatchFrame TpBatchChannel::broadcast(int64_t step_id,
   return authoritative;
 }
 
-void TpBatchChannel::barrier(int64_t tag) {
+void TpBatchChannel::barrier(int64_t tag, int32_t deadline_ms) {
+  if (deadline_ms < 0) {
+    throw std::runtime_error("tnd_tp_batch rank " + std::to_string(cfg_.rank) +
+                             ": barrier deadline_ms " +
+                             std::to_string(deadline_ms) +
+                             " is negative (0 = timeout_ms)");
+  }
+  const int32_t round_ms = deadline_ms > 0 ? deadline_ms : cfg_.timeout_ms;
   if (cfg_.rank == 0) {
-    serve_round_(kKindBarrier, tag, {}, cfg_.timeout_ms);
+    serve_round_(kKindBarrier, tag, {}, round_ms);
     return;
   }
-  fetch_round_(kKindBarrier, tag, 0, 2 * cfg_.timeout_ms);
+  // The follower may arrive before rank 0 listens, so it retries the connect
+  // for the whole round, then waits 2x for the answer: rank 0's own deadline
+  // fires first and names the missing rank (fetch_round_'s backstop comment).
+  // 2 * round_ms in int64 so a long startup deadline cannot overflow.
+  const int64_t wait_ms = std::min<int64_t>(2LL * round_ms, INT32_MAX);
+  fetch_round_(kKindBarrier, tag, 0, static_cast<int32_t>(wait_ms), round_ms);
 }
 
 std::vector<int32_t> TpBatchChannel::publish(int64_t step_id,
@@ -755,12 +768,14 @@ void TpBatchChannel::resolve_endpoint_() {
 
 std::vector<uint8_t> TpBatchChannel::fetch_round_(uint32_t kind, int64_t id,
                                                   int32_t report,
-                                                  int32_t wait_ms) {
+                                                  int32_t wait_ms,
+                                                  int32_t connect_ms) {
   resolve_endpoint_();
   const std::string what =
       std::string(kind == kKindBarrier ? "barrier " : "step ") +
       std::to_string(id);
-  const auto deadline = clk::now() + std::chrono::milliseconds(cfg_.timeout_ms);
+  const int32_t reach_ms = connect_ms > 0 ? connect_ms : cfg_.timeout_ms;
+  const auto deadline = clk::now() + std::chrono::milliseconds(reach_ms);
 
   // Connect with retry — rank 0 may start later than this rank under any
   // launcher (the ep_nccl.cpp:fetch_unique_id pattern).
@@ -781,7 +796,7 @@ std::vector<uint8_t> TpBatchChannel::fetch_round_(uint32_t kind, int64_t id,
           "tnd_tp_batch rank " + std::to_string(cfg_.rank) + " " + what +
           ": could not reach rank 0 at " + resolved_addr_ + ":" +
           std::to_string(resolved_port_) + " within " +
-          std::to_string(cfg_.timeout_ms) +
+          std::to_string(reach_ms) +
           "ms (check MASTER_ADDR/TND_TP_BATCH_PORT and that all " +
           std::to_string(cfg_.world_size) + " ranks launched)");
     }

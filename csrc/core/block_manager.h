@@ -330,7 +330,17 @@ public:
         return num_planes_ > 0 && plane_kind_ == PlaneKind::kStateCheckpoint;
     }
     // num_planes == 0 turns planes off (as enable_window_planes(0, ...)).
-    // Not allowed with the host tier on: no host path copies a checkpoint yet.
+    // With the host tier on, a cached checkpoint plane spills to a host plane
+    // slot like a window plane (host_spill_plane). Three rules keep a restore
+    // from reading a wrong state ( W5.4)
+    //  * A plane attached this schedule is save-pending (plane_save_pending_):
+    //    its bytes are written only when the step runs, so it is never copied
+    //    out before take_host_copies (HostTierStats::plane_unsaved_skipped).
+    //  * The scheduler attaches the step's save planes (hand_restore_planes_)
+    //    before it hands the copy lists over, so a spill that a save caused is
+    //    listed in the same step, ahead of the save (HostTierCopies rule 7).
+    //  * prepare_async_restore refuses a hit whose last block has no plane on
+    //    the GPU or on the host.
     void enable_state_checkpoints(int32_t num_planes);
     // Attach a checkpoint plane to the request's block that ends at token
     // `num_tokens`: the state the model saves into the returned plane is the
@@ -339,9 +349,12 @@ public:
     // position), and the block must be hashed (cache_full_blocks), or no later
     // hit can find it. `turn_end`: the checkpoint at the end of a turn, which
     // the conversation's next turn hits; with plane classes on it waits in the
-    // end class, joins the request's end group at free_request, and retires
-    // with it when the next turn is admitted (retire_end_groups). A block that
-    // already has its plane keeps it (same tokens, same state) and returns it.
+    // end class and is recorded in the request's tail_blocks, so free_request
+    // puts it in the request's end group and the next turn's admission retires
+    // the group (retire_end_groups): the plane goes to the interior class and
+    // its host copy to the reuse-first list. A block that already has its plane
+    // keeps it (same tokens, same state) and returns it. With the host tier on,
+    // a plane taken fresh is save-pending until take_host_copies.
     // Returns the plane id, or -1: checkpoints off, a bad request or position,
     // an unhashed block, or no plane free or cached (counted as starved).
     int32_t checkpoint_block(int32_t req_idx, int32_t num_tokens, bool turn_end = false);
@@ -363,6 +376,14 @@ public:
     // this call free_request releases the hold. A no-op for a block the
     // request does not hold. Returns true when a hold was released.
     bool release_checkpoint(int32_t req_idx, int32_t num_tokens);
+    // Detach checkpoint plane `plane` from its block and free it, unless a
+    // request holds it. For a plane checkpoint_block attached whose copy may
+    // never have run (a failed step): no later hit may restore it. Returns
+    // true when the plane was freed. ``drop_host_copy``: also drop the host
+    // tier's copy of the block's checkpoint (a restore that failed its token
+    // check: the copy it came from holds the same wrong state, and every later
+    // hit would restore it and rewind again; HostTierStats::plane_host_dropped_bad).
+    bool drop_checkpoint_plane(int32_t plane, bool drop_host_copy = false);
     int32_t num_window_planes() const { return num_planes_; }
     int32_t window_tokens() const { return window_tokens_; }
     // The plane block_id holds, or -1.
@@ -636,6 +657,15 @@ public:
     //    the LRU takes after that spills as before. 4x B300 EP4, lg4 c512
     //    (2026-11-24): every rank spilled ~400 such planes (2.1 GB) per 5.5 s
     //    and restored none.
+    //  * State checkpoints (enable_state_checkpoints) use the same plane slots:
+    //    the hit's last block is the only block whose plane a resume reads. A
+    //    plane attached by checkpoint_block in this schedule() is save-pending
+    //    and is not copied out (plane_unsaved_skipped). The turn-end plane joins
+    //    its request's end group at free_request, so the next turn's admission
+    //    retires its host copy as it does a window end plane's. This class
+    //    only names the copies; python/tnd/kv_host_tier.py has no copy for a
+    //    checkpoint plane yet (plan W5.4, python side), so serve.py still
+    //    refuses the host tier with state checkpoints.
     //  * Plane classes decide where a plane's copy goes (plane classes on,
     //    plane protect not active). An end plane or a tail plane, the planes a
     //    finished conversation's next turn ends its hit at, takes any slot and
@@ -757,10 +787,14 @@ public:
     // Blocks, not window planes: a plane still spills when its block is
     // evicted. Returns the blocks listed; 0 with the tier off, and 0 with
     // window planes on (the copy would miss the planes; counted in
-    // HostTierStats::rotate_skipped_planes).
+    // HostTierStats::rotate_skipped_planes). State checkpoints (Qwen3.5/3.6)
+    // rotate: each listed block's unheld checkpoint plane goes on
+    // spill_planes and stays on the GPU (HostTierStats::rotate_planes).
     int32_t host_spill_conversation(const int32_t* block_ids, int32_t n);
     // Move the copies listed since the last call into `out` (cleared first)
-    // and release the host slots they pinned.
+    // and release the host slots they pinned. The planes marked save-pending
+    // since the last call are cleared too: this step's saves run after the
+    // copies in `out`, so from the next schedule on their bytes are written.
     void take_host_copies(HostTierCopies& out);
     // The copies listed since the last take_host_copies (tests).
     const HostTierCopies& pending_host_copies() const { return host_copies_; }
@@ -776,7 +810,9 @@ public:
     // unindexed until commit_async_restore), and held GPU window planes; async-pin
     // source host slots; and populate `out_job` without touching host_copies_.restore_*.
     // Returns false with no state mutated if GPU blocks/planes are insufficient
-    // or the host hit vanished.
+    // or the host hit vanished. State checkpoints: also false when the hit's last
+    // block has no checkpoint plane on the GPU or on the host (a job for it would
+    // resume the request on a state nothing holds; counted as plane_restore_failed).
     bool prepare_async_restore(int32_t req_idx, uint64_t req_id, int32_t num_computed,
                                const uint64_t* hash_lo, const uint64_t* hash_hi,
                                int32_t num_hashes, PendingRestoreJob& out_job);
@@ -931,6 +967,22 @@ private:
     uint64_t groups_retired_ = 0;
     bool retire_groups_ = true;
     std::vector<int32_t> plane_scratch_;
+    // State checkpoints with the host tier on: per plane, 1 from the
+    // checkpoint_block that attached it until the next take_host_copies. The
+    // plane holds the previous tenant's bytes until the step runs, so
+    // host_spill_plane never copies it out meanwhile. The list names the marked
+    // planes, so take_host_copies clears them without a scan.
+    std::vector<uint8_t> plane_save_pending_;
+    std::vector<int32_t> plane_save_pending_list_;
+    void mark_plane_save_pending_(int32_t plane) {
+        if (plane_save_pending_[plane]) return;
+        plane_save_pending_[plane] = 1;
+        plane_save_pending_list_.push_back(plane);
+    }
+    void clear_plane_save_pending_() {
+        for (int32_t p : plane_save_pending_list_) plane_save_pending_[p] = 0;
+        plane_save_pending_list_.clear();
+    }
 
     // ---- Chain tree and plane trim (see the public section) ----
     // Kept while window planes and caching are on, under LRFU (or with

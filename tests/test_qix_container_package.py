@@ -150,13 +150,17 @@ def test_cache_dir_flag_wins_over_qix_cache_dir(tmp_path):
 
 
 def test_default_build_installs_iturai_qix_from_pypi_and_names_no_test_index():
-    # Owner decision (2026-12-05): the image installs iturai-qix from PyPI (QIX_VERSION pins a release
-    # empty = newest); wheels/ stays for CI and development builds; no TestPyPI / extra-index path is left.
+    # Since 2026-12-05 the image installs iturai-qix from PyPI (QIX_VERSION pins a release, empty = newest);
+    # wheels/ stays for CI and development builds; no TestPyPI / extra-index path is left.
     dockerfile = (ROOT / "deploy" / "docker" / "Dockerfile").read_text()
     assert 'spec="iturai-qix${QIX_VERSION:+==${QIX_VERSION}}"' in dockerfile
     assert "/wheels/*-" in dockerfile
+    # The container workflow sits at one of two paths, depending on the tree; check whichever this tree has.
+    workflow = ROOT / "oss" / "public-container.yml"
+    if not workflow.exists():
+        workflow = ROOT / ".github" / "workflows" / "container.yml"
     for path in (ROOT / "deploy" / "docker" / "Dockerfile", ROOT / "deploy" / "docker" / "README.md",
-                 ROOT / "docs" / "user" / "container.md", ROOT / "oss" / "public-container.yml"):
+                 ROOT / "docs" / "user" / "container.md", workflow):
         text = path.read_text().lower()
         assert "test.pypi" not in text and "testpypi" not in text, path
         assert "pip_extra_index_url" not in text and "extra-index-url" not in text, path

@@ -3,7 +3,7 @@
 # installs the boot units in files/. The image starts qix from the instance user-data (README.md).
 #
 #   packer init deploy/cloud-images
-#   packer build -only='amazon-ebs.qix' -var qix_image=ghcr.io/iturintel/qix:<version>-cu12 deploy/cloud-images
+#   packer build -only='googlecompute.qix' -var gcp_project_id=<project> deploy/cloud-images
 #
 # No credentials live in this file. Each builder signs in the way its cloud's tools do (README.md, "Credentials").
 # The build needs no GPU: it only installs packages and pulls a container.
@@ -29,8 +29,8 @@ packer {
 
 variable "qix_image" {
   type        = string
-  default     = "ghcr.io/iturintel/qix:latest"
-  description = "Container image pre-pulled into the machine image and started at boot. Pin a version for a release."
+  default     = "ghcr.io/iturintel/qix:0.1.3-cu12"
+  description = "Container image pre-pulled into the machine image and started at boot. The default is a version tag, not :latest, so every build of this template bakes in the same container. :latest is a tag that can be moved to another build; on 2026-12-16 it pointed at an older build of 0.1.3 than 0.1.3-cu12."
 }
 
 variable "image_name_prefix" {

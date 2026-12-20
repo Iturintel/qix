@@ -97,6 +97,35 @@ TEST_F(TndAllocCApiTest, HostAllocFree) {
     EXPECT_EQ(tnd_alloc_free_host(h), EINVAL);  // double-free rejected
 }
 
+// the default pool size reads the device's free memory, and pinned
+// host memory needs a context. Both used to fail with EIO when no context was
+// current (CUDA_ERROR_INVALID_CONTEXT). Clear the thread's context first, so
+// the test does not depend on what an earlier test left current.
+TEST(TndAllocNoContextTest, DefaultReserveAndHostAllocNeedNoCurrentContext) {
+    REQUIRE_CUDA();
+    ASSERT_EQ(cuCtxSetCurrent(nullptr), CUDA_SUCCESS);
+    ASSERT_EQ(tnd_alloc_init(), 0);
+    tnd_alloc_destroy_device(0);
+    void* p = nullptr;
+    EXPECT_EQ(tnd_alloc_gpu_on(0, &p, 1 << 20), 0);
+    EXPECT_EQ(tnd_alloc_free_gpu_on(0, p), 0);
+    tnd_alloc_destroy_device(0);
+    ASSERT_EQ(cuCtxSetCurrent(nullptr), CUDA_SUCCESS);
+    void* h = nullptr;
+    EXPECT_EQ(tnd_alloc_host(&h, 1 << 16, 0), 0);
+    EXPECT_EQ(tnd_alloc_free_host(h), 0);
+    // A released primary context left current (what test_cuda_vmm_pool.cpp's
+    // context test does) is as unusable as none.
+    CUcontext ctx = nullptr;
+    ASSERT_EQ(cuDevicePrimaryCtxRetain(&ctx, 0), CUDA_SUCCESS);
+    ASSERT_EQ(cuCtxSetCurrent(ctx), CUDA_SUCCESS);
+    cuDevicePrimaryCtxRelease(0);
+    cuDevicePrimaryCtxRelease(0);  // the retain tnd_alloc_host kept above
+    h = nullptr;
+    EXPECT_EQ(tnd_alloc_host(&h, 1 << 16, 0), 0);
+    EXPECT_EQ(tnd_alloc_free_host(h), 0);
+}
+
 // Growable arrays: reserve, map in place, release.
 TEST_F(TndAllocCApiTest, ArenaReserveCommitRelease) {
     void* base = nullptr;

@@ -10,7 +10,9 @@
 set -eu
 
 # Vast hands the -e variables of the docker options to PID 1; the shell that runs this script may not have them.
-if [ -r /proc/1/environ ]; then
+# `-r` alone is not enough: when PID 1 runs as another user, the mode bits pass but the read is refused
+# ("Permission denied"), and set -e would stop the script there. Read only when a test read succeeds.
+if [ -r /proc/1/environ ] && head -c 1 /proc/1/environ >/dev/null 2>&1; then
     while IFS= read -r -d '' kv; do
         case "$kv" in
             QIX_*=* | HF_TOKEN=* | HF_HOME=*)
@@ -71,7 +73,7 @@ while IFS= read -r -d '' w; do extra+=("$w"); done < <(split_qix_args)
 
 if command -v qix-doctor >/dev/null 2>&1; then
     rc=0
-    qix-doctor >"$log_dir/qix-doctor.log" 2>&1 || rc=$?
+    qix-doctor --model "$QIX_MODEL" >"$log_dir/qix-doctor.log" 2>&1 || rc=$?
     if [ "$rc" != 0 ]; then
         echo "onstart.sh: qix-doctor reported a failure (exit $rc): see $log_dir/qix-doctor.log" >&2
     fi

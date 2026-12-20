@@ -4,13 +4,16 @@
 (prompt tokens, decode rows) grid point by each route; `MixedRouteChooser` takes the cheaper
 price, with a 3 % margin toward the static rule, and corrects a cell's price online only when
 both routes were served there and differ clearly, by at most x1.15
-. Prices and step times are injected; no GPU.
+. In a cell whose two prices are tied it takes the other
+route on a bounded number of steps, so the correction has both routes to compare. Prices and step
+times are injected; no GPU.
 
 Run: ``python -m pytest tests/test_mixed_route.py -q``
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import sys
@@ -133,7 +136,8 @@ class RefinementBoundTest(unittest.TestCase):
 class DeterminismTest(unittest.TestCase):
     """The same table gives the same route for the same shape: two choosers, one built from the
     cache's JSON round trip, over a seeded sequence of shapes; and no decision takes the route
-    its prices call dearer (no exploration)."""
+    its prices call dearer by more than the margin (only a tied cell samples the other route:
+    `TiedCellSamplingTest`)."""
 
     def test_same_shapes_same_routes_and_never_the_dearer_route(self):
         t = make_table(ctxs=(4096, 16384, 65536, DEEP))
@@ -152,6 +156,121 @@ class DeterminismTest(unittest.TestCase):
             dearer = "whole" if tw > ts * (1 + a.MARGIN) else (
                 "split" if ts > tw * (1 + a.MARGIN) else None)
             self.assertNotEqual(r, dearer, (p, d, c))
+
+
+class TiedCellSamplingTest(unittest.TestCase):
+    """A cell whose two prices are within the margin takes the other route on one tied step in
+    `MIN_SAMPLES`, at most `MIN_SAMPLES` times, so the correction can decide it; no other cell
+    does (plan W2, D5; 24,990 mixed steps, every one the static split, 0
+    cells corrected)."""
+
+    P, D, C = 16384, 32, 4096       # whole 383.7 ms, split 392.7 ms: 2.3 %, inside the 3 % margin
+
+    def _run(self, ch, steps, whole_over_price=1.0, static_whole=True):
+        """``steps`` decisions at the tied shape, each served at its price (whole times
+        ``whole_over_price``) and observed at once. The 1-based numbers of the steps that took
+        the route the table did not pick (`MixedRouteChooser.explored` grew)."""
+        t, other = ch.table, []
+        for i in range(1, steps + 1):
+            before = ch.explored
+            route = ch.choose(self.P, self.D, self.C, static_whole)
+            if ch.explored > before:
+                other.append(i)
+            ms = t.price(route, self.P, self.D, self.C) * (whole_over_price if route == "whole"
+                                                         else 1.0)
+            ch.observe(route, self.P, self.D, self.C, ms)
+        return other
+
+    def test_samples_the_other_route_spread_out_then_corrects(self):
+        t = make_table()
+        key = t.cell(self.P, self.C)
+        # the whole route serves 40 % over its price, the split at its price: the table's
+        # near-tie hides a clear loss; 8 split samples let the correction see it
+        ch = MixedRouteChooser(t)
+        other = self._run(ch, 200, whole_over_price=1.4)
+        self.assertEqual(other, [8 * i for i in range(1, 9)])      # one in 8, never back to back
+        self.assertEqual(ch.explored, 8)
+        self.assertAlmostEqual(ch.cells[key]["k"], ch.MAX_FACTOR)  # 1.4 clipped to x1.15
+        self.assertGreaterEqual(ch.flipped, 1)                     # after it, the split is chosen
+        self.assertEqual(ch.choose(self.P, self.D, self.C, True), "split")
+        self.assertIn("8 steps took the other route in 1 tied cells", ch.summary())
+        # no difference: the sampling stops at its 8 steps and the table's choice stands
+        ch = MixedRouteChooser(make_table())
+        other = self._run(ch, 400)
+        self.assertEqual(len(other), 8)
+        self.assertEqual(ch.cells[key]["k"], 1.0)
+        self.assertEqual(ch.choose(self.P, self.D, self.C, True), "whole")
+        # the static rule split (a model with no merged step): the whole route is the one sampled
+        ch = MixedRouteChooser(make_table())
+        self.assertEqual(len(self._run(ch, 400, static_whole=False)), 8)
+
+    def test_no_sampling_where_the_table_separates_or_has_no_price_or_no_timing(self):
+        t = make_table()
+        ch = MixedRouteChooser(t)
+        # split 8 % cheaper at 2,048 tokens; the split 10 % cheaper at 200k context
+        for _ in range(300):
+            self.assertEqual(ch.choose(2048, 32, 4096, False), "split")
+            self.assertEqual(ch.choose(16384, 32, 200000, True), "split")
+        self.assertEqual(ch.explored, 0)
+        # no table: the static rule, nothing to time
+        none = MixedRouteChooser()
+        self.assertEqual({none.choose(self.P, self.D, self.C, True) for _ in range(300)}, {"whole"})
+        self.assertEqual(none.explored, 0)
+        # a shape with no price (an empty prompt row): its residual would have no reference
+        holes = make_table()
+        for r in mr.ROUTES:
+            holes.buckets[4096]["ms"][r][2] = [None] * len(D_GRID)       # the 4,096-token row
+        self.assertTrue(math.isnan(holes.price("whole", 4096, 32, 4096)))
+        un = MixedRouteChooser(holes)
+        self.assertEqual({un.choose(4096, 32, 4096, False) for _ in range(300)}, {"split"})
+        self.assertEqual(un.explored, 0)
+        # a step exactly on a priced grid point, the next prompt row empty: priced (the empty
+        # row has no weight), and between the two points still no price
+        for r in mr.ROUTES:
+            holes.buckets[4096]["ms"][r][2] = [float(whole_ms(4096, d, 4096) if r == "whole"
+                                                     else split_ms(4096, d, 4096)) for d in D_GRID]
+            holes.buckets[4096]["ms"][r][3] = [None] * len(D_GRID)
+        self.assertAlmostEqual(holes.price("whole", 4096, 32, 4096), whole_ms(4096, 32, 4096))
+        self.assertTrue(math.isnan(holes.price("split", 6000, 32, 4096)))
+        # timings never read back: the bound is still 8 steps, 8 apart
+        ch = MixedRouteChooser(make_table())
+        picks = [ch.choose(self.P, self.D, self.C, True) for _ in range(1000)]
+        self.assertEqual([i + 1 for i, r in enumerate(picks) if r == "split"],
+                         [8 * i for i in range(1, 9)])
+
+
+class PromptStepPriceTest(unittest.TestCase):
+    """`mr.prompt_step_ms` feeds `kv_growth.priced_floor_rows`, which divides a lower rung's
+    price by the top rung's. Both must come from the same context buckets (wave-1 review of
+    a bucket with no top price sat in the lower rung's median only)."""
+
+    @staticmethod
+    def table(per_ctx):
+        """``per_ctx``: ``{C: {P: ms or None}}``; both routes and every D column at that ms."""
+        buckets = {}
+        for c, by_p in per_ctx.items():
+            P = sorted(by_p)
+            ms = [[by_p[p]] * 2 for p in P]
+            buckets[c] = {"P": P, "D": [2, 8], "ms": {"whole": ms, "split": ms},
+                          "enq_ms": {r: [[1.0] * 2 for _ in P] for r in mr.ROUTES},
+                          "d_used": [[2, 8] for _ in P]}
+        return RoutePrice(buckets)
+
+    def test_every_rung_is_priced_over_the_buckets_that_price_the_top(self):
+        t = self.table({4096: {4096: 210.0, 8192: 400.0},
+                        16384: {4096: 600.0, 8192: None}})   # P8192 did not fit beside the pool
+        step_ms = mr.prompt_step_ms(t)
+        self.assertEqual(step_ms(8192), 400.0)
+        self.assertEqual(step_ms(4096), 210.0, "not median[210, 600] = 405")
+        self.assertEqual(step_ms(16384), 800.0, "past the grid: the same time per token")
+
+    def test_a_rung_one_of_those_buckets_lacks_has_no_price(self):
+        t = self.table({4096: {4096: 210.0, 8192: 400.0},
+                        16384: {4096: None, 8192: 900.0}})
+        step_ms = mr.prompt_step_ms(t)
+        self.assertEqual(step_ms(8192), 650.0)
+        self.assertIsNone(step_ms(4096), "the floor walk stops at an unpriced rung")
+        self.assertIsNone(mr.prompt_step_ms(self.table({4096: {4096: 1.0, 8192: None}}))(8192))
 
 
 class PriceBatchTest(unittest.TestCase):

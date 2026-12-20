@@ -40,19 +40,24 @@ description: |-
   that is never started for you: set QIX_MODEL in /etc/qix/qix.env, then
   `systemctl enable --now qix`.
 
-# The bundle carries its own Python and libraries, so the package needs only the C library and the tool that adds
-# the `qix` system user. The NVIDIA driver is NOT a dependency: a driver package name differs per distribution and
+# The bundle carries its own Python (with its headers) and libraries, so the package needs only the C library, the
+# tool that adds the `qix` system user, and gcc (with libc6-dev on Debian, whose gcc only recommends it): Triton compiles a small C launcher with gcc at the first start, and
+# without one that start fails. The NVIDIA driver is NOT a dependency: a driver package name differs per distribution and
 # per driver branch, and a container host has none. docs/user/linux-packages.md says which driver to install.
 overrides:
   deb:
     depends:
       - libc6 (>= 2.28)
       - passwd
+      - gcc
+      # Debian's gcc only recommends the C library headers; Triton's launcher includes them.
+      - libc6-dev
       # @runtime-depends-deb@
   rpm:
     depends:
       - glibc >= 2.28
       - shadow-utils
+      - gcc
       # @runtime-depends-rpm@
 
 contents:

@@ -50,11 +50,17 @@ base=$(ls /dist/qix[_-][0-9]*."$fam")
 if [ "$fam" = deb ]; then
     if dpkg -i "$base" >/dev/null 2>&1; then echo "qix installed without its runtime packages"; exit 1; fi
     dpkg -r qix >/dev/null 2>&1 || true
-    dpkg -i /dist/*.deb
+    # apt, not dpkg: it fetches the system dependencies (gcc, libc6-dev), with recommends off as in most images.
+    apt-get update -qq >/dev/null
+    apt-get install -y -qq --no-install-recommends /dist/*.deb >/dev/null
 else
     if rpm -i "$base" >/dev/null 2>&1; then echo "qix installed without its runtime packages"; exit 1; fi
-    rpm -i /dist/*.rpm
+    dnf install -y -q /dist/*.rpm >/dev/null
 fi
+# The compiler the dependencies brought builds C against the libc headers into a shared object, as Triton does. (The
+# stand-in bundle has no real Python, so Python.h is not part of this check; the real bundle carries it.)
+printf "#include <stdio.h>\n#include <dlfcn.h>\nint f(void) { return 0; }\n" > /tmp/launcher.c
+gcc -shared -fPIC /tmp/launcher.c -o /tmp/launcher.so
 test "$(readlink /usr/bin/qix-serve)" = /opt/qix/bin/qix-serve
 qix-serve --help | grep -q "usage: qix-serve"
 id qix

@@ -16,6 +16,24 @@ class Tokenizer;
 namespace tnd {
 namespace tokenize {
 
+class Tokenizer;
+
+// One request's streaming-decode state (the Rust `TndDecodeStream`, see
+// patch_tokenizers.py). Owned by one request; freed with it.
+class DecodeStream {
+public:
+  ~DecodeStream();
+  DecodeStream(const DecodeStream &) = delete;
+  DecodeStream &operator=(const DecodeStream &) = delete;
+
+private:
+  friend class Tokenizer;
+  DecodeStream(void *state, bool skip_special_tokens)
+      : state_(state), skip_special_tokens_(skip_special_tokens) {}
+  void *state_;
+  bool skip_special_tokens_;
+};
+
 class Tokenizer {
 public:
   Tokenizer(std::unique_ptr<tokenizers::Tokenizer> inner,
@@ -32,8 +50,46 @@ public:
   int pool_size() const { return static_cast<int>(slots_.size()); }
 
   std::vector<int32_t> encode(const std::string &text);
+
+  // Encode a text prompt the way Hugging Face's tokenizer(text) does: the
+  // model's leading special tokens (prompt_prefix_ids(), the BOS of Llama,
+  // Mistral and TinyLlama) come first, then encode(text). A text that already
+  // starts with those ids keeps one copy. /v1/completions calls this; chat
+  // does not, because a chat template writes its own BOS into the text.
+  std::vector<int32_t> encode_prompt(const std::string &text);
+
+  // The ids encode_prompt() puts in front of a prompt. Empty for a model whose
+  // tokenizer adds none (Qwen). Set at load, see from_pretrained().
+  const std::vector<int32_t> &prompt_prefix_ids() const {
+    return prompt_prefix_ids_;
+  }
   std::string decode(const std::vector<int32_t> &ids,
                      bool skip_special_tokens = false) const;
+
+  // Streaming decode, one id at a time (the Rust shim's
+  // tokenizers_decode_stream_*). new_decode_stream() returns nullptr when the
+  // build has no stream decode (tokenizers-cpp not patched by
+  // patch_tokenizers.py --with-decode-stream) or the stream handle failed to
+  // load; the caller then keeps the window decode.
+  //
+  // decode_stream_step() feeds one id and appends the text it completes to
+  // *out; it appends nothing while a character is still cut across tokens.
+  // A special id is dropped when the stream skips special tokens, as decode()
+  // drops it. decode_stream_flush() appends what the stream still holds and
+  // empties it. Each returns true when it appended. A stream is used by one
+  // thread at a time; different streams may step concurrently: they share one
+  // tokenizer handle that the step only reads.
+  bool supports_decode_stream() const { return stream_handle_ != nullptr; }
+  std::unique_ptr<DecodeStream> new_decode_stream(bool skip_special_tokens) const;
+  bool decode_stream_step(DecodeStream &s, int32_t id, std::string *out) const;
+  bool decode_stream_flush(DecodeStream &s, std::string *out) const;
+  // Over freed streams (patch_tokenizers.py, TndDecodeStream): decodes that
+  // did not extend the previous window text (upstream's InvalidPrefix);
+  // windows emitted with a cut character because it stayed cut past the
+  // stream's cap; the longest wait of any emit, in ids.
+  static uint64_t decode_stream_invalid_prefix_total();
+  static uint64_t decode_stream_forced_total();
+  static uint64_t decode_stream_max_pending();
 
   std::string decode_incremental(const std::vector<int32_t> &prev_tokens,
                                  const std::vector<int32_t> &new_tokens);
@@ -107,6 +163,10 @@ private:
   Slot &lock_encode_slot(std::unique_lock<std::mutex> &lk);
 
   std::vector<std::unique_ptr<Slot>> slots_;
+  // A separate tokenizer instance (the Rust TokenizerHandle) for streaming
+  // decode. The stream step only reads it, so it needs no slot lock, and the
+  // driver never waits behind decode() or encode(). nullptr = no stream.
+  void *stream_handle_ = nullptr;
   std::atomic<uint32_t> next_encode_{0};
   std::optional<int32_t> eos_token_id_;
   std::optional<int32_t> pad_token_id_;
@@ -114,6 +174,7 @@ private:
   std::unordered_set<int32_t> stop_token_ids_;
   std::string chat_template_;
   bool add_bos_token_ = true;
+  std::vector<int32_t> prompt_prefix_ids_;
   bool harmony_ = false;
   // Special-token ids parsed from tokenizer.json "added_tokens"
   // (special==true). The vendored tokenizers-cpp Decode() has no
@@ -126,6 +187,21 @@ private:
 };
 
 std::string sanitize_tokenizer_blob(const std::string &blob);
+
+// The special-token ids tokenizer.json's post_processor puts in front of a
+// single sequence: the SpecialToken items of a TemplateProcessing "single"
+// template that come before the "$A" sequence, found at the top level or inside
+// a "Sequence" post_processor. Empty when there is no TemplateProcessing or the
+// blob does not parse. Tokens after "$A" are not returned.
+std::vector<int32_t> template_prefix_ids(const std::string &tokenizer_json);
+
+// The prefix encode_prompt() uses, from the template's prefix and
+// tokenizer_config.json. add_bos_token = false removes the BOS id from the
+// prefix; add_bos_token = true adds it when the template has no prefix, as
+// transformers' Llama tokenizer does. Unset leaves the template's prefix.
+std::vector<int32_t> resolve_prompt_prefix(std::vector<int32_t> template_prefix,
+                                           std::optional<bool> add_bos_token,
+                                           std::optional<int32_t> bos_token_id);
 
 } // namespace tokenize
 } // namespace tnd

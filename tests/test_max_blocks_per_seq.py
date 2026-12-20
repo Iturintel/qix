@@ -49,6 +49,22 @@ class TestDefaultMaxBlocksPerSeq(unittest.TestCase):
         # architectures (documented).
         self.assertEqual(_default_max_blocks_per_seq(cfg, block_size=16), 128)
 
+    def test_wrapper_config_reads_its_text_config_window(self):
+        # Qwen3.6's wrapper config holds no max_position_embeddings; text_config holds 262144.
+        # Before 2026-12-14 this fell back to 128 blocks (2,048 tokens) and the server
+        # rejected every prompt longer than that.
+        from tnd.config import _default_max_blocks_per_seq
+        text = MagicMock(spec=["max_position_embeddings"])
+        text.max_position_embeddings = 262144
+        wrapper = MagicMock(spec=["text_config"])
+        wrapper.text_config = text
+        self.assertEqual(_default_max_blocks_per_seq(wrapper, block_size=16), 16384)
+        # A wrapper that states the window itself keeps it (the outer value wins).
+        outer = MagicMock(spec=["max_position_embeddings", "text_config"])
+        outer.max_position_embeddings = 32768
+        outer.text_config = text
+        self.assertEqual(_default_max_blocks_per_seq(outer, block_size=16), 2048)
+
     def test_ceiling_caps_huge_context(self):
         from tnd.config import _default_max_blocks_per_seq
         cfg = MagicMock(spec=["max_position_embeddings"])

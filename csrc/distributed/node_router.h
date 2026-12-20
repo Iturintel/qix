@@ -689,8 +689,11 @@ public:
   NodeRouter(const NodeRouter &) = delete;
   NodeRouter &operator=(const NodeRouter &) = delete;
 
-  // Bind (port 0 picks a free port); returns the bound port, or -1.
+  // Bind (port 0 picks a free port); returns the bound port, or -1. The socket
+  // takes SO_REUSEADDR only, so a port another process listens on fails.
   int bind();
+  // "cannot bind <host>:<port>: <reason>" after a failed bind(); empty otherwise.
+  const std::string &bind_error() const { return bind_error_; }
   // Serve on the bound socket until stop(). Starts the health monitor and the
   // `stats` thread. Returns at once, serving nothing, when stop() already ran.
   void serve();
@@ -732,6 +735,7 @@ private:
   bool seats_vram_only_ = false;
   NodeRouterPolicy policy_;
   std::unique_ptr<Impl> impl_;
+  std::string bind_error_;
   const tnd_admission_v1 *identity_ = nullptr;
   void *identity_ctx_ = nullptr;
   // The router's own request ids for its identity calls on the inference

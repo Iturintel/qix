@@ -28,7 +28,9 @@ vLLM
   Files: python/tnd/kernels/fused_moe_triton.py (from v0.10.1.1,
   modified), python/tnd/rotary_embedding.py (adapted; upstream version
   not named); csrc/quant/fp8_gemm_cutlass.cu (rewritten after
-  csrc/quantization/cutlass_w8a8/scaled_mm_c2x.cuh, v0.6.3)
+  csrc/quantization/cutlass_w8a8/scaled_mm_c2x.cuh, v0.6.3);
+  python/tnd/kernels/configs/triton_3_6_0/E=256,N=512,
+  device_name=NVIDIA_H100_80GB_HBM3.json (commit 47d4570, unchanged)
   License: Apache-2.0. Copyright contributors to the vLLM project.
 
 FlashInfer

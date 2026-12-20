@@ -117,6 +117,17 @@ public:
         return d;
     }
 
+    // KV blocks the pool may still map: what decide() could ever ask for, the
+    // room above the floor rung and the reserve, at most `grow_room`. 0 when the
+    // budget is off or the runner said the pool cannot grow (grow_room 0), as
+    // for a fixed pool (tensor parallelism, no KV growth).
+    int64_t growable_blocks() const {
+        if (!on() || grow_room_ <= 0)
+            return 0;
+        const int64_t spare = (headroom_ - floor_bytes_ - reserve_) / block_bytes_;
+        return std::max<int64_t>(0, std::min(spare, grow_room_));
+    }
+
     const std::vector<std::pair<int32_t, int64_t>>& ladder() const { return ladder_; }
     int64_t headroom() const { return headroom_; }
     int64_t floor_bytes() const { return floor_bytes_; }

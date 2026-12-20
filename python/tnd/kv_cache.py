@@ -276,6 +276,57 @@ class PagedKVCache:
         # allocator it goes back to the caching pool.
         del old
 
+    def host_tier_spec(self, model=None):
+        """Declarative `tnd.kv_host_tier.HostTierSpec` for this dense paged pool.
+
+        If ``model`` defines ``host_tier_spec(kv_cache)``, delegates to it (for
+        example, hybrid models adding state checkpoint planes). Otherwise
+        returns the dense block pool, preserving legacy ``host_tier_tensors`` /
+        ``host_tier_tags`` hooks and recording ``refill_tokens`` when a window
+        ring is attached."""
+        if model is not None:
+            fn = getattr(model, "host_tier_spec", None)
+            if callable(fn):
+                return fn(self)
+        from tnd.kv_host_tier import (
+            HostTierSpec, StateCheckpointPolicy, WindowPlanePolicy, dense_pool_tensors,
+        )
+        spaces = {"blocks": dense_pool_tensors(self)}
+        extra = getattr(model, "host_tier_tensors", None)
+        for name, tensors in (extra() if callable(extra) else {}).items():
+            if name != "planes" or not tensors:
+                raise ValueError(
+                    f"{type(model).__name__}.host_tier_tensors: the only extra index "
+                    f"space is a non-empty 'planes', got {name!r} with {len(tensors)} tensor(s)"
+                )
+            spaces[name] = list(tensors)
+        plane_policy = None
+        if "planes" in spaces:
+            tag_hook = getattr(model, "host_tier_tags", None)
+            tags = (tag_hook() if callable(tag_hook) else {}) or {}
+            if "planes" in tags:
+                toks, why = model.host_tier_plane_session()
+                plane_policy = StateCheckpointPolicy(
+                    tags=tags["planes"], session_tokens=int(toks), session_why=str(why),
+                )
+            else:
+                plane_policy = WindowPlanePolicy()
+        ring = getattr(self, "window_ring", None)
+        refill_tokens = 0
+        if ring is not None and hasattr(ring, "layout") and callable(
+                getattr(ring.layout, "refill_blocks", None)):
+            refill_tokens = int(ring.layout.refill_blocks(self.block_size)) * int(self.block_size)
+        space = getattr(self, "space", None)
+        mapped = (lambda: space.blocks) if getattr(space, "blocks", None) is not None else None
+        return HostTierSpec(
+            family="dense",
+            spaces=spaces,
+            logical_gpu_blocks=int(self.num_blocks),
+            mapped_blocks=mapped,
+            plane_policy=plane_policy,
+            refill_tokens=refill_tokens,
+        )
+
 
 class WindowRingKV:
     """The window layers' KV pool of a model with a window ring (gpt-oss).
@@ -334,6 +385,20 @@ class ArenaOwnedKVCache(PagedKVCache):
 
     def resize(self, new_num_blocks: int) -> None:        # the arenas are the model's
         self.num_blocks = int(new_num_blocks)
+
+    def host_tier_spec(self, model=None):
+        """Delegate host-tier declaration to the owning model's ``host_tier_spec``."""
+        if model is None:
+            raise ValueError(
+                f"{type(self).__name__} needs the model to declare its arena host_tier_spec"
+            )
+        fn = getattr(model, "host_tier_spec", None)
+        if not callable(fn):
+            raise NotImplementedError(
+                f"kv host tier: {type(model).__name__} does not implement host_tier_spec "
+                f"for {type(self).__name__}"
+            )
+        return fn(self)
 
 class MLAPagedKVCache:
     """Manages a paged latent KV cache for Multi-head Latent Attention (MLA).
@@ -460,6 +525,25 @@ class MLAPagedKVCache:
 
     def memory_bytes(self) -> int:
         return self.cache.nelement() * self.cache.element_size()
+
+    def host_tier_spec(self, model=None):
+        """Declarative `tnd.kv_host_tier.HostTierSpec` for the MLA latent pool.
+
+        Layout is ``[num_layers, num_blocks, block_size, latent_dim]`` (block
+        axis 1). Supports growable ``KvSpace`` pools via ``mapped_blocks``."""
+        if model is not None:
+            fn = getattr(model, "host_tier_spec", None)
+            if callable(fn):
+                return fn(self)
+        from tnd.kv_host_tier import HostTierSpec, PoolTensor
+        space = getattr(self, "space", None)
+        mapped = (lambda: space.blocks) if getattr(space, "blocks", None) is not None else None
+        return HostTierSpec(
+            family="mla",
+            spaces={"blocks": [PoolTensor("latent", lambda: self.cache, axis=1)]},
+            logical_gpu_blocks=int(self.num_blocks),
+            mapped_blocks=mapped,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1190,6 +1274,19 @@ class V4PagedKVCache:
                 f"table and the entry count disagree; gathering anyway would "
                 f"read another sequence's KV.")
         return (block_ids.to(device=device)[blk].long() * epb + off).long()
+
+    def host_tier_spec(self, model=None):
+        """Declarative `tnd.kv_host_tier.HostTierSpec` for DeepSeek-V4.
+
+        Delegates to ``model.host_tier_spec(self)`` when available, else builds
+        the spec from `tnd.kv_host_tier.v4_host_tier_spec`."""
+        if model is None:
+            raise ValueError("a DeepSeek-V4 cache needs the model for its window arena")
+        fn = getattr(model, "host_tier_spec", None)
+        if callable(fn):
+            return fn(self)
+        from tnd.kv_host_tier import v4_host_tier_spec
+        return v4_host_tier_spec(self, model)
 
 
 # ---------------------------------------------------------------------------

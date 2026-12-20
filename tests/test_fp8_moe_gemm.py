@@ -558,9 +558,9 @@ class TestLoaderQuantizeAtLoad(_TinyGlmCheckpointBase):
         self.assertIsNotNone(report["worst"])
         json.dumps(report)  # JSON-serializable for the rig artifact
 
-    def test_dims_not_divisible_abort(self):
-        """moe_intermediate=64 (w2 cols 64 % 128 != 0) aborts loudly with the
-        remedy at residency setup."""
+    def test_width_off_the_block_is_padded(self):
+        """moe_intermediate=64 (64 % 128 != 0) refused before 2026-12-16; it now
+        pads to 128 with zero rows of gate/up and zero columns of down."""
         with tempfile.TemporaryDirectory() as tmp:
             tensors = {k: v.to(self.torch.bfloat16)
                        for k, v in self.orig_sd.items()}
@@ -576,11 +576,16 @@ class TestLoaderQuantizeAtLoad(_TinyGlmCheckpointBase):
                 json.dump(cfg_json, f, indent=2)
             from safetensors.torch import save_file
             save_file(tensors, os.path.join(tmp, "model.safetensors"))
-            with self.assertRaises(RuntimeError) as cm:
-                self._load(tmp, {"TND_EXPERT_FP8_RESIDENT": "1"})
-        msg = str(cm.exception)
-        self.assertIn("TND_EXPERT_FP8_RESIDENT", msg)
-        self.assertIn("multiple of 128", msg)
+            model, _ = self._load(tmp, {"TND_EXPERT_FP8_RESIDENT": "1"})
+        moe = model.layers[1].mlp
+        self.assertEqual(tuple(moe.w1.shape), (8, 256, 128))
+        self.assertEqual(tuple(moe.w2.shape), (8, 128, 128))
+        from tnd.kernels.fp8_moe_quant import dequant_probe
+        w1 = dequant_probe(moe.w1, moe.w1_scale).float()
+        w2 = dequant_probe(moe.w2, moe.w2_scale).float()
+        self.assertEqual(0.0, w1[:, 64:128].abs().max().item())
+        self.assertEqual(0.0, w1[:, 192:256].abs().max().item())
+        self.assertEqual(0.0, w2[:, :, 64:128].abs().max().item())
 
     def test_ep_shard_then_quantize(self):
         """EP=2 rank 1: only the LOCAL experts [4, 8) quantize into a

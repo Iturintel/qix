@@ -56,12 +56,14 @@ def test_footprint_counts_the_private_pool_and_the_workspace(monkeypatch):
     r = object.__new__(pcg.PrefillCUDAGraphRunner)
     r._pool = (0, 7)
     r._fi_shared_workspace = torch.zeros(1000, dtype=torch.uint8)
+    # the static input block of the prompt graph (plan W2.5): 10 int64 = 80 bytes
+    r._inputs = types.SimpleNamespace(device_block=torch.zeros(10, dtype=torch.int64))
     monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda: [
         {"segment_pool_id": (0, 7), "total_size": 4 << 20, "allocated_size": 3 << 20},
         {"segment_pool_id": (0, 7), "total_size": 2 << 20, "allocated_size": 0},
         {"segment_pool_id": (0, 0), "total_size": 64 << 20, "allocated_size": 64 << 20},
     ])
-    assert r.footprint() == ((6 << 20) + 1000, (3 << 20) + 1000)
+    assert r.footprint() == ((6 << 20) + 1080, (3 << 20) + 1080)
 
 
 def test_the_hold_is_dropped_and_its_memory_returned(monkeypatch):

@@ -74,7 +74,7 @@ _COVERED = frozenset({
     "paged_attention_v1", "paged_attention_v2", "paged_attention_cascade",
     "paged_attention_cascade_graph", "reshape_and_cache", "reshape_and_cache_mla",
     "block_table_to_csr", "apply_grammar_penalty", "fused_greedy_sample",
-    "fused_penalties", "fused_sample", "batched_sampling",
+    "fused_penalties", "fused_sample", "batched_sampling", "spec_verify",
     "rmsnorm", "fused_add_rmsnorm",
 })
 
@@ -220,6 +220,35 @@ def fused_greedy_sample(logits, bitmasks, eos_ids, next_tokens, finished):
                                 _dl(next_tokens), _dl(finished), _stream())
     else:
         torch.ops.tnd_paged.fused_greedy_sample(logits, bitmasks, eos_ids, next_tokens, finished)
+
+
+def fused_sample(logits, bitmasks, temperatures, top_ks, top_ps, min_ps,
+                 seeds, offsets, eos_ids, next_tokens, finished):
+    if _TORCHFREE:
+        _pc.fused_sample(_dl(logits), _dl(bitmasks), _dl(temperatures),
+                         _dl(top_ks), _dl(top_ps), _dl(min_ps), _dl(seeds),
+                         _dl(offsets), _dl(eos_ids), _dl(next_tokens),
+                         _dl(finished), _stream())
+    else:
+        torch.ops.tnd_paged.fused_sample(logits, bitmasks, temperatures, top_ks,
+                                         top_ps, min_ps, seeds, offsets, eos_ids,
+                                         next_tokens, finished)
+
+
+def spec_verify(logits, logit_offsets, draft_tokens, spec_k, temperatures,
+                top_ks, top_ps, min_ps, seeds, offsets, ignore_eos, eos_ids,
+                packed_out):
+    if _TORCHFREE:
+        _pc.spec_verify(_dl(logits), _dl(logit_offsets), _dl(draft_tokens),
+                        _dl(spec_k), _dl(temperatures), _dl(top_ks),
+                        _dl(top_ps), _dl(min_ps), _dl(seeds), _dl(offsets),
+                        _dl(ignore_eos), _dl(eos_ids), _dl(packed_out),
+                        _stream())
+    else:
+        torch.ops.tnd_paged.spec_verify(logits, logit_offsets, draft_tokens,
+                                        spec_k, temperatures, top_ks, top_ps,
+                                        min_ps, seeds, offsets, ignore_eos,
+                                        eos_ids, packed_out)
 
 
 def fused_penalties(logits, output_tokens, output_lens, rep_penalties, freq_penalties, pres_penalties):

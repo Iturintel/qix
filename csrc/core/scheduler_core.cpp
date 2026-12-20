@@ -420,6 +420,8 @@ void SchedulerCore::take_spec_slot_(RequestState &req) {
   assert(!free_spec_slots_.empty() && "admitted a drafting request with no slot");
   req.spec_slot = free_spec_slots_.back();
   free_spec_slots_.pop_back();
+  if (spec_proposer_)
+    spec_proposer_->reset_slot(req.spec_slot);
 }
 
 int32_t SchedulerCore::live_spec_slot(uint64_t req_id) const {
@@ -434,11 +436,18 @@ int32_t SchedulerCore::live_spec_slot(uint64_t req_id) const {
 void SchedulerCore::release_spec_slot_(RequestState &req) {
   if (req.spec_slot < 0)
     return;
+  if (spec_proposer_)
+    spec_proposer_->reset_slot(req.spec_slot);
   free_spec_slots_.push_back(req.spec_slot);
   req.spec_slot = -1;
 }
 
 void SchedulerCore::release_slot_(RequestState &req) {
+  // The request leaves its blocks (back to waiting_, or finished):
+  // free_request releases any checkpoint hold with them.
+  req.ckpt_restore_plane = -1;
+  req.ckpt_restore_tokens = 0;
+  req.ckpt_save_due = 0;
   if (req.slot < 0)
     return;
   free_slots_.push_back(req.slot);
@@ -491,6 +500,10 @@ void SchedulerCore::add_request(uint64_t req_id, const int32_t *tokens,
   req.fit_need_blocks = 0;
   req.lpm_hold = false;
   req.held_blocks = 0;
+  req.ckpt_restore_plane = -1;
+  req.ckpt_restore_tokens = 0;
+  req.ckpt_restore_missed = false;
+  req.ckpt_save_due = 0;
   req.task = task;
   req.token_ids.reserve(n + max_output);
   req.token_ids.assign(tokens, tokens + n);
@@ -515,6 +528,9 @@ void SchedulerCore::add_request(uint64_t req_id, const int32_t *tokens,
     hasher.append_tokens(tokens, n, req.block_hash_lo.data(),
                          req.block_hash_hi.data());
   }
+  if (task == TaskType::GENERATE && block_mgr_.state_checkpoints_enabled())
+    measure_turn_tail_(tokens, n);
+  req.turn_tail = turn_tail_;
   // KV demand: which conversation this prompt continues (kv_demand.h).
   req.demand_conv = -1;
   req.admitted_step = -1;
@@ -557,8 +573,14 @@ void SchedulerCore::add_request(uint64_t req_id, const int32_t *tokens,
     RequestView view = make_view(req);
     req.priority = policy_.priority_fn(view);
   } else {
-    // Default FCFS: lower arrival time = higher priority
-    req.priority = static_cast<double>(req.arrival_time_ns / 1000000.0);
+    // Default FCFS: earlier arrival = higher priority. The arrival ordinal,
+    // not the steady_clock ms: the waiting keys add the priority to large
+    // bases (kAgedBase, kLagBase, -hits x 1e6), where a ms-since-boot value
+    // (~1e9 after 27 days up) lost its low digits. Requests that arrived
+    // close together then tied, the heap position broke the tie, and arrival
+    // order was lost by an amount that grew with host uptime. The ordinal is
+    // an integer below 2^53, exact in a double at every base used here.
+    req.priority = static_cast<double>(++arrival_seq_);
   }
 
   req_id_to_idx_[req_id] = idx;
@@ -569,6 +591,50 @@ void SchedulerCore::add_request(uint64_t req_id, const int32_t *tokens,
   // queue unclassed, so the order is today's.
   req.client_priority = priority;
   waiting_.push(req.priority, idx, priority);
+}
+
+// turn_tail_tokens(): how many tokens at the end of a prompt the
+// conversation's next prompt does not repeat. A chat template ends every
+// prompt with a generation prompt; the next turn renders that assistant turn
+// without it, so the next prompt repeats the previous one up to len - tail and
+// differs there. Measured on a true continuation: a recent prompt of length L
+// whose block [L - 2B, L - B) this prompt repeats at the same positions
+// (B = block_size_). Then the tail is B minus the tokens of [L - B, L) this
+// prompt repeats. A prompt that continues no recent prompt changes nothing; a
+// retry (it repeats the whole end) measures 0. A drop of a block or more is not
+// measured (the earlier edge is then already the turn's last full block).
+// O(max_num_seqs_ * block_size_) per request.
+void SchedulerCore::measure_turn_tail_(const int32_t *tokens, int32_t n) {
+  const int32_t B = block_size_;
+  if (tokens == nullptr || n <= 0 || B <= 0)
+    return;
+  for (size_t k = 0; k < turn_refs_.size(); ++k) {
+    const TurnRef &ref = turn_refs_[(turn_ref_next_ + turn_refs_.size() - 1 - k) %
+                                    turn_refs_.size()];
+    const int32_t L = ref.len;
+    if (L < 2 * B || n < L - B + 1)
+      continue;
+    if (!std::equal(ref.end.begin(), ref.end.begin() + B, tokens + (L - 2 * B)))
+      continue;
+    int32_t m = 0;
+    while (m < B && L - B + m < n && tokens[L - B + m] == ref.end[B + m])
+      ++m;
+    if (m < B && L - B + m >= n)
+      continue;  // this prompt stops inside the previous one: not a next turn
+    turn_tail_ = B - m;
+    break;
+  }
+  if (n < 2 * B)
+    return;
+  const size_t slots = static_cast<size_t>(std::max(1, max_num_seqs_));
+  if (turn_refs_.size() < slots) {
+    turn_refs_.emplace_back();
+    turn_ref_next_ = turn_refs_.size() - 1;
+  }
+  TurnRef &slot = turn_refs_[turn_ref_next_];
+  slot.len = n;
+  slot.end.assign(tokens + (n - 2 * B), tokens + n);
+  turn_ref_next_ = (turn_ref_next_ + 1) % slots;
 }
 
 void SchedulerCore::extend_block_hashes(RequestState &req) {
@@ -893,7 +959,42 @@ void SchedulerCore::set_overlap_mode(bool on) {
 void SchedulerCore::set_spec_overlap_ok(bool ok) {
   assert((ok == spec_overlap_ok_ || num_spec_requests_ == 0) &&
          "set_spec_overlap_ok changed while a drafting request exists");
+  if (ok && spec_proposer_ != nullptr) {
+    throw std::logic_error(
+        "set_spec_overlap_ok(true) is incompatible with C++ host-side "
+        "speculative proposer (overlap spec frames are for device-side MTP)");
+  }
   spec_overlap_ok_ = ok;
+}
+
+void SchedulerCore::enable_ngram_proposer(const NgramProposerConfig &cfg) {
+  if (spec_overlap_ok_) {
+    throw std::logic_error(
+        "enable_ngram_proposer is incompatible with spec_overlap_ok "
+        "(host-side drafting requires confirmed tokens before proposing)");
+  }
+  NgramProposerConfig eff = cfg;
+  if (eff.max_num_seqs < max_num_seqs_)
+    eff.max_num_seqs = max_num_seqs_;
+  spec_proposer_ = std::make_unique<NgramSuffixProposer>(eff);
+  if (eff.governor_enabled) {
+    spec_governor_ =
+        std::make_unique<SpecBudgetGovernor>(spec_proposer_->max_spec_tokens());
+  } else {
+    spec_governor_.reset();
+  }
+  const int32_t stride = spec_proposer_->max_spec_tokens();
+  result_.spec_draft_stride = stride;
+  result_.spec_draft_tokens.assign(
+      static_cast<size_t>(max_num_seqs_) * static_cast<size_t>(stride), 0);
+}
+
+void SchedulerCore::disable_ngram_proposer() {
+  spec_proposer_.reset();
+  spec_governor_.reset();
+  result_.has_cpp_drafts = false;
+  result_.spec_draft_stride = 0;
+  result_.spec_draft_tokens.clear();
 }
 
 int32_t SchedulerCore::fit_output_reserve(int32_t max_output_tokens) const {
@@ -1088,10 +1189,100 @@ void SchedulerCore::set_lpm_hold(bool on) {
   }
 }
 
+void SchedulerCore::set_kv_host_arrival_order(bool on) {
+  host_arrival_on_ = on;
+  if (on)
+    sync_seat_order_();
+}
+
+// The preconditions name what the order replaces (LPM scheduling or the stay set), what it needs
+// (the fit cap and prefix caching, as the stay set does) and what it was measured with (no EP
+// convoy: the replay ran one engine). The comparison is the KV the conversations in play need
+// against what the GPU pool and the host slots hold together.
+SchedulerCore::SeatOrder SchedulerCore::seat_order() const {
+  if (!host_arrival_on_ || !enable_caching_ || !fit_cap_ || ep_convoy_ ||
+      (!lpm_scheduling_ && !stay_on_) ||
+      !block_mgr_.host_tier_enabled() || !block_mgr_.host_spill_open())
+    return SeatOrder::kStaySet;
+  const int64_t host_tokens =
+      int64_t{block_mgr_.host_slots().size()} * block_size_;
+  if (host_tokens <= 0)
+    return SeatOrder::kStaySet;
+  const int64_t pool_tokens = kv_pool_tokens();
+  const int64_t seen_tokens = demand_last_.tokens + stay_waiting_tokens_;
+  const int32_t seen_convs = demand_last_.conversations + stay_waiting_convs_;
+  const int32_t in_play = fair_share_convs_();
+  int64_t est_tokens = seen_tokens;
+  if (seen_tokens == 0) {
+    int64_t wait_blocks = 0;
+    for (const auto &e : waiting_.entries())
+      wait_blocks += need_blocks_(requests_[e.second]);
+    est_tokens = (running_need_blocks_ + wait_blocks) * block_size_;
+  } else if (seen_convs > 0 && in_play > seen_convs) {
+    est_tokens = static_cast<int64_t>(
+        std::ceil(double(seen_tokens) * double(in_play) / double(seen_convs)));
+  }
+  // UNMEASURED threshold: live conversation demand against pool + host token
+  // capacity, avoiding HostSlotPool::used() which never shrinks when load drops.
+  if (est_tokens > pool_tokens + host_tokens)
+    return SeatOrder::kStaySet;
+  if (block_mgr_.planes_enabled()) {
+    const int32_t plane_slots = block_mgr_.host_tier_stats().num_plane_slots;
+    if (plane_slots > 0 &&
+        in_play > block_mgr_.num_window_planes() + plane_slots)
+      return SeatOrder::kStaySet;
+  }
+  return SeatOrder::kArrival;
+}
+
+void SchedulerCore::sync_seat_order_() {
+  if (seat_order() != SeatOrder::kArrival)
+    return;
+  while (!lpm_holders_.empty())
+    release_hold_(lpm_holders_.back());
+  if (!stay_.empty()) {
+    for (auto &kv : stay_) {
+      if (!kv.second.blocks.empty()) {
+        stay_spill_(kv.second.blocks.data(),
+                    static_cast<int32_t>(kv.second.blocks.size()));
+        stay_unpin_(kv.second);
+      }
+    }
+    stay_.clear();
+    stay_idle_fifo_.clear();
+    stay_rotate_deficit_ = 0;
+    stay_rotate_min_served_ = 0;
+  }
+  if (lpm_dirty_ && !waiting_.empty()) {
+    waiting_indices_scratch_.clear();
+    for (const auto &e : waiting_.entries())
+      waiting_indices_scratch_.push_back(e.second);
+    for (int32_t req_idx : waiting_indices_scratch_)
+      waiting_.update_priority_if_changed(req_idx, requests_[req_idx].priority);
+  }
+  lpm_dirty_ = false;
+}
+
 void SchedulerCore::set_kv_stay_set(bool on) {
   stay_on_ = on;
   if (!on)
     release_stay_set();
+}
+
+// Once per step (schedule_impl_, after the spill gate's update). The stats count the steps the
+// order is in force and its flips; sync_seat_order_() spills and unpins the stay set, lets go of
+// the LPM holds and puts every waiting key back to its arrival priority while it is.
+void SchedulerCore::seat_order_step_() {
+  const bool now = seat_order() == SeatOrder::kArrival;
+  if (now)
+    ++arrival_order_steps_;
+  if (now != arrival_in_force_) {
+    arrival_in_force_ = now;
+    ++arrival_order_flips_;
+    if (now)
+      lpm_dirty_ = true;  // Phase 1.5 keys from the steps before must go back to arrival order
+  }
+  sync_seat_order_();
 }
 
 void SchedulerCore::release_stay_set() {
@@ -1314,6 +1505,8 @@ bool SchedulerCore::stay_pin_(int32_t req_idx, const RequestState &req,
 }
 
 double SchedulerCore::stay_rounds_in_force_() const {
+  if (seat_order() == SeatOrder::kArrival)
+    return 0.0;
   if (stay_rounds_ > 0.0)
     return stay_rounds_;
   // UNMEASURED (see kStayHostTierRounds): with the host tier on, a dropped
@@ -1421,6 +1614,8 @@ bool SchedulerCore::set_request_wait_budget_steps(uint64_t req_id, int64_t steps
 int64_t SchedulerCore::stay_bound_steps() const {
   if (lpm_age_steps_ > 0)
     return lpm_age_steps_;
+  if (seat_order() == SeatOrder::kArrival)
+    return -1;
   const double rounds = stay_rounds_in_force_();
   const double factor = stay_wait_factor_in_force_();
   const bool share = fair_share_in_force_();
@@ -1505,6 +1700,9 @@ SchedulerCore::StaySetStats SchedulerCore::stay_set_stats() const {
   s.lag_rotations = stay_lag_rotations_;
   s.lag_skips = stay_lag_skips_;
   s.pin_passes = stay_pin_passes_;
+  s.arrival_order = seat_order() == SeatOrder::kArrival;
+  s.arrival_order_steps = arrival_order_steps_;
+  s.arrival_order_flips = arrival_order_flips_;
   s.wait_factor = stay_wait_factor_in_force_();
   s.miss_wait_steps = stay_miss_wait_ema_;
   s.turn_steps = share_on ? double(fair_share_steps_())
@@ -1523,9 +1721,106 @@ const ScheduleResult &SchedulerCore::schedule() {
   assert((!overlap_mode_ || num_spec_requests_ == 0 || spec_overlap_ok_) &&
          "overlap mode is incompatible with speculative decoding (#7) "
          "unless set_spec_overlap_ok");
+  assert((!frames_on_() || spec_proposer_ == nullptr) &&
+         "host-side C++ spec proposer is incompatible with overlap spec frames");
   // Two compiled copies, as fold_rows_: without set_spec_overlap_ok the
   // schedule carries none of the tracked-row code.
   return frames_on_() ? schedule_impl_<true>() : schedule_impl_<false>();
+}
+
+int32_t SchedulerCore::cut_to_save_edge(int32_t start, int32_t num_new,
+                                        int32_t block_size, bool checkpoints_on,
+                                        int32_t tail) {
+  if (!checkpoints_on || block_size <= 0 || num_new <= 1)
+    return num_new;
+  const int32_t end = start + num_new;
+  // The edge the next turn can reach: the last edge at or before end - tail
+  // (turn_tail_tokens). tail = 0 and an aligned end: no cut.
+  const int32_t edge = (std::max(0, end - std::max(0, tail)) / block_size) * block_size;
+  if (edge == end)
+    return num_new;
+  // Both halves keep at least 2 tokens. A 1-token row is labelled a decode
+  // row (label_row), and hand_restore_planes_ sets ckpt_save_due only after
+  // a prefill row: a 1-token cut row would cost a step and save nothing. A
+  // 1-token tail would turn the prompt's last row decode-shaped, a row shape
+  // that otherwise only a token-budget cut makes.
+  if (edge - start < 2 || end - edge < 2)
+    return num_new;
+  return edge - start;
+}
+
+// After every row of the step is final (apply_decode_hold_ may drop rows), so
+// a plane reaches exactly one returned row: the first row of its request that
+// leaves schedule(). A row dropped before that keeps the plane pending on the
+// request for the next schedule.
+//
+// Order against the host tier: schedule_impl_ calls this before it takes the
+// host copy lists (take_host_copies). checkpoint_block takes a plane from an
+// older block when none is free, and with the host tier on that take lists a
+// spill of the older block's state. The runner copies a step's spills before
+// its saves, so the spill must ride with this step: listed after the
+// hand-over, it would run in the next step, after this step's save had
+// overwritten the plane, and store the new state under the old block's hash.
+// A plane attached here is save-pending until take_host_copies, so no later
+// take_plane in this call spills it before its own bytes exist
+// (BlockManager::plane_save_pending_).
+//
+// Save side (H6c). A prompt row that ends on a block edge sets
+// ckpt_save_due to that edge. The request's next returned row starts there:
+// its slot holds the state after exactly ckpt_save_due tokens until that
+// row's forward runs, and the block that ends there is hashed by then (the
+// fold of the synchronous loop, or commit_scheduled in overlap mode, both
+// before this schedule). So checkpoint_block attaches a plane here and the
+// row names it; the model copies the slot into it before the forward. A row
+// that starts anywhere else (a preemption, a resume) drops the due save.
+//
+// Turn end. The save at the prompt's last block edge before its turn tail
+// (turn_end_edge_: num_prompt_tokens - turn_tail_tokens(), rounded down to a
+// block) is the one the conversation's next turn hits, so it
+// goes in the end class (checkpoint_block turn_end): take_plane takes interior
+// planes first, and checkpoint_block refuses a chunk-edge save rather than
+// take an end plane, so only a later turn end can evict it.
+// Every earlier edge of a chunked prompt, and every row of a request that was
+// ever preempted (resume_target > 0), keeps the interior class. Run
+// (1x H200, Qwen3.6-35B-A3B, c64): without this mark the node
+// ended with cached_end=0 and 9,028 planes evicted; the returning-turn hit
+// rate fell from 99% (c32) to 35%.
+void SchedulerCore::hand_restore_planes_() {
+  if (!block_mgr_.state_checkpoints_enabled())
+    return;
+  save_rows_.clear();
+  for (int32_t i = 0; i < result_.num_scheduled; ++i) {
+    const int32_t req_idx = result_.req_indices[i];
+    RequestState &r = requests_[req_idx];
+    result_.restore_plane[i] = r.ckpt_restore_plane;
+    r.ckpt_restore_plane = -1;
+    const int32_t start = result_.num_computed_tokens[i];
+    int32_t plane = -1;
+    if (r.ckpt_save_due > 0 && start == r.ckpt_save_due) {
+      const bool turn_end =
+          r.resume_target == 0 && start == turn_end_edge_(r.num_prompt_tokens, r.turn_tail);
+      plane = block_mgr_.checkpoint_block(req_idx, start, turn_end);
+    }
+    r.ckpt_save_due = 0;
+    result_.save_plane[i] = plane;
+    if (plane >= 0)
+      save_rows_.push_back(i);
+    if (result_.is_prefill[i]) {
+      const int32_t end = start + result_.num_scheduled_tokens[i];
+      if (end > 0 && end % block_size_ == 0)
+        r.ckpt_save_due = end;
+    }
+  }
+  // checkpoint_block may take the LRU's oldest plane, which can be one an
+  // earlier row of this loop attached: the plane then belongs to the later
+  // block. A plane named twice keeps only its last row (two rows on the same
+  // block save the same state, so dropping the first loses nothing).
+  for (size_t a = 0; a < save_rows_.size(); ++a)
+    for (size_t b = a + 1; b < save_rows_.size(); ++b)
+      if (result_.save_plane[save_rows_[a]] == result_.save_plane[save_rows_[b]]) {
+        result_.save_plane[save_rows_[a]] = -1;
+        break;
+      }
 }
 
 // schedule(); kTrackFrames is frames_on_() (row_ahead, waits_for_room).
@@ -1535,6 +1830,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
   // the decision is O(1).
   if (spill_gate_on_)
     spill_gate_update_();
+  seat_order_step_();
   // Fair admission: the measured step time of the deadline rule. A gap that
   // follows a step with no work (an idle engine) is not a step time.
   if (fair_active_()) {
@@ -1831,6 +2127,37 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
   // holds a grammar: then the loop below does what it did before.
   const bool hold_grammar = overlap_mode_ && num_grammar_requests_ > 0;
 
+  // C++ speculative proposer (Track C PR 1): when attached, pick one step-wide
+  // adaptive draft budget `gov_k` across eligible generating decode rows, then
+  // propose real per-row suffix continuations into `result_.spec_draft_tokens`.
+  // On miss (or governor k == 0), a row emits 0 drafts (plain 1-token decode).
+  int32_t gov_k = 0;
+  if (spec_proposer_ != nullptr) {
+    result_.has_cpp_drafts = true;
+    result_.spec_draft_stride = spec_proposer_->max_spec_tokens();
+    const size_t need_draft_buf =
+        static_cast<size_t>(max_num_seqs_) *
+        static_cast<size_t>(result_.spec_draft_stride);
+    if (result_.spec_draft_tokens.size() < need_draft_buf)
+      result_.spec_draft_tokens.resize(need_draft_buf, 0);
+    if (!(phase_decouple_active && admit_prefill)) {
+      int32_t eligible_spec_decodes = 0;
+      for (int32_t idx : running_) {
+        const RequestState &r = requests_[idx];
+        if (r.num_spec_tokens > 0 &&
+            r.num_computed_tokens >= emit_boundary(r) &&
+            owed_tokens(r) == 1) {
+          ++eligible_spec_decodes;
+        }
+      }
+      if (eligible_spec_decodes > 0) {
+        gov_k = spec_governor_ ? spec_governor_->choose_k(eligible_spec_decodes)
+                               : spec_proposer_->max_spec_tokens();
+      }
+    }
+  }
+  int32_t row_draft_buf[NgramSuffixProposer::kMaxSupportedSpec];
+
   for (int32_t i = 0;
        i < static_cast<int32_t>(running_.size()) && seq_budget > 0; ++i) {
     int32_t req_idx = running_[i];
@@ -1936,7 +2263,35 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
     // row owes 1 (computed == prompt + output - 1) plus K drafts; it is
     // decode-shaped, not a prefill chunk.
     const int32_t owed = ahead.owed;
-    int32_t num_new = owed + draft_slots(req, owed) + ahead.in_flight;
+    const int32_t max_drafts = draft_slots(req, owed);
+    int32_t row_drafts = max_drafts;
+    bool proposed_row = false;
+    NgramSuffixProposer::ProposalOutcome proposal_outcome{};
+    if (spec_proposer_ != nullptr && max_drafts > 0) {
+      if (phase_decouple_active && admit_prefill) {
+        // Decode-shaped rows are deferred on prefill-admit steps; skip
+        // proposing so proposer stats and index cursors stay exact.
+        row_drafts = 0;
+      } else {
+        const int32_t k_budget = std::min(
+            {max_drafts, gov_k, spec_proposer_->max_spec_tokens(),
+             std::max(0, token_budget - 1)});
+        if (k_budget > 0) {
+          // Defer stat recording until after allocate_slots + admission so
+          // preemption/stay-drop retries (--i; continue) and deferred rows
+          // never double-count proposer calls/hits/misses.
+          row_drafts = spec_proposer_->propose(
+              req.spec_slot, req.req_id, req.token_ids.data(),
+              static_cast<int32_t>(req.token_ids.size()), k_budget,
+              row_draft_buf, req.extra_key_lo, req.extra_key_hi,
+              /*record_stats=*/false, &proposal_outcome);
+          proposed_row = true;
+        } else {
+          row_drafts = 0;
+        }
+      }
+    }
+    int32_t num_new = owed + row_drafts + ahead.in_flight;
 
     // Apply chunking. CAP semantics (D-004 fix): min(), not replace —
     // the callback can only shrink the row, so decode rows (num_new == 1)
@@ -1949,7 +2304,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
     // Per-step prefill budget: applies to prefill-CLASS rows only —
     // multi-token rows still inside prompt(+output replay). Spec verify
     // rows (computed == prompt + output) and decode rows pass untouched.
-    num_new = whole_verify_row(num_new, owed, draft_slots(req, owed));
+    num_new = whole_verify_row(num_new, owed, row_drafts);
     const bool decode_shaped = num_new == 1 || (owed == 1 && num_new > 1);
     const bool prefill_class = num_new > 1 && !decode_shaped &&
                                req.num_computed_tokens <
@@ -1979,6 +2334,14 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       if (b > 0 || !(depth_cut || time_cut))
         num_new = b;
     }
+    // State checkpoints: a chunk that finishes the prompt ends on its last
+    // block edge, so the next row saves the state there (cut_to_save_edge).
+    // Not under chunk buckets (the tail would match no bucket) or atomic
+    // prefill (it refuses a partial row).
+    if (prefill_class && num_new == owed && !cut_chunks && !atomic_prefill_)
+      num_new = cut_to_save_edge(req.num_computed_tokens, num_new, block_size_,
+                                 block_mgr_.state_checkpoints_enabled(),
+                                 req.turn_tail);
     // A row cut to nothing waits. So does a row behind a frame that the token
     // budget or chunk_fn cut below its 1 + K tokens, and one row_ahead told
     // to wait (min_row = kRowWaits): it runs after the fold. Under
@@ -2136,7 +2499,23 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
     // even though num_computed == num_prompt_tokens. Classify by chunk
     // size, not by prompt-vs-output position; a speculative verify row is
     // the exception. label_row writes is_prefill and spec_k.
-    label_row(result_, out, num_new, draft_slots(req, owed));
+    label_row(result_, out, num_new, row_drafts);
+    if (proposed_row) {
+      if (result_.spec_k[out] == 0) {
+        proposal_outcome.source = NgramSuffixProposer::HitSource::kNone;
+        proposal_outcome.draft_tokens = 0;
+      } else {
+        proposal_outcome.draft_tokens = result_.spec_k[out];
+      }
+      spec_proposer_->record_proposal(proposal_outcome);
+    }
+    if (spec_proposer_ != nullptr && result_.spec_k[out] > 0) {
+      std::memcpy(result_.spec_draft_tokens.data() +
+                      static_cast<size_t>(out) *
+                          static_cast<size_t>(result_.spec_draft_stride),
+                  row_draft_buf,
+                  static_cast<size_t>(result_.spec_k[out]) * sizeof(int32_t));
+    }
     // A row emits a token only when it reaches emit_boundary: the prompt
     // end, or a resumed request's target (prompt + output at preemption).
     // A prompt chunk short of the prompt end, and a resumed request's
@@ -2180,9 +2559,11 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
   // phases too, so its new turns wait for the step the group reads together.
   if (admit_prefill && !hold_admission_) {
 
-    // Stay set: keep waiting first-turn counts fresh whenever stay_active_() is
-    // on, including when LPM scheduling is off (e.g. EP under FCFS).
-    if (stay_active_() && (!lpm_scheduling_ || waiting_.empty())) {
+    // Stay set & seat order: keep waiting first-turn counts fresh whenever
+    // stay_set is configured or the host tier is enabled, so seat_order() and
+    // stay_bound_steps() see live demand before Phase 1.5 and Phase 2 run.
+    if ((stay_on_ && enable_caching_ && fit_cap_) ||
+        block_mgr_.host_tier_enabled()) {
       stay_waiting_tokens_ = 0;
       stay_waiting_convs_ = 0;
       for (const auto &e : waiting_.entries()) {
@@ -2193,9 +2574,13 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         }
       }
     }
+    sync_seat_order_();
 
     // --- Phase 1.5: Cache-aware reorder (LPM) ---
-    if (lpm_scheduling_ && enable_caching_ && !waiting_.empty()) {
+    // Arrival order under the host tier skips the reorder: every key is the arrival priority.
+    if (seat_order() == SeatOrder::kStaySet && lpm_scheduling_ &&
+        enable_caching_ && !waiting_.empty()) {
+      lpm_dirty_ = true;
       // Snapshot entry indices (update_priority mutates the heap)
       const auto &entries = waiting_.entries();
       waiting_indices_scratch_.clear();
@@ -2226,8 +2611,6 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       constexpr double kLagBase = -1e14;
       constexpr double kLagStep = 1e10;
       const int32_t lag_max_served = stay_service_active_() ? stay_max_served_() : -1;
-      stay_waiting_tokens_ = 0;
-      stay_waiting_convs_ = 0;
       for (int32_t req_idx : waiting_indices_scratch_) {
         RequestState &req = requests_[req_idx];
         // A stated deadline the queue is about to miss makes the request due.
@@ -2237,11 +2620,6 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         }
         const bool aged = (age_steps > 0 && now - req.queued_step >= age_steps) ||
                           (req.due_step >= 0 && now >= req.due_step);
-        // Stay set: first turns waiting are demand KvDemand does not count yet.
-        if (stay_sum && req.demand_conv >= 0 && demand_.turns_of(req.demand_conv) < 2) {
-          stay_waiting_tokens_ += req.num_prompt_tokens;
-          ++stay_waiting_convs_;
-        }
         if (req.block_hash_lo.empty()) {
           if (aged)
             waiting_.update_priority(req_idx, kAgedBase + req.priority);
@@ -2285,7 +2663,9 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         if (aged) {
           key = kAgedBase + req.priority;
         } else if (lead > 0) {
-          key = kLagBase + double(std::min(lead - 1, 999)) * kLagStep + req.priority * 1e-6;
+          // The ordinal stays far below kLagStep, so it orders within a lead
+          // step and is exact at this base (spacing 1/64 near 1e14).
+          key = kLagBase + double(std::min(lead - 1, 999)) * kLagStep + req.priority;
         } else if (num_cached == 0) {
           // A3: no cached block (any more) → back to the FCFS priority, not
           // the cache priority an earlier probe gave it.
@@ -2302,8 +2682,10 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
           // More cached blocks → lower (better) priority.
           // Subtract a large offset so cached requests always beat
           // non-cached. Tiebreak: original FCFS priority for stable ordering
-          // among equal hits.
-          key = -static_cast<double>(num_cached) * 1e6 + req.priority * 1e-6;
+          // among equal hits: the ordinal x 1e-3 stays under one block's
+          // 1e6 for 1e9 arrivals and above the double spacing (about 2e-6 at
+          // 1e4 blocks), so adjacent arrivals never tie.
+          key = -static_cast<double>(num_cached) * 1e6 + req.priority * 1e-3;
         }
         // A changed key is one reorder; a steady queue adds nothing per step (F6).
         // One lookup reads and updates the key (step-2 gate, 2026-11-29).
@@ -2379,6 +2761,15 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         if (b > 0 || !(depth_cut || time_cut))
           num_new = b;
       }
+      // State checkpoints (see Phase 1): a promoted row that finishes the
+      // prompt ends on its last block edge, so the next row saves the state
+      // there. Without the cut a restored turn left no checkpoint at its end,
+      // and the conversation's next turn hit the prompt's earlier edge.
+      if (!cut_chunks && !atomic_prefill_ &&
+          num_new == req.num_prompt_tokens - req.num_computed_tokens)
+        num_new = cut_to_save_edge(req.num_computed_tokens, num_new, block_size_,
+                                   block_mgr_.state_checkpoints_enabled(),
+                                   req.turn_tail);
       if (num_new <= 0)
         break;
       if (atomic_prefill_ &&
@@ -2432,6 +2823,32 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         req.status = RequestState::WAITING;
         waiting_.push(req.priority, req_idx, req.client_priority);
         break;
+      }
+      // State checkpoints: the request resumes past token 0, so it needs the
+      // linear state after those tokens, as at a synchronous admission below.
+      // The restore job reserved the plane (or held the one on the GPU) and
+      // commit_async_restore attached it to the hit's last block; this names it
+      // to the row (ScheduleResult::restore_plane). A miss means the plane left
+      // between the job and now: undo the promotion as above and recompute the
+      // prompt from token 0, never start on a slot that holds no state.
+      req.ckpt_restore_plane = -1;
+      req.ckpt_restore_tokens = 0;
+      if (req.num_computed_tokens > 0 && block_mgr_.state_checkpoints_enabled()) {
+        const int32_t plane =
+            block_mgr_.restore_checkpoint(req_idx, req.num_computed_tokens);
+        if (plane < 0) {
+          restored_ready_.pop_front();
+          restoring_blocks_ -= ready_ent.reserved_blocks;
+          fit_release_(req);
+          block_mgr_.free_request(req_idx);
+          req.num_computed_tokens = 0;
+          req.ckpt_restore_missed = true;
+          req.status = RequestState::WAITING;
+          waiting_.push(req.priority, req_idx, req.client_priority);
+          break;
+        }
+        req.ckpt_restore_plane = plane;
+        req.ckpt_restore_tokens = req.num_computed_tokens;
       }
       block_mgr_.retire_end_groups(req_idx);
 
@@ -2758,7 +3175,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       // already turns prefix caching off in the same breath; this keeps the
       // two flags from disagreeing if only one of them is set.
       if (enable_caching_ && !atomic_prefill_ && req.num_computed_tokens == 0 &&
-          !req.block_hash_lo.empty()) {
+          !req.block_hash_lo.empty() && !req.ckpt_restore_missed) {
         // Host tier on: the hit runs on into host blocks, which
         // allocate_slots restores (BlockManager::prefix_hit_blocks).
         int32_t gpu_hit = 0;
@@ -2959,6 +3376,13 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         if (b > 0 || !(depth_cut || time_cut))
           num_new = b;
       }
+      // State checkpoints (see Phase 1): a whole-prompt admission chunk ends
+      // on the prompt's last block edge, so the next row saves the state there.
+      if (!cut_chunks && !atomic_prefill_ &&
+          num_new == req.num_prompt_tokens - req.num_computed_tokens)
+        num_new = cut_to_save_edge(req.num_computed_tokens, num_new, block_size_,
+                                   block_mgr_.state_checkpoints_enabled(),
+                                   req.turn_tail);
       if (num_new <= 0) {
         if (req.lpm_hold)
           req.num_computed_tokens = 0; // keeps its hold; fast-forward redone
@@ -3085,6 +3509,28 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         req.num_computed_tokens = 0;
         break;
       }
+      // State checkpoints: a request that skips tokens (a prefix hit) needs
+      // the linear state after them. Hold the plane now, before any other
+      // allocation can take it; the model copies it into the request's slot
+      // before the first step (ScheduleResult::restore_plane), and fold_rows_
+      // releases the hold. resume_advance cut the hit to a block with a
+      // plane, so a miss is not expected; if one happens, undo the admission
+      // as above and recompute the prompt from token 0 next time, instead of
+      // running the hit on a zero state.
+      req.ckpt_restore_plane = -1;
+      req.ckpt_restore_tokens = 0;
+      if (req.num_computed_tokens > 0 && block_mgr_.state_checkpoints_enabled()) {
+        const int32_t plane =
+            block_mgr_.restore_checkpoint(req_idx, req.num_computed_tokens);
+        if (plane < 0) {
+          block_mgr_.free_request(req_idx);
+          req.num_computed_tokens = 0;
+          req.ckpt_restore_missed = true;
+          break;
+        }
+        req.ckpt_restore_plane = plane;
+        req.ckpt_restore_tokens = req.num_computed_tokens;
+      }
       // The end groups of this conversation's earlier turns that this
       // admission passes are superseded (BlockManager::retire_end_groups).
       block_mgr_.retire_end_groups(req_idx);
@@ -3194,6 +3640,11 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
   if (decode_hold_.bound_ns > 0)
     apply_decode_hold_();
 
+  // State checkpoints: the rows are final. Hand each its restore plane and
+  // attach the save planes before the copy lists below are taken (see
+  // hand_restore_planes_).
+  hand_restore_planes_();
+
   // Host tier: hand this step's copy lists to the batch. Only a step that
   // runs a forward carries them; otherwise they wait for the next one. The
   // KV-tracking list rides the same test: step_lists is one byte
@@ -3301,10 +3752,20 @@ void SchedulerCore::apply_decode_hold_() {
         result_.num_computed_tokens[w] = result_.num_computed_tokens[i];
         result_.is_new_request[w] = result_.is_new_request[i];
         result_.req_slot[w] = result_.req_slot[i];
+        result_.restore_plane[w] = result_.restore_plane[i];
+        result_.save_plane[w] = result_.save_plane[i];
         result_.is_prefill[w] = result_.is_prefill[i];
         result_.emits_token[w] = result_.emits_token[i];
         result_.spec_k[w] = result_.spec_k[i];
         result_.shift_from_carry[w] = result_.shift_from_carry[i];
+        if (result_.has_cpp_drafts && result_.spec_draft_stride > 0) {
+          const size_t stride = static_cast<size_t>(result_.spec_draft_stride);
+          std::memcpy(result_.spec_draft_tokens.data() +
+                          static_cast<size_t>(w) * stride,
+                      result_.spec_draft_tokens.data() +
+                          static_cast<size_t>(i) * stride,
+                      stride * sizeof(int32_t));
+        }
       }
       ++w;
     }
@@ -3427,6 +3888,13 @@ bool SchedulerCore::fold_rows_(const ModelOutput &output, int64_t now_ns) {
       // path above.
       ++stale_frames_dropped_;
       continue;
+    }
+    // State checkpoints: the step that copied the restored state ran, so the
+    // plane's hold ends (the plane stays cached on its block). Only once the
+    // plane was handed to a row (ckpt_restore_plane back to -1).
+    if (req.ckpt_restore_tokens > 0 && req.ckpt_restore_plane < 0) {
+      block_mgr_.release_checkpoint(req_idx, req.ckpt_restore_tokens);
+      req.ckpt_restore_tokens = 0;
     }
     if (req.status == RequestState::FINISHED)
       continue;
@@ -3556,6 +4024,24 @@ bool SchedulerCore::fold_rows_(const ModelOutput &output, int64_t now_ns) {
     bool finished_now =
         output.finished[i] || (req.max_output_tokens > 0 &&
                                req.num_output_tokens >= req.max_output_tokens);
+
+    // C++ speculative proposer incremental ingest + optional tenant-scoped
+    // shared-pool publish. Runs for both plain (!spec_ragged) and ragged
+    // verify folds so the prompt + newly accepted tokens are indexed before
+    // the next schedule() call without scanning O(L) on decode. Ingest runs
+    // BEFORE publish_shared so slot initialization never clears slot_shared_upto_.
+    if (spec_proposer_ != nullptr && req.spec_slot >= 0) {
+      const int32_t tok_len = static_cast<int32_t>(req.token_ids.size());
+      if (!finished_now && tok_len >= 2) {
+        spec_proposer_->ingest_up_to(req.spec_slot, req.req_id,
+                                     req.token_ids.data(), tok_len - 1);
+      }
+      if (spec_proposer_->shared_pool_enabled()) {
+        spec_proposer_->publish_shared(req.spec_slot, req.req_id,
+                                       req.extra_key_lo, req.extra_key_hi,
+                                       req.token_ids.data(), tok_len);
+      }
+    }
 
     if (finished_now) {
       if (req.num_spec_tokens > 0 && num_spec_requests_ > 0)
@@ -3860,6 +4346,10 @@ void SchedulerCore::commit_tracked_row_(int32_t j, int32_t req_idx,
 void SchedulerCore::undo_failed_rows(const uint64_t *req_ids,
                                      const int32_t *num_tokens,
                                      const uint8_t *requeue, int32_t n) {
+  // Every row named is a restore miss: the call undoes part of the step.
+  bool restore_miss_only = requeue != nullptr && n > 0;
+  for (int32_t i = 0; restore_miss_only && i < n; ++i)
+    restore_miss_only = requeue[i] == kUndoRestoreMiss;
   for (int32_t i = 0; i < n; ++i) {
     auto it = req_id_to_idx_.find(req_ids[i]);
     if (it == req_id_to_idx_.end())
@@ -3874,6 +4364,34 @@ void SchedulerCore::undo_failed_rows(const uint64_t *req_ids,
     // Every block from the one holding the first token this step computed
     // may hold what the failed forward wrote.
     block_mgr_.forget_request_hashes(idx, req.num_computed_tokens / block_size_);
+    // A save plane the failed step named may never have been copied into:
+    // detach it, so no hit restores what it held before, and save again on
+    // the retry (the row starts at the same edge).
+    // A restore plane the failed step named, for a row to rewind: the model
+    // could not copy it into the slot (the plane does not hold the state at
+    // the hit's token count). The row cannot run from the hit, so a requeue
+    // below rewinds it to token 0 and drops that plane. Only requeue ==
+    // kUndoRestoreMiss says so: an out-of-memory requeue (1) of a row with a
+    // good plane keeps it.
+    int32_t bad_restore_plane = -1;
+    bool step_held_restore = false; // the failed step named a restore plane for this row
+    if (block_mgr_.state_checkpoints_enabled()) {
+      for (int32_t j = 0; j < result_.num_scheduled; ++j) {
+        if (result_.req_indices[j] != idx)
+          continue;
+        if (result_.restore_plane[j] >= 0)
+          step_held_restore = true;
+        if (result_.restore_plane[j] >= 0 && requeue != nullptr && requeue[i] == kUndoRestoreMiss) {
+          bad_restore_plane = result_.restore_plane[j];
+          result_.restore_plane[j] = -1;
+        }
+        if (result_.save_plane[j] < 0)
+          continue;
+        block_mgr_.drop_checkpoint_plane(result_.save_plane[j]);
+        result_.save_plane[j] = -1;
+        req.ckpt_save_due = result_.num_computed_tokens[j];
+      }
+    }
     req.num_cached_blocks =
         std::min(req.num_cached_blocks, req.num_computed_tokens / block_size_);
     req.num_output_placeholders = 0;
@@ -3886,12 +4404,19 @@ void SchedulerCore::undo_failed_rows(const uint64_t *req_ids,
     }
     if (req.status != RequestState::RUNNING)
       continue;
-    if (requeue != nullptr && requeue[i] != 0 && req.num_output_tokens > 0) {
+    const bool rewind_hit = bad_restore_plane >= 0;
+    if (!rewind_hit && requeue != nullptr && requeue[i] != 0 && req.num_output_tokens > 0) {
       // A row that has generated tokens stays running with its blocks: the
       // next step recomputes the same positions into the same slots. It is
       // not put back in the queue, because a re-admission's first chunk
       // stops at the bare prompt and would sample a token there (Phase 2's
       // num_new and emits_token), which a fold takes as output.
+      // The plane was handed to the failed step and is not handed again, so
+      // its hold ends now; the plane stays cached on its block.
+      if (step_held_restore && req.ckpt_restore_tokens > 0 && req.ckpt_restore_plane < 0) {
+        block_mgr_.release_checkpoint(idx, req.ckpt_restore_tokens);
+        req.ckpt_restore_tokens = 0;
+      }
       continue;
     }
     if (requeue != nullptr && requeue[i] != 0) {
@@ -3904,6 +4429,18 @@ void SchedulerCore::undo_failed_rows(const uint64_t *req_ids,
       release_slot_(req);
       req.num_computed_tokens = 0;
       req.num_cached_blocks = 0;
+      if (rewind_hit) {
+        // free_request ended the request's hold, so the bad plane can go: no
+        // later hit restores it. The request recomputes from token 0 and takes
+        // no prefix hit again (ckpt_restore_missed); one with output replays
+        // prompt + output, as a preemption does.
+        block_mgr_.drop_checkpoint_plane(bad_restore_plane, /*drop_host_copy=*/true);
+        req.ckpt_restore_plane = -1;
+        req.ckpt_restore_tokens = 0;
+        req.ckpt_restore_missed = true;
+        if (req.num_output_tokens > 0)
+          req.resume_target = req.num_prompt_tokens + req.num_output_tokens;
+      }
       running_.erase(std::remove(running_.begin(), running_.end(), idx),
                      running_.end());
       req.queued_step = block_mgr_.clock();
@@ -3912,7 +4449,44 @@ void SchedulerCore::undo_failed_rows(const uint64_t *req_ids,
       abort_request(req_ids[i]);
     }
   }
-  result_.num_scheduled = 0;
+  if (!restore_miss_only) {
+    result_.num_scheduled = 0;
+    return;
+  }
+  // A restore-miss undo names only some rows of the step: take those rows out
+  // of result_ and keep the rest, so the fold still advances them. The kept
+  // rows keep their order, as apply_decode_hold_ does.
+  int32_t w = 0;
+  for (int32_t j = 0; j < result_.num_scheduled; ++j) {
+    if (std::find(req_ids, req_ids + n, result_.req_ids[j]) != req_ids + n) {
+      result_.total_tokens -= result_.num_scheduled_tokens[j];
+      continue;
+    }
+    if (w != j) {
+      result_.req_ids[w] = result_.req_ids[j];
+      result_.req_indices[w] = result_.req_indices[j];
+      result_.num_scheduled_tokens[w] = result_.num_scheduled_tokens[j];
+      result_.num_computed_tokens[w] = result_.num_computed_tokens[j];
+      result_.is_new_request[w] = result_.is_new_request[j];
+      result_.req_slot[w] = result_.req_slot[j];
+      result_.restore_plane[w] = result_.restore_plane[j];
+      result_.save_plane[w] = result_.save_plane[j];
+      result_.is_prefill[w] = result_.is_prefill[j];
+      result_.emits_token[w] = result_.emits_token[j];
+      result_.spec_k[w] = result_.spec_k[j];
+      result_.shift_from_carry[w] = result_.shift_from_carry[j];
+      if (result_.has_cpp_drafts && result_.spec_draft_stride > 0) {
+        const size_t stride = static_cast<size_t>(result_.spec_draft_stride);
+        std::memcpy(result_.spec_draft_tokens.data() +
+                        static_cast<size_t>(w) * stride,
+                    result_.spec_draft_tokens.data() +
+                        static_cast<size_t>(j) * stride,
+                    stride * sizeof(int32_t));
+      }
+    }
+    ++w;
+  }
+  result_.num_scheduled = w;
 }
 
 void SchedulerCore::learn_prefill_depth_cap(int32_t ctx_from, int32_t rows) {

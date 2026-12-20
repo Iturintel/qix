@@ -93,6 +93,7 @@ struct EnginePromSnapshot {
   uint64_t kv_host_plane_evictions_reuse_first = 0;  // of those, slots of the reuse-first list
   uint64_t kv_host_plane_restored = 0;          // plane copies host -> GPU listed
   uint64_t kv_host_plane_restore_failed = 0;    // a hit's end block got no GPU plane
+  uint64_t kv_host_plane_unsaved_skipped = 0;   // a state checkpoint taken before its save ran: not copied
   uint64_t preemptions = 0;
   uint64_t kv_fit_cap_refusals = 0;
   uint64_t kv_stay_drops = 0;

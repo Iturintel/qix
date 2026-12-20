@@ -574,6 +574,12 @@ class InferenceWorker:
             self._stop_event.set()
             self._not_idle.notify_all()
         self._thread.join(timeout=timeout if timeout else None)
+        if self._thread.is_alive():
+            # The join timed out: steps can still run, and an automatic collection inside one
+            # is the pause `served_gc` removes. A later `close()` unfreezes after the exit.
+            logger.warning("close(): the driver thread is still running; automatic "
+                           "garbage collection stays off")
+            return
         # A3: undo the gc.freeze() so this worker's static heap (model + KV
         # cache) becomes collectable again — matters for long-lived processes
         # that construct/destroy multiple LLMs. Also turns automatic collection

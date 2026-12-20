@@ -130,6 +130,49 @@ class ServeModel(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.model._runner_for(types.SimpleNamespace(num_blocks=9, block_size=BS))
 
+    def test_prepare_kv_cache_binds_arena_idempotently(self):
+        from tnd.kv_cache import ArenaOwnedKVCache, PagedKVCache
+        from tnd.models.deepseek_v41_model import V41Model
+        from tnd.models.deepseek_v41_serve import V41ServeModel
+
+        _, cfg, hasher = _tiny()
+        bs = int(cfg.window_size)
+        for wp in (0, 1):
+            m = V41ServeModel(V41Model(cfg, hasher, max_batch_size=1, max_seq_len=256,
+                                       eager_caches=False))
+            if wp:
+                m.set_window_planes(wp)
+            # Non-arena caches are ignored.
+            m.prepare_kv_cache(None)
+            m.prepare_kv_cache(PagedKVCache(num_layers=1, num_kv_heads=1, head_dim=8,
+                                            num_blocks=2, block_size=bs,
+                                            dtype=torch.bfloat16, device="cpu"))
+            self.assertIsNone(m._runner)
+
+            arena = ArenaOwnedKVCache(
+                num_layers=cfg.n_layers, num_kv_heads=1, head_dim=cfg.head_dim,
+                num_blocks=6, block_size=bs, dtype=torch.bfloat16, device="cpu",
+                arena_bytes_per_block=m.kv_bytes_per_block(bs),
+            )
+            m.prepare_kv_cache(arena)
+            first = m._runner
+            self.assertIsNotNone(first)
+            self.assertEqual((first.num_blocks, first.block_size, first.window_planes), (6, bs, wp))
+            # Idempotent on repeated calls with the same pool.
+            m.prepare_kv_cache(arena)
+            self.assertIs(m._runner, first)
+            # Mismatched pool size still fails loud until unbind_kv_cache().
+            other = ArenaOwnedKVCache(
+                num_layers=cfg.n_layers, num_kv_heads=1, head_dim=cfg.head_dim,
+                num_blocks=8, block_size=bs, dtype=torch.bfloat16, device="cpu",
+                arena_bytes_per_block=m.kv_bytes_per_block(bs),
+            )
+            with self.assertRaises(RuntimeError):
+                m.prepare_kv_cache(other)
+            m.unbind_kv_cache()
+            m.prepare_kv_cache(other)
+            self.assertEqual(m._runner.num_blocks, 8)
+
     def test_speculative_verify_rows_are_refused(self):
         x = torch.zeros(3, dtype=torch.long)
         with self.assertRaisesRegex(NotImplementedError, r"\(DSpark drafting\) are not built"):

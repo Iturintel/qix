@@ -164,6 +164,25 @@ public:
         // per-request model state, in [0, max_num_seqs). -1 on pad rows. Null
         // unless set_request_slots(true).
         int32_t* req_slot;
+        // [slot_owner_len] the key KV block each request slot is bound to, -1
+        // for none (set_slot_owner_table). A row's key block is the
+        // block-table entry of its last token this step. Rows of the step
+        // bind their slots; every other slot keeps its block unless a row of
+        // this step took that block, which clears it (a finished request's
+        // block can be the next request's). Null unless enabled. The hybrid
+        // linear-attention model copies it to the device (LinearStateStore).
+        int32_t* slot_owner = nullptr;
+        int32_t slot_owner_len = 0;  // max_num_seqs when slot_owner is set
+        // [num_reqs] ScheduleResult::restore_plane in row order: the state
+        // checkpoint plane the row's slot gets before the forward (a prefix
+        // hit's first step), -1 for none and on pad rows. Null unless the
+        // block manager has state checkpoints on.
+        int32_t* ckpt_restore_plane = nullptr;
+        // [num_reqs] ScheduleResult::save_plane in row order: the plane the
+        // row's slot is copied into before the forward (the request's last
+        // prompt row ended on this row's first position, a block edge), -1
+        // for none and on pad rows. Null unless state checkpoints are on.
+        int32_t* ckpt_save_plane = nullptr;
         uint32_t* logit_bitmasks;   // [num_reqs * bitmask_size]
         // Rows of this step whose mask came from a grammar. Every
         // other row's mask is all ones, so with 0 a reader can skip the mask.
@@ -343,6 +362,12 @@ public:
     // pointer stays null and no consumer sees the field.
     void set_request_slots(bool enable) { export_req_slots_ = enable; }
 
+    // Export the slot owner table (AssembledBatch::slot_owner), built from
+    // each row's request slot. Needs set_request_slots(true): without slots
+    // every row is -1 and the table stays empty. Off: no work per step and
+    // the pointer stays null.
+    void set_slot_owner_table(bool enable) { export_slot_owner_ = enable; }
+
     // Accessors for buffer sizes
     int32_t max_num_seqs() const { return max_num_seqs_; }
     int32_t max_blocks_per_seq() const { return max_blocks_per_seq_; }
@@ -373,6 +398,12 @@ private:
     struct BufferSet {
         PinnedBuffer block_table;
         PinnedBuffer window_plane_table;
+        // [max_num_seqs] this step's copy of slot_owner_ (set_slot_owner_table).
+        PinnedBuffer slot_owner;
+        // [max_rows] AssembledBatch::ckpt_restore_plane.
+        PinnedBuffer ckpt_restore_plane;
+        // [max_rows] AssembledBatch::ckpt_save_plane.
+        PinnedBuffer ckpt_save_plane;
         // Window ring: allocated on the first assemble that sees the ring on
         // (ensure_ring_buffers), sized for ring_blocks blocks per row.
         PinnedBuffer window_block_table;
@@ -421,6 +452,13 @@ private:
     // (a verify row's draft slots), so none holds a stale id.
     static void zero_draft_slots(int32_t* row_tokens, int32_t num_sched_tokens,
                                  int32_t copy_count);
+    // Fills a verify row's draft slots from ScheduleResult::spec_draft_tokens
+    // when a C++ speculative proposer is attached (sched.has_cpp_drafts &&
+    // sched.spec_k[sched_idx] > 0), zeroing any tail; otherwise delegates to
+    // zero_draft_slots so MTP / external proposers stay bit-identical.
+    static void write_draft_slots(int32_t* row_tokens, int32_t num_sched_tokens,
+                                  int32_t copy_count, const ScheduleResult& sched,
+                                  int32_t sched_idx);
     // One row of an async verify step (SchedulerCore::set_spec_overlap_ok).
     // A verify row gets the trash block in the block-table column at index =
     // its block-list length (when that column is inside the row) and its
@@ -453,6 +491,10 @@ private:
     void plan_graphs(BufferSet& S, int32_t one_token_decodes, int32_t draft_rows,
                      int32_t total_rows, int32_t max_seq_len, int32_t pad_to_tokens,
                      bool convoy_fits);
+    // Updates slot_owner_ from the first n_rows rows of S (rows with a
+    // request slot; num_tokens bounds positions) and copies it into
+    // S.slot_owner.
+    void place_slot_owner(BufferSet& S, int32_t n_rows, int32_t num_tokens);
 
     BufferSet sets_[2];
     int cur_ = 0;
@@ -464,6 +506,14 @@ private:
     graphs::StepPlan convoy_plan_{};   // set_convoy_plan; driver thread only
     bool convoy_plan_set_ = false;
     bool export_req_slots_ = false;
+    bool export_slot_owner_ = false;
+    // set_slot_owner_table: the slot -> key block table, carried from one
+    // assemble to the next in assemble order (each BufferSet keeps its
+    // step's copy). Scratch: the step's (slot, key) pairs and sorted keys.
+    std::vector<int32_t> slot_owner_;
+    std::vector<int32_t> slot_owner_slots_;
+    std::vector<int32_t> slot_owner_keys_;
+    std::vector<int32_t> slot_owner_sorted_;
 };
 
 } // namespace tnd

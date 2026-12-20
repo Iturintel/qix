@@ -1444,5 +1444,488 @@ TEST_F(BatchAssemblerTest, ReqSlotIsNullUnlessEnabled) {
     ASSERT_EQ(s.num_scheduled, 1);
     auto b = assembler_->assemble(s, *block_mgr_, *scheduler_);
     EXPECT_EQ(b.req_slot, nullptr);
+    EXPECT_EQ(b.slot_owner, nullptr);
+    EXPECT_EQ(b.slot_owner_len, 0);
 }
+
+// Slot owner table (H6a): a request's slot names the block of its last token
+// in the step, so a prompt in 16-token chunks moves its key one block per
+// chunk. Every other slot stays -1.
+TEST_F(BatchAssemblerTest, SlotOwnerTableKeysEachSlotByItsLastTokensBlock) {
+    scheduler_->set_request_slots(true);
+    assembler_->set_request_slots(true);
+    assembler_->set_slot_owner_table(true);
+    SchedulerPolicy policy;
+    policy.chunk_fn = [](const RequestView&, int32_t budget) {
+        return std::min(16, budget);
+    };
+    scheduler_->set_policy(std::move(policy));
+    addRequest(1, 40);
+    for (int32_t chunk = 0; chunk < 2; ++chunk) {
+        const auto& s = scheduler_->schedule();
+        ASSERT_EQ(s.num_scheduled, 1);
+        auto b = assembler_->assemble(s, *block_mgr_, *scheduler_);
+        ASSERT_NE(b.slot_owner, nullptr);
+        ASSERT_EQ(b.slot_owner_len, max_seqs_);
+        const int32_t slot = b.req_slot[0];
+        ASSERT_GE(slot, 0);
+        EXPECT_EQ(b.slot_owner[slot], b.block_table[chunk]) << "chunk " << chunk;
+        for (int32_t k = 0; k < max_seqs_; ++k) {
+            if (k != slot) EXPECT_EQ(b.slot_owner[k], -1) << "slot " << k;
+        }
+        uint64_t ids[] = {1};
+        int32_t toks[] = {0};
+        bool fin[] = {false};
+        scheduler_->update_from_output(ModelOutput{1, ids, nullptr, toks, fin});
+    }
+}
+
+// Slot owner table: a finished request's slot keeps naming its block until a
+// row of a later step takes that block for another slot; then it is cleared,
+// so no two slots name one block. A two-block pool forces the reuse: blocks
+// come back first in, first out, slots last in, first out.
+TEST(BatchAssemblerSlotOwner, ClearsAFinishedSlotWhoseBlockAnotherSlotTakes) {
+    constexpr int32_t kBlock = 16, kSeqs = 4, kCols = 8;
+    BlockManager bm(2, kBlock, 256, false);
+    SchedulerCore sched(bm, 256, kSeqs, kBlock, false);
+    BatchAssembler asm_(kSeqs, kCols, 256, kBlock, 0);
+    sched.set_request_slots(true);
+    asm_.set_request_slots(true);
+    asm_.set_slot_owner_table(true);
+    auto add = [&](uint64_t id) {
+        std::vector<int32_t> t(kBlock, static_cast<int32_t>(id));
+        sched.add_request(id, t.data(), kBlock, 1);
+    };
+    add(1);
+    add(2);
+    int32_t block_of_slot[kSeqs];
+    {
+        const auto& s = sched.schedule();
+        ASSERT_EQ(s.num_scheduled, 2);
+        auto b = asm_.assemble(s, bm, sched);
+        ASSERT_EQ(b.req_slot[0], 0);
+        ASSERT_EQ(b.req_slot[1], 1);
+        std::copy(b.slot_owner, b.slot_owner + kSeqs, block_of_slot);
+        ASSERT_EQ(block_of_slot[0], b.block_table[0]);
+        ASSERT_EQ(block_of_slot[1], b.block_table[kCols]);
+        ASSERT_NE(block_of_slot[0], block_of_slot[1]);
+    }
+    // Both finish: request 1's block goes back first, slot 1 last.
+    uint64_t ids[] = {1, 2};
+    int32_t toks[] = {0, 0};
+    bool fin[] = {true, true};
+    sched.update_from_output(ModelOutput{2, ids, nullptr, toks, fin});
+
+    add(3);
+    const auto& s = sched.schedule();
+    ASSERT_EQ(s.num_scheduled, 1);
+    auto b = asm_.assemble(s, bm, sched);
+    ASSERT_EQ(b.req_slot[0], 1) << "the last freed slot is handed out first";
+    ASSERT_EQ(b.block_table[0], block_of_slot[0])
+        << "request 3 must take request 1's block for this test to mean anything";
+    EXPECT_EQ(b.slot_owner[1], block_of_slot[0]);
+    EXPECT_EQ(b.slot_owner[0], -1) << "slot 0 still named the block request 3 took";
+    EXPECT_EQ(b.slot_owner[2], -1);
+    EXPECT_EQ(b.slot_owner[3], -1);
+}
+}  // namespace tnd
+
+namespace tnd {
+namespace {
+
+// State checkpoints, H6b: a prefix hit's checkpoint plane is chosen
+// and held by the scheduler at admission, handed to the request's first row
+// (ScheduleResult::restore_plane -> AssembledBatch::ckpt_restore_plane), and
+// released when that step folds. Request 1 runs a 48-token prompt and its
+// state is checkpointed at token 32; request 2 shares those 48 tokens, so its
+// hit is cut back to the checkpoint at 32.
+struct CheckpointRestoreRig {
+    static constexpr int32_t kBlock = 16, kSeqs = 4, kCols = 8;
+    BlockManager bm{64, kBlock, 256, /*enable_caching=*/true};
+    SchedulerCore sched{bm, 512, kSeqs, kBlock, /*enable_caching=*/true};
+    BatchAssembler asm_{kSeqs, kCols, 512, kBlock, 0};
+    int32_t plane = -1;
+
+    explicit CheckpointRestoreRig(int32_t planes = 4) {
+        bm.enable_state_checkpoints(planes);
+        sched.set_request_slots(true);
+        asm_.set_request_slots(true);
+    }
+    static std::vector<int32_t> prompt(int32_t n, int32_t base = 100) {
+        std::vector<int32_t> t(n);
+        for (int32_t i = 0; i < n; ++i) t[i] = base + i;
+        return t;
+    }
+    void fold(uint64_t id, bool finished) {
+        uint64_t ids[] = {id};
+        int32_t toks[] = {7};
+        bool fin[] = {finished};
+        sched.update_from_output(ModelOutput{1, ids, nullptr, toks, fin});
+    }
+    // Request 1: a 48-token prompt (ends on a block edge), one decode, finish. The
+    // scheduler checkpoints token 48 on the decode row (H6c), so one plane is cached.
+    void seed() {
+        auto t = prompt(48);
+        sched.add_request(1, t.data(), 48, 4);
+        const auto& s = sched.schedule();
+        ASSERT_EQ(s.num_scheduled, 1);
+        ASSERT_EQ(s.restore_plane[0], -1) << "a cold prompt restores nothing";
+        ASSERT_EQ(s.save_plane[0], -1) << "nothing is saved before the prompt ran";
+        auto b = asm_.assemble(s, bm, sched);
+        ASSERT_NE(b.ckpt_restore_plane, nullptr);
+        ASSERT_NE(b.ckpt_save_plane, nullptr);
+        EXPECT_EQ(b.ckpt_restore_plane[0], -1);
+        fold(1, false);                       // hashes the prompt's blocks
+        const auto& d = sched.schedule();
+        ASSERT_EQ(d.num_scheduled, 1);
+        ASSERT_EQ(d.num_computed_tokens[0], 48);
+        plane = d.save_plane[0];
+        ASSERT_GE(plane, 0) << "the row after an aligned prompt end saves";
+        fold(1, true);
+        ASSERT_EQ(bm.window_plane_stats().held, 0);
+        ASSERT_EQ(bm.window_plane_stats().cached, 1);
+    }
+};
+
+TEST(BatchAssemblerCheckpointRestore, AHitHoldsItsPlaneUntilItsFirstStepFolds) {
+    CheckpointRestoreRig r;
+    r.seed();
+    auto t = CheckpointRestoreRig::prompt(64);
+    r.sched.add_request(2, t.data(), 64, 4);
+    {
+        const auto& s = r.sched.schedule();
+        ASSERT_EQ(s.num_scheduled, 1);
+        ASSERT_EQ(s.num_computed_tokens[0], 48) << "the hit starts at the checkpoint";
+        EXPECT_EQ(s.restore_plane[0], r.plane);
+        EXPECT_EQ(r.bm.window_plane_stats().held, 1) << "held from admission";
+        auto b = r.asm_.assemble(s, r.bm, r.sched);
+        EXPECT_EQ(b.ckpt_restore_plane[0], r.plane);
+    }
+    EXPECT_EQ(r.bm.window_plane_stats().held, 1) << "still held: the step has not folded";
+    r.fold(2, false);
+    EXPECT_EQ(r.bm.window_plane_stats().held, 0) << "released once the step folds";
+    const auto& s = r.sched.schedule();
+    ASSERT_EQ(s.num_scheduled, 1);
+    EXPECT_EQ(s.restore_plane[0], -1) << "only the first row restores";
+    auto b = r.asm_.assemble(s, r.bm, r.sched);
+    EXPECT_EQ(b.ckpt_restore_plane[0], -1);
+    // The plane stays cached on its block, so a third request hits it again. Request 2's
+    // prompt ended at 64, a block edge, so its decode row saved a second plane (H6c).
+    EXPECT_GE(s.save_plane[0], 0);
+    EXPECT_NE(s.save_plane[0], r.plane);
+    EXPECT_EQ(r.bm.window_plane_stats().cached, 2);
+}
+
+TEST(BatchAssemblerCheckpointRestore, AnAbortBeforeTheFoldReleasesTheHold) {
+    CheckpointRestoreRig r;
+    r.seed();
+    auto t = CheckpointRestoreRig::prompt(64);
+    r.sched.add_request(2, t.data(), 64, 4);
+    const auto& s = r.sched.schedule();
+    ASSERT_EQ(s.restore_plane[0], r.plane);
+    ASSERT_EQ(r.bm.window_plane_stats().held, 1);
+    r.sched.abort_request(2);
+    EXPECT_EQ(r.bm.window_plane_stats().held, 0);
+    r.fold(2, false);                         // a stale frame for the aborted request
+    EXPECT_EQ(r.bm.window_plane_stats().held, 0);
+    EXPECT_EQ(r.bm.window_plane_stats().cached, 1);
+}
+
+// A hit whose plane the model cannot restore: undo_failed_rows with requeue rewinds the
+// request to token 0, drops the plane and its hold, and re-admits it without a prefix hit.
+TEST(BatchAssemblerCheckpointRestore, AMissedRestoreRewindsTheRequestToTokenZero) {
+    CheckpointRestoreRig r;
+    r.seed();
+    auto t = CheckpointRestoreRig::prompt(64);
+    r.sched.add_request(2, t.data(), 64, 4);
+    const auto& s = r.sched.schedule();
+    ASSERT_EQ(s.num_computed_tokens[0], 48);
+    ASSERT_EQ(s.restore_plane[0], r.plane);
+    const uint64_t id = 2;
+    const int32_t n = s.num_scheduled_tokens[0];
+    const uint8_t requeue = SchedulerCore::kUndoRestoreMiss;
+    r.sched.undo_failed_rows(&id, &n, &requeue, 1);
+    EXPECT_EQ(r.bm.window_plane_stats().held, 0) << "the hold ended";
+    EXPECT_EQ(r.bm.window_plane_stats().cached, 0) << "the bad plane is dropped";
+    EXPECT_EQ(r.sched.num_waiting(), 1);
+    const auto& s2 = r.sched.schedule();
+    ASSERT_EQ(s2.num_scheduled, 1);
+    EXPECT_EQ(s2.num_computed_tokens[0], 0) << "recomputed from token 0, no hit";
+    EXPECT_EQ(s2.restore_plane[0], -1);
+}
+
+// An out-of-memory requeue (requeue = 1) of a row whose restore plane is good keeps the
+// plane: the retry takes the same prefix hit and restores it again.
+TEST(BatchAssemblerCheckpointRestore, AnOomRequeueKeepsAGoodRestorePlane) {
+    CheckpointRestoreRig r;
+    r.seed();
+    auto t = CheckpointRestoreRig::prompt(64);
+    r.sched.add_request(2, t.data(), 64, 4);
+    const auto& s = r.sched.schedule();
+    ASSERT_EQ(s.restore_plane[0], r.plane);
+    const uint64_t id = 2;
+    const int32_t n = s.num_scheduled_tokens[0];
+    const uint8_t requeue = 1;
+    r.sched.undo_failed_rows(&id, &n, &requeue, 1);
+    EXPECT_EQ(r.bm.window_plane_stats().cached, 1) << "a good plane is not dropped";
+    const auto& s2 = r.sched.schedule();
+    ASSERT_EQ(s2.num_scheduled, 1);
+    EXPECT_EQ(s2.num_computed_tokens[0], 48) << "the retry keeps the prefix hit";
+    EXPECT_EQ(s2.restore_plane[0], r.plane);
+}
+
+// A step of two rows where one restore missed: only that row leaves the step. The other
+// row still advances at the fold, and the missed one recomputes from token 0.
+TEST(BatchAssemblerCheckpointRestore, AMissRewindsOnlyTheMissedRowsOfAMultiRowStep) {
+    CheckpointRestoreRig r;
+    r.seed();
+    auto hit = CheckpointRestoreRig::prompt(64);
+    auto other = CheckpointRestoreRig::prompt(20, 5000);
+    r.sched.add_request(2, hit.data(), 64, 4);
+    r.sched.add_request(3, other.data(), 20, 4);
+    const auto& s = r.sched.schedule();
+    ASSERT_EQ(s.num_scheduled, 2);
+    const uint64_t id = 2;
+    const int32_t n = [&] {
+        for (int32_t j = 0; j < s.num_scheduled; ++j)
+            if (s.req_ids[j] == 2) return s.num_scheduled_tokens[j];
+        return int32_t{-1};
+    }();
+    ASSERT_GT(n, 0);
+    const uint8_t miss = SchedulerCore::kUndoRestoreMiss;
+    r.sched.undo_failed_rows(&id, &n, &miss, 1);
+    ASSERT_EQ(s.num_scheduled, 1) << "only the missed row left the step";
+    ASSERT_EQ(s.req_ids[0], 3u);
+    r.fold(3, false);                          // the runner's output holds row 3 only
+    const auto& s2 = r.sched.schedule();
+    int32_t c2 = -1, c3 = -1;
+    for (int32_t j = 0; j < s2.num_scheduled; ++j) {
+        if (s2.req_ids[j] == 2) c2 = s2.num_computed_tokens[j];
+        if (s2.req_ids[j] == 3) c3 = s2.num_computed_tokens[j];
+    }
+    // Its 20-token prompt was cut to its last block edge (cut_to_save_edge): [0,16) ran.
+    EXPECT_EQ(c3, 16) << "the other row advanced at the fold";
+    EXPECT_EQ(c2, 0) << "the missed row recomputes from token 0";
+}
+
+// A restore miss and an out-of-memory requeue in one step (one call, requeue 2 and 1): the
+// whole step is forgotten, the missed row rewinds to token 0 with its bad plane dropped, and
+// the other row is requeued as a plain retry.
+TEST(BatchAssemblerCheckpointRestore, AMissAndAnOomRequeueInOneCallBothRetry) {
+    CheckpointRestoreRig r;
+    r.seed();
+    auto hit = CheckpointRestoreRig::prompt(64);
+    auto other = CheckpointRestoreRig::prompt(20, 5000);
+    r.sched.add_request(2, hit.data(), 64, 4);
+    r.sched.add_request(3, other.data(), 20, 4);
+    const auto& s = r.sched.schedule();
+    ASSERT_EQ(s.num_scheduled, 2);
+    uint64_t ids[2];
+    int32_t ntok[2];
+    uint8_t rq[2];
+    for (int32_t j = 0; j < 2; ++j) {
+        ids[j] = s.req_ids[j];
+        ntok[j] = s.num_scheduled_tokens[j];
+        rq[j] = ids[j] == 2 ? SchedulerCore::kUndoRestoreMiss : uint8_t{1};
+    }
+    r.sched.undo_failed_rows(ids, ntok, rq, 2);
+    EXPECT_EQ(s.num_scheduled, 0) << "a mixed call forgets the whole step";
+    EXPECT_EQ(r.bm.window_plane_stats().held, 0);
+    EXPECT_EQ(r.bm.window_plane_stats().cached, 0) << "the missed row's bad plane is dropped";
+    EXPECT_EQ(r.sched.num_waiting(), 2);
+    const auto& s2 = r.sched.schedule();
+    ASSERT_EQ(s2.num_scheduled, 2);
+    for (int32_t j = 0; j < s2.num_scheduled; ++j) {
+        EXPECT_EQ(s2.num_computed_tokens[j], 0) << "row " << s2.req_ids[j];
+        EXPECT_EQ(s2.restore_plane[j], -1);
+    }
+}
+
+// H6c: the save side. A prompt row that ends on a block edge makes the
+// request's next row name a plane (checkpoint_block); the model copies the slot
+// into it before that row's forward.
+TEST(BatchAssemblerCheckpointSave, EachAlignedChunkEndIsSavedOnTheNextRowOnly) {
+    static constexpr int32_t kBlock = 16;
+    BlockManager bm{64, kBlock, 256, /*enable_caching=*/true};
+    SchedulerCore sched{bm, /*max_num_batched_tokens=*/32, 4, kBlock, true};
+    BatchAssembler asm_{4, 8, 32, kBlock, 0};
+    bm.enable_state_checkpoints(4);
+    sched.set_request_slots(true);
+    asm_.set_request_slots(true);
+    auto t = CheckpointRestoreRig::prompt(48);
+    sched.add_request(1, t.data(), 48, 4);
+    uint64_t ids[] = {1};
+    int32_t toks[] = {7};
+    bool fin[] = {false};
+    std::vector<std::pair<int32_t, int32_t>> rows;  // (start, save plane) per step
+    for (int step = 0; step < 4; ++step) {
+        const auto& s = sched.schedule();
+        ASSERT_EQ(s.num_scheduled, 1);
+        auto b = asm_.assemble(s, bm, sched);
+        EXPECT_EQ(b.ckpt_save_plane[0], s.save_plane[0]);
+        rows.emplace_back(s.num_computed_tokens[0], s.save_plane[0]);
+        sched.update_from_output(ModelOutput{1, ids, nullptr, toks, fin});
+    }
+    // chunk [0,32), chunk [32,48), decode at 48, decode at 49
+    ASSERT_EQ(rows[0].first, 0);
+    ASSERT_EQ(rows[1].first, 32);
+    ASSERT_EQ(rows[2].first, 48);
+    EXPECT_EQ(rows[0].second, -1);
+    EXPECT_GE(rows[1].second, 0) << "the second chunk saves token 32";
+    EXPECT_GE(rows[2].second, 0) << "the first decode row saves token 48";
+    EXPECT_NE(rows[1].second, rows[2].second);
+    EXPECT_EQ(rows[3].second, -1) << "a decode row's end is never saved";
+    EXPECT_EQ(bm.window_plane_stats().cached, 2);
+    // The plane at token 48, the prompt's last block edge, is the turn-end plane
+    // (end class); the plane at token 32 is interior (D1).
+    EXPECT_EQ(bm.window_plane_stats().cached_end, 1);
+}
+
+// An unaligned prompt end is cut back to its last block edge (cut_to_save_edge), so
+// the tail row saves the state there; the decode row after the unaligned end saves
+// nothing, and a request that finishes at its first fold never runs a next row.
+TEST(BatchAssemblerCheckpointSave, AnUnalignedEndIsCutToItsLastEdgeAndAFinishedRequestSavesNothing) {
+    CheckpointRestoreRig r;
+    auto t = CheckpointRestoreRig::prompt(40);
+    r.sched.add_request(1, t.data(), 40, 4);
+    const auto& a = r.sched.schedule();
+    ASSERT_EQ(a.num_scheduled, 1);
+    EXPECT_EQ(a.num_scheduled_tokens[0], 32) << "the prompt row ends on its last edge";
+    r.fold(1, false);
+    const auto& tail = r.sched.schedule();
+    ASSERT_EQ(tail.num_computed_tokens[0], 32);
+    EXPECT_EQ(tail.num_scheduled_tokens[0], 8);
+    EXPECT_GE(tail.save_plane[0], 0) << "the tail row saves token 32";
+    r.fold(1, false);
+    const auto& d = r.sched.schedule();
+    ASSERT_EQ(d.num_computed_tokens[0], 40);
+    EXPECT_EQ(d.save_plane[0], -1) << "40 is not a block edge";
+    r.fold(1, true);
+    // A 48-token prompt whose request finishes at its first fold never runs a next row.
+    auto u = CheckpointRestoreRig::prompt(48, 500);
+    r.sched.add_request(2, u.data(), 48, 1);
+    r.sched.schedule();
+    r.fold(2, true);
+    EXPECT_EQ(r.sched.schedule().num_scheduled, 0);
+    EXPECT_EQ(r.bm.window_plane_stats().cached, 1)
+        << "request 1's plane at token 32 only: request 2 attached none without a copy";
+}
+
+// cut_to_save_edge keeps 2+ tokens on both sides: a 1-token row is decode-labelled and
+// would never set the save it was cut for.
+TEST(BatchAssemblerCheckpointSave, TheEdgeCutNeverLeavesAOneTokenRowOrTail) {
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(0, 40, 16, true), 32);
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(0, 40, 16, false), 40) << "checkpoints off";
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(0, 48, 16, true), 48) << "already on an edge";
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(31, 9, 16, true), 9) << "the cut row would be 1 token";
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(0, 33, 16, true), 33) << "the tail would be 1 token";
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(20, 10, 16, true), 10) << "inside one block";
+}
+
+// The turn tail moves the cut back to the last edge before the tokens the next turn does
+// not repeat. Numbers from the Qwen3.6 c32 runs: slot 28's 13,442-token
+// prompt (13,442 mod 16 = 2) saved at 13,440 and its second turn hit nothing; slot 0's
+// 13,658-token prompt (mod 16 = 10) saved at 13,648 and hit there.
+TEST(BatchAssemblerCheckpointSave, TheTurnTailMovesTheCutBeforeTheTokensTheNextTurnDrops) {
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(0, 13442, 16, true, 0), 13440) << "no tail: the old cut";
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(0, 13442, 16, true, 4), 13424) << "slot 28";
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(0, 13658, 16, true, 4), 13648) << "slot 0 is unchanged";
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(0, 13984, 16, true, 4), 13968) << "an aligned end is cut too";
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(13968, 16, 16, true, 4), 16) << "the tail row is not cut again";
+    EXPECT_EQ(SchedulerCore::cut_to_save_edge(0, 13442, 16, false, 4), 13442) << "checkpoints off";
+}
+
+// End to end: a conversation's second prompt repeats its first up to the 5-token
+// generation prompt, so it measures a turn tail of 5. That prompt (66 tokens, 66 mod 16 = 2)
+// restores turn 1's checkpoint at 32, saves its turn-end checkpoint at 48, not 64, and its
+// next turn, which drops those 5 tokens, restores there. Before the fix the save sat at 64,
+// inside the block the next turn changes, and the hit fell back to 32. An unrelated prompt
+// with the same ending measures nothing.
+TEST(BatchAssemblerCheckpointSave, ANextTurnThatDropsTheGenerationPromptStillHits) {
+    CheckpointRestoreRig r;
+    const std::vector<int32_t> gen = {9001, 9002, 9003, 9004, 9005};
+    auto a = CheckpointRestoreRig::prompt(40, 100);
+    std::copy(gen.begin(), gen.end(), a.end() - 5);
+    auto other = CheckpointRestoreRig::prompt(40, 5000);
+    std::copy(gen.begin(), gen.end(), other.end() - 5);
+    // Turn 2 of `a`: its prompt without the generation prompt, a reply and a message, then
+    // the generation prompt again.
+    std::vector<int32_t> b(a.begin(), a.end() - 5);
+    for (int32_t i = 0; i < 26; ++i) b.push_back(1000 + i);
+    b.insert(b.end(), gen.begin(), gen.end());
+    ASSERT_EQ(b.size(), 66u);
+    r.sched.add_request(1, a.data(), 40, 4);
+    EXPECT_EQ(r.sched.turn_tail_tokens(), 0) << "one prompt measures nothing";
+    r.sched.add_request(9, other.data(), 40, 4);
+    EXPECT_EQ(r.sched.turn_tail_tokens(), 0) << "a shared ending alone measures nothing";
+    r.sched.abort_request(9);
+    for (int i = 0; i < 2; ++i) { r.sched.schedule(); r.fold(1, false); }
+    r.sched.schedule();
+    r.fold(1, true);
+    r.sched.add_request(2, b.data(), 66, 4);
+    ASSERT_EQ(r.sched.turn_tail_tokens(), 5);
+    const auto& s1 = r.sched.schedule();
+    ASSERT_EQ(s1.num_scheduled, 1);
+    ASSERT_EQ(s1.num_computed_tokens[0], 32) << "turn 2 restores turn 1's checkpoint";
+    EXPECT_EQ(s1.num_scheduled_tokens[0], 16) << "cut before the tail, at 48, not at 64";
+    r.fold(2, false);
+    const auto& s2 = r.sched.schedule();
+    ASSERT_EQ(s2.num_computed_tokens[0], 48);
+    EXPECT_GE(s2.save_plane[0], 0) << "the tail row saves token 48";
+    r.fold(2, true);
+    EXPECT_GE(r.bm.window_plane_stats().cached_end, 1) << "token 48 is a turn-end plane";
+    // The next turn: request 2's prompt without its last 5 tokens, then a new message.
+    std::vector<int32_t> c(b.begin(), b.end() - 5);
+    for (int32_t i = 0; i < 15; ++i) c.push_back(7000 + i);
+    r.sched.add_request(3, c.data(), static_cast<int32_t>(c.size()), 4);
+    const auto& s3 = r.sched.schedule();
+    ASSERT_EQ(s3.num_scheduled, 1);
+    EXPECT_EQ(s3.num_computed_tokens[0], 48) << "the hit restores at the turn-end plane";
+    EXPECT_GE(s3.restore_plane[0], 0);
+}
+
+TEST(BatchAssemblerCheckpointSave, APlaneTakenTwiceInOneStepStaysWithTheLaterRow) {
+    CheckpointRestoreRig r(/*planes=*/1);
+    auto a = CheckpointRestoreRig::prompt(32, 100);
+    auto b = CheckpointRestoreRig::prompt(32, 900);
+    r.sched.add_request(1, a.data(), 32, 4);
+    r.sched.add_request(2, b.data(), 32, 4);
+    ASSERT_EQ(r.sched.schedule().num_scheduled, 2);
+    uint64_t ids[] = {1, 2};
+    int32_t toks[] = {7, 7};
+    bool fin[] = {false, false};
+    r.sched.update_from_output(ModelOutput{2, ids, nullptr, toks, fin});
+    const auto& s = r.sched.schedule();
+    ASSERT_EQ(s.num_scheduled, 2);
+    // One plane for two blocks: the second checkpoint_block takes it from the first.
+    EXPECT_EQ(s.save_plane[0], -1);
+    EXPECT_EQ(s.save_plane[1], 0);
+    int32_t nb = 0;
+    const int32_t* blocks = r.bm.get_request_blocks(s.req_indices[0], &nb);
+    ASSERT_GE(nb, 2);
+    EXPECT_EQ(r.bm.plane_of(blocks[1]), -1) << "the first block lost its plane";
+}
+
+TEST(BatchAssemblerCheckpointSave, AFailedStepDropsItsSavePlaneAndTheRetrySavesAgain) {
+    CheckpointRestoreRig r;
+    auto t = CheckpointRestoreRig::prompt(48);
+    r.sched.add_request(1, t.data(), 48, 4);
+    r.sched.schedule();
+    r.fold(1, false);
+    const auto& s = r.sched.schedule();
+    const int32_t p = s.save_plane[0];
+    ASSERT_GE(p, 0);
+    ASSERT_EQ(r.bm.window_plane_stats().cached, 1);
+    uint64_t ids[] = {1};
+    int32_t ntok[] = {1};
+    uint8_t requeue[] = {1};
+    r.sched.undo_failed_rows(ids, ntok, requeue, 1);
+    EXPECT_EQ(r.bm.window_plane_stats().cached, 0) << "the plane may never have been written";
+    const auto& again = r.sched.schedule();
+    ASSERT_EQ(again.num_scheduled, 1);
+    ASSERT_EQ(again.num_computed_tokens[0], 48);
+    EXPECT_GE(again.save_plane[0], 0) << "the retried row saves again";
+}
+
+}  // namespace
 }  // namespace tnd

@@ -95,6 +95,11 @@ class BaseModelRunner:
     #: embedding runner keeps the formula sizing (`_resolve_num_gpu_blocks`).
     _measures_memory = False
 
+    #: A runner whose batches carry decode steps. Off in `EmbeddingModelRunner`: embedding
+    #: requests retire after one prefill step, never reach `paged_attention_v1`, so the
+    #: ARCH-1 start check (`_check_v1_decode_fits`) has nothing to refuse there.
+    _serves_decode = True
+
     def __init__(
         self,
         model_name_or_path: str,
@@ -200,7 +205,7 @@ class BaseModelRunner:
         # request slot, so the pool sizing below (formula or measured) sees it as used memory.
         _alloc_state = getattr(self.model, "allocate_request_state", None)
         if callable(_alloc_state):
-            _store = _alloc_state(int(self.max_batch_size), device)
+            _store = _alloc_state(int(self.max_batch_size), device, block_size=int(block_size))
             logger.info("request state allocated outside the KV pool: %d slots, %.2f GiB",
                         int(self.max_batch_size), _store.memory_bytes() / 2**30)
 
@@ -325,6 +330,10 @@ class BaseModelRunner:
             )
         self.num_gpu_blocks = num_gpu_blocks
         self._build_kv_cache(num_gpu_blocks)
+        if not self._kv_probe_pending:
+            prepare = getattr(self.model, "prepare_kv_cache", None)
+            if callable(prepare):
+                prepare(self.kv_cache)
 
     def reload_model(self):
         """A freshly loaded copy of the model, from the source and with the arguments
@@ -828,6 +837,15 @@ class BaseModelRunner:
                 )
         except flashinfer_toolchain.KernelUnavailable:
             raise
+        except torch.cuda.OutOfMemoryError:
+            # The pool took the memory FlashInfer's workspaces need. Falling back to
+            # paged_attention_v1 hides that: the start-up probe (`_walk_context`) halves its
+            # pool only on an out-of-memory, and v1 then refused at 40,960 tokens on sm_120
+            # (Qwen3-14B on one RTX 5090, 2026-12-17: a 640-block probe pool left 13 MiB
+            # for two 384 MB workspaces). Raise it so the caller sizes a smaller pool.
+            self.kv_cache._flashinfer_runner = None
+            self.kv_cache._flashinfer_prefill_runner = None
+            raise
         except Exception as e:
             logger.warning(
                 f"FlashInfer init failed ({e}); using in-tree paged_attention_v1"
@@ -842,6 +860,51 @@ class BaseModelRunner:
                 f"FlashInfer is unavailable here (not installed, not a CUDA device, or "
                 f"(head_dim, page_size) = ({head_dim}, {block_size}) is outside "
                 f"FLASHINFER_SUPPORTED)")
+        self._check_v1_decode_fits()
+
+    def _check_v1_decode_fits(self) -> None:
+        """Refuse at start when no decode kernel can serve this context on this GPU (ARCH-1).
+
+        `paged_attention_v1` stages one fp32 logit per token of the whole block table in shared
+        memory: ``(head_dim + block_size * max_blocks_per_seq) * 4`` bytes. Qwen3-8B at 40,960
+        tokens needs 164,352 B; sm_86, sm_89 and sm_120 allow 101,376 B per thread block. When
+        it does not fit, FlashInfer must serve decode: this sets
+        ``kv_cache._v1_decode_fits = False`` so `model_runner.standard_flashinfer_active` plans
+        the FlashInfer runner on every step (fp8 KV included). With no FlashInfer runner to do
+        that, it raises the message from `tnd.attention.v1_decode_refusal` instead of letting the
+        first decode step fail inside the kernel (abort() in the torch-free build).
+
+        Skipped where decode never reaches v1: a runner that never decodes (the embedding
+        runner, ``_serves_decode = False``), the model-owned arenas and a model that plans its
+        own attention (gpt-oss). The device limit comes from torch
+        (`device_smem_optin_bytes`); with no CUDA device it is unknown and nothing is refused.
+        """
+        from tnd.attention import paged_attention_v1_fits, v1_decode_refusal
+        from tnd.kv_cache import ArenaOwnedKVCache
+
+        kv = self.kv_cache
+        kv._v1_decode_fits = True
+        if (not getattr(self, "_serves_decode", True)
+                or isinstance(kv, ArenaOwnedKVCache)
+                or getattr(self.model, "plans_own_attention", False)
+                or not str(self.device).startswith("cuda")):
+            return
+        try:
+            idx = torch.device(self.device).index
+            if idx is None:
+                idx = torch.cuda.current_device()
+        except Exception:
+            idx = 0
+        nb = int(self.max_blocks_per_seq)
+        kv._v1_decode_fits = paged_attention_v1_fits(kv.head_dim, kv.block_size, nb, idx)
+        refusal = v1_decode_refusal(kv, nb, idx)
+        if refusal is not None:
+            raise RuntimeError(refusal)
+        if not kv._v1_decode_fits:
+            logger.info(
+                "paged_attention_v1 does not fit this GPU's shared memory at "
+                "max_blocks_per_seq=%d; the FlashInfer decode runner serves every decode step",
+                nb)
 
 
     def _auto_on_cuda(self, requested) -> bool:

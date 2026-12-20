@@ -66,6 +66,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -677,6 +678,79 @@ def require_for(architecture: str) -> None:
     why = refusal_for(architecture)
     if why:
         raise TritonToolchainRefusal(why)
+
+
+# ------------------------------------------------------- the launcher Triton builds on the host
+#
+# Before Triton launches a kernel it builds a small C module (`cuda_utils`, then one launcher per
+# kernel signature) with the host C compiler and this Python's headers: triton/runtime/build.py
+# `_build` (3.4). It takes `CC`, else `gcc`, else `clang` (never `cc`), and adds the default
+# sysconfig scheme's include directory, Debian's `posix_local` read as `posix_prefix`. Missing
+# either, the first kernel launch raises `CalledProcessError` or "Failed to find C compiler".
+# The sampler's argmax is a Triton kernel with no fallback (tnd/kernels/argmax_rows.py), so the
+# server dies on its first request. Seen on a GCP L4 (2026-12-17): a venv from Ubuntu's
+# /usr/bin/python3.12 without python3-dev, `Python.h: No such file or directory`.
+
+# "warn" turns the launcher refusal into a warning.
+LAUNCHER_CHECK_ENV = "TND_TRITON_LAUNCHER_CHECK"
+LAUNCHER_FIX = ("install a C compiler and this Python's headers (Debian/Ubuntu: apt-get install gcc python3-dev; "
+                "Fedora/RHEL: dnf install gcc python3-devel), or run qix with uv's own Python, which carries its "
+                "headers (uv venv --python-preference only-managed)")
+
+
+def python_include_dir() -> Optional[str]:
+    """The directory Triton 3.4 passes as ``-I`` for Python.h, or None when sysconfig cannot say."""
+    try:
+        get_scheme = getattr(sysconfig, "get_default_scheme", None) or getattr(sysconfig, "_get_default_scheme")
+        scheme = get_scheme()
+        if scheme == "posix_local":
+            scheme = "posix_prefix"
+        return sysconfig.get_paths(scheme=scheme)["include"]
+    except Exception:  # noqa: BLE001 -- an odd Python build; the caller reports no headers
+        return None
+
+
+def launcher_compiler(env: Mapping[str, str] = os.environ) -> Optional[str]:
+    """The C compiler Triton 3.4 builds its launcher with: ``CC``, else ``gcc``, else ``clang``."""
+    if env.get("CC"):
+        return env["CC"]
+    path = env.get("PATH")
+    return shutil.which("gcc", path=path) or shutil.which("clang", path=path)
+
+
+def launcher_missing(env: Mapping[str, str] = os.environ) -> List[str]:
+    """What the launcher build lacks on this host: [] when it has a compiler and Python.h."""
+    missing = []
+    if not launcher_compiler(env):
+        missing.append("no C compiler (CC, gcc or clang)")
+    inc = python_include_dir()
+    if not inc or not os.path.isfile(os.path.join(inc, "Python.h")):
+        missing.append(f"no Python.h in {inc or 'this Python'}")
+    return missing
+
+
+def launcher_refusal(env: Mapping[str, str] = os.environ) -> Optional[str]:
+    """The refusal text when Triton is installed, a GPU is visible and the launcher cannot build."""
+    if importlib.util.find_spec("triton") is None or detect_capability(env) is None:
+        return None
+    missing = launcher_missing(env)
+    if not missing:
+        return None
+    return ("auto-config: refused -- Triton cannot build the small C launcher every Triton kernel needs ("
+            + " and ".join(missing) + "), so the first request would crash. Fix: " + LAUNCHER_FIX)
+
+
+def require_launcher(env: Optional[Mapping[str, str]] = None, log: logging.Logger = logger) -> None:
+    """Raise ``TritonToolchainRefusal`` when ``launcher_refusal`` has a text; with
+    ``TND_TRITON_LAUNCHER_CHECK=warn``, log it and go on."""
+    env = os.environ if env is None else env
+    why = launcher_refusal(env)
+    if not why:
+        return
+    if (env.get(LAUNCHER_CHECK_ENV) or "").strip().lower() == "warn":
+        log.warning("%s (%s=warn: starting anyway)", why, LAUNCHER_CHECK_ENV)
+        return
+    raise TritonToolchainRefusal(f"{why}. To start anyway: {LAUNCHER_CHECK_ENV}=warn")
 
 
 # ------------------------------------------------------------------ command line

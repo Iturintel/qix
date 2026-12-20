@@ -45,11 +45,30 @@ struct NodeProbe {
   // sm_100-class capabilities on some drivers. sm_103 alone also means B300.
   // GH200 is `other` (no profile row yet). A compute-capability-9 card whose name
   // says neither H100 nor H200 is split by memory: >= 100 GiB is `h200`.
+  // GPUs of two families (an H100 beside an H200) are `other`: every profile row was
+  // written for one family, so a mixed node gets none of them. Before 2026-12-16 the
+  // first GPU alone decided (audit AC-8).
   std::string gpu_family() const;
+  // True when there is a GPU and every visible GPU's own family (the per-GPU rule above) is one
+  // of `families`. An H100 beside an H200 is `other` to gpu_family() but passes this test for
+  // {h100, h200}: the profile rows written for datacenter cards keep a mixed datacenter rig.
+  bool every_gpu_family_in(const std::vector<std::string> &families) const;
+
+  // The visible GPU with the least memory (the first of them on a tie); nullptr with no GPU.
+  // The replicas decisions read it: a replicas plan puts a copy on every visible GPU, so every
+  // copy must fit the smallest. Before 2026-12-16 the first GPU decided, so a 5090 beside an
+  // 8 GB card planned replicas the 8 GB copy could not hold (audit AC-8). A single process runs
+  // on the first visible GPU (cuda:0), so its fit check reads `gpus.front()` instead.
+  const GpuInfo *smallest_gpu() const;
+  // The smallest GPU's memory; 0 when there is no GPU or any GPU's memory is unknown.
+  uint64_t min_gpu_memory_bytes() const;
+  // True when two visible GPUs differ in name or memory.
+  bool gpus_differ() const;
 
   // "4x NVIDIA B200 (sm_100, 179 GiB, NVLink 18 links), host 1500 GiB available, driver 580.95.05,
   // CUDA 13.0". The GPU part describes the first GPU. The NVLink, driver and CUDA fields appear
-  // only when known: an unknown field is left out, never printed as 0 or "?".
+  // only when known: an unknown field is left out, never printed as 0 or "?". When the GPUs
+  // differ, "; smallest <name> (<N> GiB)" follows the GPU part.
   std::string describe() const;
 };
 
@@ -81,6 +100,54 @@ struct ModelFacts {
   // else, mxfp4 included, before loading a weight. True when the config is unread or declares none.
   bool checkpoint_quant_readable = true;
   bool config_read = false;  // false: config.json could not be read
+
+  // The weights behind approx_weight_bytes, counted as weights (not bytes) in three groups,
+  // because each group is held at its own precision:
+  //   expert_weights  routed experts (a MoE named by num_local_experts / num_experts);
+  //   linear_weights  attention and dense MLP projections (what a block-FP8 checkpoint stores fp8);
+  //   wide_weights    embeddings and the router, which every checkpoint keeps 16-bit.
+  // All 0 when approx_weight_bytes is 0.
+  double expert_weights = 0;
+  double linear_weights = 0;
+  double wide_weights = 0;
+  // KV bytes per token at 16 bits: 2 (K and V) x kv heads x head_dim x 2 B x the layers that
+  // hold KV in the block pool (only the `full_attention` entries of `layer_types` when the
+  // config lists them; gpt-oss's window layers keep theirs in a ring outside the pool; a
+  // Qwen3.5/3.6 hybrid's linear layers keep a per-request state instead, below). 0 when the
+  // cache is not plain per-layer K/V: MLA (`kv_lora_rank`), DeepSeek-V4 compression
+  // (`compress_ratios`), a linear-attention hybrid whose `linear_*` fields are missing, or a
+  // missing field.
+  uint64_t kv_bytes_per_token = 0;
+  // A Qwen3.5/3.6 hybrid (`layer_types` names `linear_attention`): the bytes one request slot
+  // holds across every linear layer, the rule of
+  // python/tnd/models/qwen3_x_moe.py:linear_state_bytes_per_request. Per linear layer: the conv
+  // window (conv_dim x kernel, 2 B), the fp32 recurrent state (value heads x key dim x value dim)
+  // and a 4 B position. Qwen3.6-35B-A3B: 64,880,760 B (61.9 MiB). 0 for every other model.
+  uint64_t linear_state_bytes_per_request = 0;
+  // The checkpoint is block FP8 in the layout python/tnd/config.py:expert_fp8_resident_for keeps
+  // FP8-resident with no flag: quant_method fp8, weight_block_size [128, 128], fmt e4m3 (or
+  // unset), scale_fmt unset or float32, and a routed MoE whose hidden and expert widths are
+  // multiples of 128.
+  bool fp8_block_128_e4m3 = false;
+
+  // The dense geometry tensor parallelism splits (python/tnd/config.py:tp_shard_dims reads the same
+  // fields). 0 when config.json lacks the field. `num_key_value_heads` falls back to the query heads
+  // and `intermediate_size` to 4 x hidden, as the weight count does.
+  int num_attention_heads = 0;
+  int num_key_value_heads = 0;
+  long long intermediate_size = 0;
+
+  // How tnd.serve will hold the weights and the KV cache. Not read from config.json: tnd-serve
+  // fills it from the environment and the tnd.serve flags (`load_options_from`).
+  struct LoadOptions {
+    bool expert_fp8_resident = false;  // TND_EXPERT_FP8_RESIDENT=1 (python/tnd/config.py)
+    // TND_EXPERT_FP8_RESIDENT is set and non-empty. Unset, auto-config decides
+    // (`experts_fp8_resident`), as python/tnd/config.py:expert_fp8_resident_env does.
+    bool expert_fp8_resident_explicit = false;
+    bool dense_fp8_resident = false;   // TND_DENSE_FP8_RESIDENT=1 (python/tnd/config.py)
+    std::string quantization;          // tnd.serve --quantization (online; empty when unset)
+    std::string kv_cache_dtype;        // tnd.serve --kv-cache-dtype (empty when unset)
+  } load;
 };
 
 // One line of the startup log: what was chosen, and why.
@@ -100,6 +167,11 @@ struct Decision {
 //             per rank, behind `tnd-node-router --on-dead fail`.
 //   replicas  `group_size` independent one-GPU copies behind
 //             `tnd-node-router --on-dead reroute`.
+//   tp        `groups` tensor-parallel groups of `group_size` ranks. Every rank of a group sees
+//             the group's GPUs and binds GPU `rank` (python/tnd/serve.py: set_device(tp_rank));
+//             rank 0 schedules and serves HTTP, ranks 1.. replay its steps. One group: rank 0
+//             binds the operator's --host/--port and no router runs. Two or more: each group's
+//             rank 0 sits behind `tnd-node-router --on-dead fail`.
 struct ServingPlan {
   std::string profile;
   std::string layout = "single";
@@ -115,7 +187,7 @@ struct ServingPlan {
 
   int gpus_used() const { return layout == "single" ? 1 : group_size * groups; }
   bool needs_group_launch() const {
-    return (layout == "ep" || layout == "replicas") && gpus_used() > 1;
+    return (layout == "ep" || layout == "replicas" || layout == "tp") && gpus_used() > 1;
   }
   void decide(std::string key, std::string value, std::string reason, std::string evidence = {}) {
     decisions.push_back({std::move(key), std::move(value), std::move(reason), std::move(evidence)});

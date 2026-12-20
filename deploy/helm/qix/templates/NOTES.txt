@@ -1,4 +1,17 @@
 qix is starting: {{ .Values.model }} on {{ .Values.gpus }} GPU(s).
+{{- $gpuNodes := include "qix.gpuNodes" . }}
+{{- if and (eq $gpuNodes "0") (gt (int .Values.gpus) 0) }}
+
+WARNING: no node offers {{ .Values.gpus }} nvidia.com/gpu, so the pod will stay Pending. The cluster needs the
+NVIDIA device plugin (or the GPU Operator) on its GPU nodes. On a cluster with neither:
+
+  kubectl label node <gpu node> nvidia.com/gpu.present=true   # the plugin's chart runs only on nodes with this label
+  helm repo add nvdp https://nvidia.github.io/k8s-device-plugin
+  helm upgrade -i nvdp nvdp/nvidia-device-plugin --namespace nvidia-device-plugin --create-namespace{{ if eq (include "qix.runtimeClassName" .) "nvidia" }} \
+    --set runtimeClassName=nvidia{{ end }}
+
+Then `kubectl describe node <gpu node>` lists nvidia.com/gpu under Allocatable, and the pod starts.
+{{- end }}
 
 The first start downloads the model and builds its kernels; it can take many minutes. Watch it:
 

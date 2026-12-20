@@ -96,6 +96,12 @@ IncrementalDetokenizer::IncrementalDetokenizer(DecodeFn decode,
       stop_(std::move(stop_strings)),
       max_stop_len_(MaxStopLen(stop_)) {}
 
+IncrementalDetokenizer::IncrementalDetokenizer(DecodeStreamFns stream,
+                                               std::vector<std::string> stop_strings)
+    : stream_(std::move(stream)),
+      stop_(std::move(stop_strings)),
+      max_stop_len_(MaxStopLen(stop_)) {}
+
 size_t IncrementalDetokenizer::MaxStopLen(const std::vector<std::string>& stop) {
   size_t m = 0;
   for (const auto& s : stop) m = std::max(m, s.size());
@@ -189,6 +195,7 @@ std::string IncrementalDetokenizer::DecodeWindow(size_t lo, size_t hi) {
 
 std::string IncrementalDetokenizer::push(int32_t token_id) {
   if (stopped_) return std::string();
+  if (streaming()) return PushStream(token_id);
 
   ids_.push_back(token_id);
 
@@ -213,6 +220,9 @@ std::string IncrementalDetokenizer::push(int32_t token_id) {
       (read_offset_ > window_lo) ? DecodeWindow(window_lo, read_offset_)
                                  : std::string();
   const std::string new_text = DecodeWindow(window_lo, ids_.size());
+  // Bytes of new_text already committed: the read sub-window's text plus what
+  // earlier pushes emitted from this window while part of it was withheld.
+  const size_t base = prefix_text.size() + window_emitted_;
 
   // Withhold an incomplete trailing UTF-8 sequence so we never emit a partial
   // codepoint. The withheld bytes stay in the window and are flushed once a
@@ -241,9 +251,9 @@ std::string IncrementalDetokenizer::push(int32_t token_id) {
       // A match that starts inside ctx starts before the committed text ends,
       // so it emits nothing.
       std::string delta;
-      if (best >= ctx.size() && best - ctx.size() > prefix_text.size()) {
+      if (best >= ctx.size() && best - ctx.size() > base) {
         const std::string pre = new_text.substr(0, best - ctx.size());
-        delta = pre.substr(prefix_text.size());
+        delta = pre.substr(base);
         // The cut at prefix_text.size() may land in the interior of a multi-byte
         // codepoint when the bounded prefix-window decode and the full-window
         // decode disagree on byte alignment (Qwen byte-fallback / U+FFFD
@@ -265,9 +275,8 @@ std::string IncrementalDetokenizer::push(int32_t token_id) {
   // text when they form a prefix of some stop string. Leaving the offsets
   // unchanged (no advance below) keeps these bytes in the window for next push.
   std::string emittable = safe_new;
-  if (max_stop_len_ > 1 && emittable.size() > prefix_text.size()) {
-    size_t maxhold = std::min(max_stop_len_ - 1,
-                              emittable.size() - prefix_text.size());
+  if (max_stop_len_ > 1 && emittable.size() > base) {
+    size_t maxhold = std::min(max_stop_len_ - 1, emittable.size() - base);
     for (size_t h = maxhold; h >= 1; --h) {
       std::string tail = emittable.substr(emittable.size() - h, h);
       bool is_prefix = false;
@@ -289,9 +298,9 @@ std::string IncrementalDetokenizer::push(int32_t token_id) {
   // Emit only if the safe, stop-clean text extends past what `prefix_text`
   // already accounts for. Otherwise withhold and leave offsets unchanged so the
   // window grows on the next push until a complete piece emerges.
-  if (emittable.size() <= prefix_text.size()) return std::string();
+  if (emittable.size() <= base) return std::string();
 
-  std::string delta = emittable.substr(prefix_text.size());
+  std::string delta = emittable.substr(base);
   // Guard the HEAD of the delta. prefix_text.size() is a byte offset into the
   // full-window decode; it can land inside a multi-byte codepoint when the
   // shorter prefix-window decode rendered a partial byte-fallback sequence at a
@@ -307,6 +316,16 @@ std::string IncrementalDetokenizer::push(int32_t token_id) {
   if (delta.empty()) return std::string();
   committed_ += delta;
 
+  // Part of the window's text is still withheld (a stop-string prefix or an
+  // incomplete UTF-8 tail): keep the window where it is and remember how much
+  // of it is committed. Advancing here marked the withheld bytes as read, and
+  // they were never emitted: ids "S","S" with stop "STOP" streamed "S"
+  // (step H4).
+  if (emittable.size() < new_text.size()) {
+    window_emitted_ = emittable.size() - prefix_text.size();
+    return delta;
+  }
+
   // A complete piece emerged: advance the window. The just-read region becomes
   // the new prefix region and the window starts fresh from there, keeping the
   // re-decoded window bounded by the tokens since this emit.
@@ -318,7 +337,9 @@ std::string IncrementalDetokenizer::push(int32_t token_id) {
 std::string IncrementalDetokenizer::flush() {
   // A matched stop string excludes itself and everything after it — there is
   // nothing legitimate left to drain.
-  if (stopped_ || ids_.empty()) return std::string();
+  if (stopped_) return std::string();
+  if (streaming()) return FlushStream();
+  if (ids_.empty()) return std::string();
 
   // Re-decode the same window push() would use and take everything past the
   // already-committed prefix: the incomplete trailing UTF-8 bytes and any
@@ -331,9 +352,10 @@ std::string IncrementalDetokenizer::flush() {
       (read_offset_ > window_lo) ? DecodeWindow(window_lo, read_offset_)
                                  : std::string();
   const std::string new_text = DecodeWindow(window_lo, ids_.size());
-  if (new_text.size() <= prefix_text.size()) return std::string();
+  const size_t base = prefix_text.size() + window_emitted_;
+  if (new_text.size() <= base) return std::string();
 
-  std::string tail = new_text.substr(prefix_text.size());
+  std::string tail = new_text.substr(base);
   // Same head guard as push(): the cut at prefix_text.size() can land inside
   // a multi-byte codepoint when the prefix-window and full-window decodes
   // disagree on byte alignment; drop the stale leading continuation bytes.
@@ -343,6 +365,100 @@ std::string IncrementalDetokenizer::flush() {
 
   // Advance the window so a second flush() finds nothing to drain.
   AdvanceWindow(prefix_text);
+  return tail;
+}
+
+// ---------------------------------------------------------------------------
+// Stream mode. The stream returns whole characters only, so its text is final.
+// It goes into pending_, and pending_ is committed up to the first stop match,
+// or up to a trailing fragment that could still grow into a stop string.
+// stop_ctx_ keeps the last (max_stop_len_ - 1) committed bytes, and the
+// matcher searches stop_ctx_ + pending_, the same rule as window mode.
+// ---------------------------------------------------------------------------
+std::string IncrementalDetokenizer::PushStream(int32_t token_id) {
+  ++n_pushed_;
+  piece_.clear();
+  bool got;
+  DetokProfiler& dp = detok_profiler();
+  if (dp.enabled) {
+    const uint64_t t0 = now_ns();
+    got = stream_.step(token_id, &piece_);
+    const uint64_t dt = now_ns() - t0;
+    ++dp.calls;
+    dp.ns += dt;
+    dp.sum_len += n_pushed_;
+    if (n_pushed_ > dp.max_len) dp.max_len = n_pushed_;
+    const int b = DetokProfiler::bucket(n_pushed_);
+    ++dp.b_calls[b];
+    dp.b_ns[b] += dt;
+    if (dp.calls % DetokProfiler::kPrintEvery == 0) dp.print();
+  } else {
+    got = stream_.step(token_id, &piece_);
+  }
+  if (!got || piece_.empty()) return std::string();
+  pending_ += piece_;
+  return EmitPending();
+}
+
+std::string IncrementalDetokenizer::EmitPending() {
+  if (pending_.empty()) return std::string();
+  if (!stop_.empty()) {
+    const std::string hay = stop_ctx_ + pending_;
+    size_t best = std::string::npos;
+    for (const auto& s : stop_) {
+      if (s.empty()) continue;
+      const size_t pos = hay.find(s);
+      if (pos != std::string::npos && pos < best) best = pos;
+    }
+    if (best != std::string::npos) {
+      // The stop string and everything after it are excluded.
+      std::string delta;
+      if (best > stop_ctx_.size()) delta = pending_.substr(0, best - stop_ctx_.size());
+      committed_ += delta;
+      pending_.clear();
+      stopped_ = true;
+      finish_reason_ = "stop";
+      return delta;
+    }
+  }
+  // Hold back the longest tail (at most max_stop_len_ - 1 bytes) that is a
+  // proper prefix of some stop string: the next piece may complete it. A stop
+  // string is valid UTF-8, so the cut lands on a character boundary.
+  size_t hold = 0;
+  if (max_stop_len_ > 1) {
+    const size_t maxhold = std::min(max_stop_len_ - 1, pending_.size());
+    for (size_t h = maxhold; h >= 1 && hold == 0; --h) {
+      const char* tail = pending_.data() + (pending_.size() - h);
+      for (const auto& s : stop_) {
+        if (s.size() > h && s.compare(0, h, tail, h) == 0) {
+          hold = h;
+          break;
+        }
+      }
+    }
+  }
+  if (hold == pending_.size()) return std::string();
+  std::string delta = pending_.substr(0, pending_.size() - hold);
+  pending_.erase(0, delta.size());
+  committed_ += delta;
+  if (max_stop_len_ > 1) {
+    const size_t keep = max_stop_len_ - 1;
+    stop_ctx_ += delta;
+    if (stop_ctx_.size() > keep) stop_ctx_.erase(0, stop_ctx_.size() - keep);
+  }
+  return delta;
+}
+
+std::string IncrementalDetokenizer::FlushStream() {
+  // The stream is over: the stop-prefix holdback and the stream's own tail (a
+  // character the last token left incomplete, rendered as U+FFFD exactly as a
+  // full decode renders it) are emitted as they are, as window mode does.
+  piece_.clear();
+  if (stream_.flush && stream_.flush(&piece_)) pending_ += piece_;
+  if (pending_.empty()) return std::string();
+  std::string tail;
+  tail.swap(pending_);
+  committed_ += tail;
   return tail;
 }
 
@@ -358,6 +474,7 @@ void IncrementalDetokenizer::AdvanceWindow(const std::string& prefix_text) {
   }
   prefix_offset_ = read_offset_;
   read_offset_ = ids_.size();
+  window_emitted_ = 0;
 }
 
 }  // namespace server

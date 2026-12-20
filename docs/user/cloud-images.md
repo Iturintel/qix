@@ -1,16 +1,38 @@
 # Cloud images
 
-A qix cloud image is a machine image for AWS, Google Cloud or Azure that starts qix when the machine boots. You build
-it once in your own account with Packer, from the template in `deploy/cloud-images/` of the repository. Then you
-launch GPU machines from it and pass the model in the user-data.
+A qix cloud image is a machine image for AWS, Google Cloud or Azure that starts qix when the machine boots. You
+launch GPU machines from it and pass the model in the user-data. On Google Cloud you can launch the public image. On
+AWS and Azure you build the image once in your own account with Packer, from the template in `deploy/cloud-images/`
+of the repository.
 
 The full guide, with the build and launch commands for each cloud, is
 [deploy/cloud-images/README.md](https://github.com/Iturintel/qix/blob/main/deploy/cloud-images/README.md).
 
-**Not verified, and waiting for the container image.** No image has been built from this template, and no machine
-has booted one. The build pulls `ghcr.io/iturintel/qix`, which is not published yet, so a build fails today. The
-template passes Packer's syntax checks only. The base image names have not been checked against a live account, and
-the NVIDIA driver version of the AWS and Azure base images has not been checked against the 575 minimum. The README's "Not verified" section has the details.
+## Google Cloud: the public image
+
+The image family `qix` in project `iturai-qix-images` holds a public image with qix 0.1.3. Any signed-in Google
+account may launch it; the machine runs in your own project, with your GPU quota. The image is 150 GB, so give the
+boot disk 150 GB or more.
+
+To launch it in the Google Cloud console (Compute Engine > VM instances > Create instance):
+
+- Machine type: a GPU type. The machine type brings the GPU: `g2-` has L4, `a2-` has A100, `a3-` has H100.
+- Boot disk: Custom images, project `iturai-qix-images`, image family `qix`, 150 GB or more. To pin one image, pick it
+  by name instead of the family; the README names it.
+- Availability policy: on host maintenance, terminate. A GPU machine cannot live-migrate.
+- Metadata: key `user-data`, value `QIX_MODEL=Qwen/Qwen2.5-7B-Instruct` (one `KEY=value` per line).
+
+The serial console prints a line that starts with `qix: READY` once the model has loaded. qix listens on
+`127.0.0.1:8000` only, so reach it through an SSH tunnel.
+
+## What was tested
+
+- **Google Cloud, 2026-12-16.** The Packer build took 11 min 36 s. A `g2-standard-8` machine (one L4) booted the
+  image with only `QIX_MODEL=Qwen/Qwen2.5-0.5B-Instruct` in the user-data. `qix-doctor` reported no failures, the
+  console printed `qix: READY ... (135 s)`, and a chat request over SSH answered.
+- **Not verified.** No AWS or Azure image has been built, and none is published. The AWS and Azure base image names
+  have not been checked against a live account, and their NVIDIA driver version has not been checked against the 575
+  minimum. On Google Cloud only one model and the L4 were tried. The README's "Not verified" section has the details.
 
 ## What the image does
 

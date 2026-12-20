@@ -46,6 +46,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger("tnd.flashinfer_toolchain")
@@ -663,6 +664,194 @@ def require_kernels(log: logging.Logger = logger) -> None:
 
 
 _CHECKED = False
+
+
+# ------------------------------------------- fetch the prebuilt kernels at start
+
+# `QIX_PREBUILT_KERNELS=0` stops `fetch_prebuilt` from installing anything; the start
+# then refuses or compiles exactly as it did before this step existed.
+PREBUILT_ENV = "QIX_PREBUILT_KERNELS"
+
+
+def cxx_missing(env: Optional[Dict[str, str]] = None) -> List[str]:
+    """The compilers FlashInfer's JIT runs that cannot preprocess C++ (`-x c++ -E -`).
+
+    The same probe as ``qix_doctor._cxx_missing`` (flashinfer/jit/cpp_ext.py, 0.6.17): nvcc's
+    host compiler is ``CC``, else ``NVCC_CCBIN``, else gcc; the ninja C++ rule runs ``CXX``,
+    else ``c++``. A gcc with no cc1plus (Debian's ``gcc`` package without ``g++``) fails it:
+    the first start then stops with "cannot execute 'cc1plus'" (GCP L4, 2026-12-16)."""
+    import shlex
+    env = os.environ if env is None else env
+    missing: List[str] = []
+    for cmd in (env.get("CC") or env.get("NVCC_CCBIN") or "gcc", env.get("CXX") or "c++"):
+        try:
+            r = subprocess.run([*shlex.split(cmd), "-x", "c++", "-E", "-"], input="",
+                               capture_output=True, text=True, timeout=30, check=False)
+            ok = r.returncode == 0
+        except (OSError, ValueError, subprocess.SubprocessError):
+            ok = False
+        if not ok and cmd not in missing:
+            missing.append(cmd)
+    return missing
+
+
+def _base(version: Optional[str]) -> str:
+    return (version or "").split("+")[0]
+
+
+def fetch_reason(env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Why this start would need FlashInfer's prebuilt kernels it does not have, or None.
+
+    None when FlashInfer is not installed, ``TND_DISABLE_FLASHINFER=1`` keeps it from loading, or
+    nvidia-smi lists no GPU (`require_kernels` checks nothing there either). Otherwise a reason when:
+    * a flashinfer-jit-cache is installed whose version is not flashinfer-python's: FlashInfer's
+      import refuses that pair (jit/env.py `_get_aot_dir`); a later re-resolve of iturai-qix can
+      move flashinfer-python back below a jit-cache this function installed;
+    * no jit-cache, no nvcc and no op compiled earlier: `startup_check` says "fail";
+    * no jit-cache, an nvcc, but no working C++ compiler: the first op FlashInfer compiles fails.
+    A model that never reaches a FlashInfer runner (an unsupported head size) still gets the install:
+    the model is not read this early."""
+    env = os.environ if env is None else env
+    if importlib.util.find_spec("flashinfer") is None or env.get("TND_DISABLE_FLASHINFER", "0") == "1":
+        return None
+    if not gpu_caps():
+        return None
+    jit, fi = _dist_version("flashinfer-jit-cache"), _dist_version("flashinfer-python")
+    if jit:
+        if fi and _base(jit) != _base(fi):
+            return (f"flashinfer-jit-cache {jit} does not match flashinfer-python {fi}, and FlashInfer "
+                    "refuses that pair")
+        return None
+    if nvcc_path() is None:
+        if jit_dir_modules():
+            return None  # `startup_check` warns; those ops load without a compiler
+        return "no nvcc to compile FlashInfer's kernels"
+    missing = cxx_missing(env)
+    if missing:
+        return (f"nvcc is here, but {' and '.join(missing)} cannot compile C++ "
+                "(no g++), so FlashInfer cannot build its kernels")
+    return None
+
+
+def fetch_prebuilt(env: Optional[Dict[str, str]] = None, log: logging.Logger = logger,
+                   run=subprocess.run) -> bool:
+    """Install FlashInfer's prebuilt kernels into this environment when the start needs them.
+
+    `tnd.serve.main` calls this once per serving process, before FlashInfer or torch is imported.
+    It runs the commands `startup_check` prints as the fix (`prebuilt_commands`), so a
+    `pip install iturai-qix` or `uvx` start needs neither nvcc nor g++. ``QIX_PREBUILT_KERNELS=0``
+    (or ``false``, ``no``, ``off``) turns it off. A failed install is logged and the start goes on:
+    `require_kernels` then refuses with the commands, as before. True when a matching jit-cache is
+    installed afterwards."""
+    env = os.environ if env is None else env
+    if (env.get(PREBUILT_ENV) or "").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if fetch_reason(env) is None:
+        return False
+    _launch_key(env)
+    # tnd-serve may start several ranks of one environment at once: one installs, the others
+    # wait on the lock and then find the jit-cache in place (`fetch_reason` answers None), or
+    # find the first rank's failure recorded and do not repeat it.
+    with _prebuilt_lock() as marker:
+        return _fetch_locked(env, log, run, marker)
+
+
+def _prebuilt_lock():
+    """Hold an exclusive flock on ``<dir>/.qix-prebuilt-kernels.lock`` (the environment's prefix, else
+    the temp dir); yield the path of the failure marker beside it, or None when no lock file could be
+    opened. A file system that refuses flock (ENOLCK on some NFS and overlay mounts) runs the install
+    unlocked rather than stopping the start. Neither file is opened through a symlink."""
+    import contextlib
+    import fcntl
+    import tempfile
+
+    @contextlib.contextmanager
+    def held():
+        fd, where = None, None
+        for d in (sys.prefix, tempfile.gettempdir()):
+            try:
+                fd = os.open(os.path.join(d, ".qix-prebuilt-kernels.lock"),
+                             os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644)
+                where = d
+                break
+            except OSError:
+                continue
+        try:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except OSError:
+                    pass
+            yield os.path.join(where, ".qix-prebuilt-kernels.failed") if where else None
+        finally:
+            if fd is not None:
+                os.close(fd)  # closing the descriptor releases the lock
+    return held()
+
+
+LAUNCH_ENV = "QIX_PREBUILT_LAUNCH"
+
+
+def _launch_key(env: Dict[str, str]) -> str:
+    """The same for every rank and re-exec of one launch, which inherit ``QIX_PREBUILT_LAUNCH`` from
+    the first process; set here when absent. A restart (systemd, `docker restart`, a new shell)
+    starts without it, so it tries the install once more. The parent's PID could not tell a restart
+    apart under systemd or as a container's PID 1, where it never changes."""
+    key = env.get(LAUNCH_ENV)
+    if not key:
+        key = f"{os.getpid()}.{time.time_ns()}"
+        env[LAUNCH_ENV] = key
+    return f"{key} {_dist_version('flashinfer-python')}"
+
+
+def _fetch_locked(env: Dict[str, str], log: logging.Logger, run, marker: Optional[str] = None) -> bool:
+    importlib.invalidate_caches()
+    reason = fetch_reason(env)
+    if reason is None:
+        return _dist_version("flashinfer-jit-cache") is not None
+    if marker:
+        try:
+            with open(marker) as fh:
+                if fh.read().strip() == _launch_key(env):
+                    log.warning("auto-config: flashinfer kernels = %s; another rank of this launch "
+                                "failed to install the prebuilt kernels, so this one does not retry", reason)
+                    return False
+        except OSError:
+            pass
+    cmds = [c for c in prebuilt_commands(sys.executable, _dist_version("flashinfer-python"),
+                                         torch_cuda_variant(), gpu_caps())
+            if not c.startswith("export ")]  # the server sets the variable itself (lib_facts)
+    if not cmds:
+        log.warning("auto-config: flashinfer kernels = %s, and no prebuilt kernels are published "
+                    "for this torch and GPU; install a CUDA toolkit with nvcc and g++", reason)
+        return False
+    import shlex
+    log.info("auto-config: flashinfer kernels = %s: installing FlashInfer's prebuilt kernels "
+             "into this environment (%s=0 turns this off)", reason, PREBUILT_ENV)
+    for cmd in cmds:
+        log.info("auto-config: flashinfer kernels = running: %s", cmd)
+        try:
+            r = run(shlex.split(cmd), check=False)
+            code = r.returncode
+        except (OSError, subprocess.SubprocessError) as exc:
+            code, cmd = None, f"{cmd} ({type(exc).__name__}: {exc})"
+        if code != 0:
+            log.warning("auto-config: flashinfer kernels = the install failed (exit %s): %s. "
+                        "Run it by hand, or install a CUDA toolkit with nvcc and g++", code, cmd)
+            if marker:
+                try:
+                    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                                 0o644)
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(_launch_key(env) + "\n")
+                except OSError:
+                    pass
+            return False
+    importlib.invalidate_caches()
+    jit = _dist_version("flashinfer-jit-cache")
+    ok = jit is not None and _base(jit) == _base(_dist_version("flashinfer-python"))
+    log.info("auto-config: flashinfer kernels = flashinfer-jit-cache %s installed", jit if ok else "NOT")
+    return ok
 
 
 # ---------------------------------------------------------- one launch, once

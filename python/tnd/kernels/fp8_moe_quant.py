@@ -272,7 +272,8 @@ class _MoeRec:
     n_local: int       # EP local shard size (== n_routed when world == 1)
     two_i: int         # w1 rows per expert  (gate|up)
     k: int             # w1 cols / w2 rows   (hidden)
-    i: int             # w2 cols             (moe_intermediate)
+    i: int             # w2 cols             (moe_intermediate, this rank's)
+    i_pad: int = 0     # i rounded up to the 128 block (== i when it already tiles)
 
 
 @dataclass
@@ -285,6 +286,7 @@ class _Slot:
     r0: int            # payload row range [r0, r1) of the per-expert tensor
     r1: int
     cols: int
+    pad: int = 0       # zero rows (gate/up) or columns (down) after the real ones
 
 
 class Fp8ExpertResidency:
@@ -361,9 +363,12 @@ class Fp8ExpertResidency:
         ref = moe.experts[0]
         two_i, k = ref.gate_up_proj.weight.shape   # meta shapes: deduce
         kd, i = ref.down_proj.weight.shape         #   (don't store in config)
-        for what, dim in (("2*moe_intermediate (w1 rows)", two_i),
-                          ("hidden (w1 cols / w2 rows)", k),
-                          ("moe_intermediate (w2 cols)", i)):
+        # moe_intermediate need not tile the block: it is PADDED below with zero
+        # rows of w1 (gate and up each) and zero columns of w2. silu(0) * 0 == 0,
+        # so a padded intermediate contributes exactly nothing. DeepSeek-V2-Lite
+        # at TP=2 is 1408 / 2 = 704 per rank, which refused here before
+        # 2026-12-16. Only the hidden size must tile.
+        for what, dim in (("hidden (w1 cols / w2 rows)", k),):
             if dim % FP8_MOE_BLOCK:
                 raise RuntimeError(
                     f"TND_EXPERT_FP8_RESIDENT: MoE module {name!r} expert dim "
@@ -381,14 +386,16 @@ class Fp8ExpertResidency:
             )
         e_loc = moe.n_routed_local
         b = FP8_MOE_BLOCK
+        i_pad = -(-i // b) * b
+        two_i_pad = 2 * i_pad
         moe.w1 = torch.empty(
-            (e_loc, two_i, k), dtype=torch.float8_e4m3fn, device=device)
+            (e_loc, two_i_pad, k), dtype=torch.float8_e4m3fn, device=device)
         moe.w1_scale = torch.empty(
-            (e_loc, two_i // b, k // b), dtype=torch.float32, device=device)
+            (e_loc, two_i_pad // b, k // b), dtype=torch.float32, device=device)
         moe.w2 = torch.empty(
-            (e_loc, kd, i), dtype=torch.float8_e4m3fn, device=device)
+            (e_loc, kd, i_pad), dtype=torch.float8_e4m3fn, device=device)
         moe.w2_scale = torch.empty(
-            (e_loc, kd // b, i // b), dtype=torch.float32, device=device)
+            (e_loc, kd // b, i_pad // b), dtype=torch.float32, device=device)
         moe._fp8_resident = True
         moe._stacked = True  # stacks exist at load; _ensure_stacked no-ops
         self._resident_bytes += (
@@ -397,10 +404,11 @@ class Fp8ExpertResidency:
         )
         logger.info(
             "TND_EXPERT_FP8_RESIDENT: %s — %d local experts fp8-resident "
-            "(w1 [%d, %d, %d] e4m3, w2 [%d, %d, %d] e4m3, fp32 128x128 scales)",
-            name, e_loc, e_loc, two_i, k, e_loc, kd, i,
+            "(w1 [%d, %d, %d] e4m3, w2 [%d, %d, %d] e4m3, fp32 128x128 scales%s)",
+            name, e_loc, e_loc, two_i_pad, k, e_loc, kd, i_pad,
+            (f"; moe_intermediate {i} zero-padded to {i_pad}" if i_pad != i else ""),
         )
-        return _MoeRec(moe, name + ".experts.", e_loc, two_i, k, i)
+        return _MoeRec(moe, name + ".experts.", e_loc, two_i, k, i, i_pad)
 
     # -- per-key routing ----------------------------------------------------
     def slot_for(self, tnd_key: str, fuse_role: str | None) -> _Slot | None:
@@ -431,10 +439,12 @@ class Fp8ExpertResidency:
                     f"TND_EXPERT_FP8_RESIDENT: {tnd_key!r} arrived with "
                     f"unexpected fuse role {fuse_role!r} (gate|up expected)."
                 )
-            r0 = 0 if fuse_role == "gate" else rec.i
-            return _Slot(rec, e, fuse_role, r0, r0 + rec.i, rec.k)
+            ip = rec.i_pad or rec.i
+            r0 = 0 if fuse_role == "gate" else ip
+            return _Slot(rec, e, fuse_role, r0, r0 + ip, rec.k, ip - rec.i)
         if suffix == "down_proj.weight":
-            return _Slot(rec, e, "down", 0, rec.k, rec.i)
+            ip = rec.i_pad or rec.i
+            return _Slot(rec, e, "down", 0, rec.k, ip, ip - rec.i)
         return None
 
     # -- fragment intake ----------------------------------------------------
@@ -475,13 +485,18 @@ class Fp8ExpertResidency:
                     "float8_e4m3fn expert payloads are supported. Remedy: "
                     "unset the flag to use dequant-on-load."
                 )
-            if scale.dtype != torch.float32:
+            if scale.dtype in (torch.bfloat16, torch.float16):
+                # Qwen3.6-35B-A3B-FP8 stores the block scale in bf16. The
+                # upcast is exact: every bf16/fp16 value is an fp32 value.
+                scale = scale.to(torch.float32)
+            elif scale.dtype != torch.float32:
                 raise RuntimeError(
                     "TND_EXPERT_FP8_RESIDENT: native scale "
-                    f"{scale_key!r} has dtype {scale.dtype}; fp32 "
-                    "weight_scale_inv is required."
+                    f"{scale_key!r} has dtype {scale.dtype}; fp32, bf16 or "
+                    "fp16 weight_scale_inv is required."
                 )
             payload, scale = self._tp_slice(slot, payload, scale)
+            payload = self._pad(slot, payload)
             self._write(slot, payload, scale)
             self._native_tensors += 1
         else:
@@ -503,7 +518,7 @@ class Fp8ExpertResidency:
             # per block, and a block that spans ranks would give each rank the
             # full tensor's scale -- numerically different from what a
             # rank-local quantize produces, and silently so.
-            w = self._tp_slice_dense(slot, w)
+            w = self._pad(slot, self._tp_slice_dense(slot, w))
             payload, scale, report = quantize_expert_tensor(w.to(qdev), hf_key)
             if qdev != w.device:
                 payload = payload.to(w.device)
@@ -531,7 +546,7 @@ class Fp8ExpertResidency:
         if tp is None or getattr(tp, "world", 1) <= 1:
             return w
         axis = self._tp_axis(slot)
-        want = slot.cols if axis == 1 else (slot.r1 - slot.r0)
+        want = (slot.cols if axis == 1 else (slot.r1 - slot.r0)) - slot.pad
         full = w.shape[axis]
         if full == want:
             return w                      # already local
@@ -544,6 +559,23 @@ class Fp8ExpertResidency:
             )
         lo = tp.rank * want
         return w[:, lo:lo + want] if axis == 1 else w[lo:lo + want]
+
+    def _pad(self, slot: "_Slot", w: torch.Tensor) -> torch.Tensor:
+        """Append ``slot.pad`` zero rows (gate/up) or zero columns (down).
+
+        Zeros, so the padded intermediate is silu(0) * 0 == 0 and the padded
+        w2 columns multiply it: the expert's output is unchanged. Works on a
+        bf16 fragment (before quantizing) and on a native e4m3 payload, whose
+        block-scale grid already covers the partial last tile."""
+        if not slot.pad:
+            return w
+        if slot.frag == "down":
+            out = w.new_zeros((w.shape[0], w.shape[1] + slot.pad))
+            out[:, : w.shape[1]].copy_(w)
+        else:
+            out = w.new_zeros((w.shape[0] + slot.pad, w.shape[1]))
+            out[: w.shape[0]].copy_(w)
+        return out
 
     def _tp_slice(
         self, slot: "_Slot", payload: torch.Tensor, scale: torch.Tensor,
@@ -560,7 +592,7 @@ class Fp8ExpertResidency:
         if tp is None or getattr(tp, "world", 1) <= 1:
             return payload, scale
         axis = self._tp_axis(slot)
-        want = slot.cols if axis == 1 else (slot.r1 - slot.r0)
+        want = (slot.cols if axis == 1 else (slot.r1 - slot.r0)) - slot.pad
         full = payload.shape[axis]
         if full == want:
             return payload, scale
