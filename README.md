@@ -40,7 +40,9 @@ HTTP API.
 
 ## Benchmarks
 
-DeepSeek-V4-Flash on 4x B300, 120 concurrent coding-agent sessions (growing multi-turn contexts, prefix cache on, each
+### DeepSeek-V4-Flash on 4x B300
+
+120 concurrent coding-agent sessions (growing multi-turn contexts, prefix cache on, each
 session pinned to one GPU rank). qix, vLLM 0.30.0 and SGLang 0.5.23 ran on the same node, with the same prompts, in one
 run (20261207000616).
 
@@ -50,6 +52,35 @@ All three engines hit the prefix cache on 96.3-96.6 % of prompt tokens, so the l
 serves 57 % more requests and 56 % more generated tokens per second than SGLang. SGLang streams tokens in bursts,
 so its median gap between tokens is 0.09 ms. vLLM's ITL is measured between streamed chunks of 1.12 tokens on
 average.
+
+### gpt-oss-120b on 1x H100 SXM
+
+Coding-agent sessions, prefix cache on, each session pinned to one GPU rank. qix and vLLM 0.30.0 ran on the same node,
+with the same prompts and settings (run 20261219194436). At 256 concurrent requests qix generates 334.6 tok/s against
+vLLM's 296.1 (1.13x). Median time between tokens is 24 ms against 959 ms. qix's TTFT p99 is 505.2 s against
+264.5 s, so vLLM has the lower tail at c256.
+
+<img alt="gpt-oss-120b, 1x H100 SXM, 256 concurrent requests: qix 334.6 generated tok/s, vLLM 296.1. Requests per second per node: qix 1.22, vLLM 1.08. TTFT p50/p99: qix 164.2/505.2 s, vLLM 205.6/264.5 s. ITL p50/p99: qix 24/218 ms, vLLM 959/3,764 ms. Cache hit: qix 60.7 %, vLLM 0.7 %." src="https://raw.githubusercontent.com/Iturintel/qix/main/docs/assets/benchmarks/gpt-oss-120b-1xh100-c256.png" width="100%">
+
+### Qwen3.6-35B-A3B on 1x H200
+
+Coding-agent sessions, prefix cache on, each session pinned to one GPU rank. qix and vLLM 0.30.0 ran on the same node,
+with the same prompts and settings (run 20261219193247). **qix failed the run's correctness probes, so the chart ranks no engine.** qix passed 18 of 21 probes at c12 and
+14 of 16 at c8. vLLM passed 11 of 11 and 19 of 21. Read the numbers as measurements, not as a verdict. At 12 concurrent requests qix generates 342.4 tok/s against
+vLLM's 131.8, and serves 0.52 requests per second against 0.20. qix's TTFT p99 is 11.3 s against 30.8 s, but its TTFT p50
+is 2.2 s against 1.5 s. Median ITL is 21 ms for both. qix's cache hit is 96.3 % against vLLM's 61.9 %, so part of the
+gap is cache reuse. At c8 vLLM is ahead on tokens per minute per GPU (6,597,560 against 5,810,810).
+
+<img alt="Qwen3.6-35B-A3B, 1x H200, 12 concurrent requests: qix 342.4 generated tok/s, vLLM 131.8. Requests per second per node: qix 0.52, vLLM 0.20. TTFT p50/p99: qix 2.2/11.3 s, vLLM 1.5/30.8 s. ITL p50/p99: qix 21/409 ms, vLLM 21/512 ms. Cache hit: qix 96.3 %, vLLM 61.9 %. Throughput per GPU including cached prompt tokens: qix 105,016 tok/s, vLLM 41,144. The run's parity check failed, so no engine is ranked." src="https://raw.githubusercontent.com/Iturintel/qix/main/docs/assets/benchmarks/qwen3-6-35b-a3b-1xh200-c12.png" width="100%">
+
+### DeepSeek-V4-Flash on 2x B300
+
+Coding-agent sessions, prefix cache on, each session pinned to one GPU rank. qix and SGLang 0.5.23 ran on the same node,
+with the same prompts and settings (run 20261218221730). vLLM was not measured in this run. At 60 concurrent requests
+qix generates 2,034.5 tok/s against SGLang's 1,537.9 (1.32x), and serves 3.18 requests per second against 2.41.
+Median time between tokens is 5 ms against 14 ms. TTFT p50 is 1.0 s against 0.9 s, so SGLang is slightly ahead there.
+
+<img alt="DeepSeek-V4-Flash, 2x B300, 60 concurrent requests: qix 2,034.5 generated tok/s, SGLang 1,537.9. Requests per second per node: qix 3.18, SGLang 2.41. TTFT p50/p99: qix 1.0/5.5 s, SGLang 0.9/5.3 s. ITL p50/p99: qix 5/495 ms, SGLang 14/526 ms. Cache hit: 96.4 % for both." src="https://raw.githubusercontent.com/Iturintel/qix/main/docs/assets/benchmarks/deepseek-v4-flash-2xb300-c60.png" width="100%">
 
 More runs, and the two scripts to measure your own server: [benchmarks/](https://github.com/Iturintel/qix/blob/main/benchmarks/README.md).
 
