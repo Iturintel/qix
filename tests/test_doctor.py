@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -59,7 +60,7 @@ def test_a_healthy_b200_node_passes_every_check():
 def test_a_broken_machine_fails_each_check_with_its_fix():
     f = healthy(
         gpus=[doctor.Gpu("Tesla T4", (7, 5), 15 * GIB), doctor.Gpu("Tesla T4", (7, 5), 15 * GIB)],
-        driver_version="550.54.15", packages={"torch": "2.11.0+cu130"}, nvcc=None, nvcc_release=None,
+        driver_version="515.65.01", packages={"torch": "2.11.0+cu130"}, nvcc=None, nvcc_release=None,
         shm_bytes=64 << 20, glibc=(2, 17), engine_error="ImportError: undefined symbol",
     )
     c = by_name(doctor.run_checks(f))
@@ -81,6 +82,77 @@ def test_driver_at_the_runtime_floor_passes_whatever_compiled_the_kernels():
     """cuda_build 12.9 sets no driver floor: none is measured, and minor-version compatibility loads its cubins."""
     c = by_name(doctor.run_checks(healthy(driver_version="570.86.15")))
     assert c["NVIDIA driver"].status == doctor.PASS
+
+
+def _card(name, cap, driver, gib=48):
+    return by_name(doctor.run_checks(healthy(gpus=[doctor.Gpu(name, cap, gib * GIB)], driver_version=driver)))
+
+
+def test_small_gpus_the_build_covers_are_not_refused():
+    """Audit BLD-1 and BLD-4: a card the shipped SASS runs on is not refused, and a 12.x driver at or above the
+    minor-version compatibility floor (525.60.13) WARNs below 570 instead of failing."""
+    a6000 = _card("NVIDIA RTX A6000", (8, 6), "580.95.05")             # runs the sm_80 SASS; no run recorded
+    assert a6000["GPUs"].status == doctor.WARN and "8.6" in a6000["GPUs"].detail
+    assert "no qix run on it is recorded" in a6000["GPUs"].detail
+    assert doctor.exit_code(a6000.values()) == 0
+    l4 = _card("NVIDIA L4", (8, 9), "535.183.01", 22)
+    assert l4["GPUs"].status == doctor.PASS
+    assert l4["NVIDIA driver"].status == doctor.WARN and "minor-version compatibility" in l4["NVIDIA driver"].detail
+    assert "570" in l4["NVIDIA driver"].fix and doctor.exit_code(l4.values()) == 0
+    a100 = _card("NVIDIA A100-SXM4-80GB", (8, 0), "550.54.15", 80)
+    assert a100["GPUs"].status == doctor.PASS and a100["NVIDIA driver"].status == doctor.WARN
+    old = _card("NVIDIA A100-SXM4-80GB", (8, 0), "520.61.05", 80)     # below 525.60.13: no compatibility
+    assert old["NVIDIA driver"].status == doctor.FAIL and "525.60.13" in old["NVIDIA driver"].detail
+
+
+def test_rtx_50_needs_the_cuda_12_8_driver_and_old_cards_stay_refused():
+    rtx = healthy(gpus=[doctor.Gpu("NVIDIA GeForce RTX 5090", (12, 0), 32 * GIB)], driver_version="560.35.03")
+    rtx.abi["cuda_archs"] = "80;89;90;100;103;120"
+    c = by_name(doctor.run_checks(rtx))
+    assert c["NVIDIA driver"].status == doctor.FAIL and "570" in c["NVIDIA driver"].fix
+    assert "RTX 5090" in c["NVIDIA driver"].detail
+    rtx.driver_version = "575.57.08"
+    c = by_name(doctor.run_checks(rtx))
+    assert c["NVIDIA driver"].status == doctor.PASS and c["GPUs"].status == doctor.PASS
+    t4 = _card("Tesla T4", (7, 5), "580.95.05", 15)
+    assert t4["GPUs"].status == doctor.FAIL and "T4" in t4["GPUs"].detail and "no kernels" in t4["GPUs"].detail
+
+
+def test_b300_needs_the_cuda_12_9_driver_compatibility_or_not():
+    """sm_103 is new in CUDA 12.9: the arch floor is per compute capability, not per major, so a B300 on a
+    570 driver fails under a cu129 build (as on develop) instead of slipping through minor-version compatibility."""
+    b300 = healthy(gpus=[doctor.Gpu("NVIDIA B300", (10, 3), 270 * GIB)], driver_version="570.124.06")
+    b300.abi.update(cuda="12.9", cuda_archs="80;89;90;100a;103a")
+    c = by_name(doctor.run_checks(b300))["NVIDIA driver"]
+    assert c.status == doctor.FAIL and "575" in c.detail and "575" in c.fix and "B300" in c.detail
+    b300.driver_version = "575.57.08"
+    assert by_name(doctor.run_checks(b300))["NVIDIA driver"].status == doctor.PASS
+    b200 = healthy(driver_version="570.124.06")                     # sm_100 is new in 12.8: 570 still runs it
+    assert by_name(doctor.run_checks(b200))["NVIDIA driver"].status == doctor.PASS
+    assert doctor.arch_first_cuda((10, 3)) == "12.9" and doctor.arch_first_cuda((12, 0)) == "12.8"
+    assert doctor.arch_first_cuda((10, 1)) == "12.8" and doctor.arch_first_cuda((9, 0)) is None
+
+
+def test_a_cpu_only_host_is_refused_plainly():
+    c = by_name(doctor.run_checks(healthy(gpus=[], driver_version=None, packages={
+        "torch": "2.8.0+cpu", "flashinfer-python": "0.6.18"})))
+    for row in ("NVIDIA driver", "GPUs", "torch"):
+        assert c[row].status == doctor.FAIL and "CPU-only hosts are not supported" in c[row].detail, row
+
+
+def test_flashinfer_without_prebuilt_kernels_or_nvcc_warns_with_the_pip_line():
+    """Audit BLD-8 / RT-4: no flashinfer-jit-cache, no flashinfer-cubin and no nvcc is a WARN naming the install."""
+    f = healthy(gpus=[doctor.Gpu("NVIDIA L4", (8, 9), 22 * GIB)], nvcc=None, nvcc_release=None)
+    row = by_name(doctor.run_checks(f))["FlashInfer"]
+    assert row.status == doctor.WARN and "no nvcc" in row.detail
+    assert "pip install" in row.fix or "nvcc" in row.fix
+    cmd = doctor.jit_cache_command(f, "0.6.18", toolchain=False)
+    assert cmd == ('pip install "flashinfer-jit-cache==0.6.18" --no-index '
+                   "--find-links https://flashinfer.ai/whl/cu128/flashinfer-jit-cache/")
+    f.packages["flashinfer-jit-cache"] = "0.6.18+cu128"
+    assert by_name(doctor.run_checks(f))["FlashInfer"].status == doctor.PASS
+    tc_path = ROOT / "python/tnd/flashinfer_toolchain.py"
+    assert f'JIT_CACHE_LINKS = "{doctor.JIT_CACHE_LINKS}"' in tc_path.read_text()
 
 
 def test_machines_without_an_nvidia_gpu_are_refused_plainly():
@@ -124,21 +196,91 @@ def test_an_uncovered_gpu_names_its_own_capability_in_the_fix():
     assert c.status == doctor.FAIL and "CUDAARCHS including 8.9" in c.fix and "12.9" not in c.fix
 
 
-def test_kernels_the_server_cannot_load_fail_and_a_missing_c_toolchain_warns():
+def test_kernels_the_server_cannot_load_fail_and_a_missing_c_toolchain_fails():
     """The engine's start-up verdict on FlashInfer's kernels is the doctor's; no startup_check means no row."""
     assert "FlashInfer kernels" not in by_name(doctor.run_checks(healthy()))
     refuse = ["auto-config: flashinfer kernels = no prebuilt FlashInfer kernels (flashinfer-jit-cache is not "
               "installed) and no CUDA compiler (nvcc), so FlashInfer cannot load its attention kernels.\n    To start"]
+    # qix-serve installs the prebuilt kernels itself at start (QIX_PREBUILT_KERNELS unset): a WARN that says so.
     c = by_name(doctor.run_checks(healthy(kernels=("fail", refuse), nvcc=None)))
+    assert c["FlashInfer kernels"].status == doctor.WARN
+    assert "qix-serve installs FlashInfer's prebuilt kernels" in c["FlashInfer kernels"].detail
+    assert "python -m tnd.flashinfer_toolchain prebuilt" in c["FlashInfer kernels"].fix
+    # QIX_PREBUILT_KERNELS=0: the server refuses, as before.
+    os.environ[doctor.PREBUILT_ENV] = "0"
+    try:
+        c = by_name(doctor.run_checks(healthy(kernels=("fail", refuse), nvcc=None)))
+    finally:
+        del os.environ[doctor.PREBUILT_ENV]
     assert c["FlashInfer kernels"].status == doctor.FAIL
     assert "python -m tnd.flashinfer_toolchain prebuilt" in c["FlashInfer kernels"].fix
     assert "prebuilt kernels" in c["nvcc"].fix and c["nvcc"].status == doctor.WARN
+    # The server cannot install them: a site-packages this user cannot write (a User=qix service over a
+    # root-owned /opt/qix), or torch's CUDA variant unknown (no command to run). The refusal stands.
+    real_access = doctor.os.access
+    doctor.os.access = lambda path, mode: False
+    try:
+        c = by_name(doctor.run_checks(healthy(kernels=("fail", refuse), nvcc=None)))
+    finally:
+        doctor.os.access = real_access
+    assert c["FlashInfer kernels"].status == doctor.FAIL
+    f = healthy(kernels=("fail", refuse), nvcc=None)
+    real_variant = doctor.torch_cuda_variant
+    doctor.torch_cuda_variant = lambda facts: None
+    try:
+        assert by_name(doctor.run_checks(f))["FlashInfer kernels"].status == doctor.FAIL
+    finally:
+        doctor.torch_cuda_variant = real_variant
     triton_only = ["auto-config: triton = no C compiler", "auto-config: flashinfer kernels = prebuilt where "
                    "installed; nvcc /usr/local/cuda/bin/nvcc compiles the rest"]
     c = by_name(doctor.run_checks(healthy(kernels=("warn", triton_only), cc=None, python_h=False)))
     assert c["FlashInfer kernels"].status == doctor.PASS
-    assert c["C toolchain"].status == doctor.WARN and "Python.h" in c["C toolchain"].detail
+    assert c["C toolchain"].status == doctor.FAIL and "Python.h" in c["C toolchain"].detail
+    assert "python3-dev" in c["C toolchain"].fix and "only-managed" in c["C toolchain"].fix
+    assert doctor.exit_code(c.values()) == 1
+
+
+def test_a_missing_cxx_compiler_warns_and_names_the_nvcc_failure():
+    """A host with gcc but no g++ passes the C toolchain row and still cannot JIT a FlashInfer kernel: nvcc
+    stops with "Failed to preprocess host compiler properties". A WARN either way, never a FAIL."""
+    assert by_name(doctor.run_checks(healthy()))["C++ compiler"].status == doctor.PASS
+    gcc_only = [("nvcc host compiler", "gcc"), ("CXX", "c++")]
+    c = by_name(doctor.run_checks(healthy(cxx_missing=gcc_only)))
+    assert c["C toolchain"].status == doctor.PASS
+    row = c["C++ compiler"]
+    assert row.status == doctor.WARN and "Failed to preprocess host compiler properties" in row.detail
+    assert "nvcc host compiler gcc cannot preprocess C++" in row.detail
+    assert "flashinfer-jit-cache is not installed" in row.detail
+    assert row.fix == "install g++ (Debian/Ubuntu: apt-get install g++)"
     assert doctor.exit_code(c.values()) == 0
+    f = healthy(cxx_missing=gcc_only)
+    f.packages["flashinfer-jit-cache"] = "0.6.17+cu128"
+    row = by_name(doctor.run_checks(f))["C++ compiler"]
+    assert row.status == doctor.WARN and "not in flashinfer-jit-cache" in row.detail
+
+
+def _fake_compiler(path, ok):
+    path.write_text("#!/bin/sh\n" + ("exit 0\n" if ok else
+                    "echo \"gcc: fatal error: cannot execute 'cc1plus'\" >&2\nexit 1\n"))
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_the_cxx_reader_asks_the_compilers_flashinfer_runs(tmp_path, monkeypatch):
+    """nvcc's host compiler is CC, else NVCC_CCBIN, else gcc; the ninja C++ rule runs CXX, else c++. A working
+    clang++ does not help when gcc lacks cc1plus, because nvcc still runs gcc."""
+    for env in ("CC", "CXX", "NVCC_CCBIN"):
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    _fake_compiler(tmp_path / "gcc", ok=False)
+    good = _fake_compiler(tmp_path / "clang++", ok=True)
+    assert doctor._cxx_missing() == [("nvcc host compiler", "gcc"), ("CXX", "c++")]
+    monkeypatch.setenv("CXX", good)
+    assert doctor._cxx_missing() == [("nvcc host compiler", "gcc")]
+    monkeypatch.setenv("NVCC_CCBIN", good)
+    assert doctor._cxx_missing() == []
+    monkeypatch.setenv("CC", str(tmp_path / "gcc"))   # FlashInfer passes -ccbin $CC, which wins
+    assert doctor._cxx_missing() == [("nvcc host compiler", str(tmp_path / "gcc"))]
 
 
 def test_an_nvrtc_that_cannot_target_the_gpu_warns_with_the_pip_command():

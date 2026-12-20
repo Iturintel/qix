@@ -858,3 +858,112 @@ def test_integrated_v4_flash_selector_and_state_planes_reach_3655_5_b_per_tok(mo
     assert decided_spec.bytes_per_block(bs) / bs == pytest.approx(3655.5)
     assert any(d.lane == "index_keys" and d.verdict is not None for d in decisions)
     assert any(d.lane == "entries_r4" and d.verdict is not None for d in decisions)
+
+
+def test_selector_reader_accuracy_fail_closed_and_clean_probe_tables(tmp_path, monkeypatch):
+    # Clean probe table builders produce finite, bit-exact packed/native pairs on CPU
+    mx_native, mx_packed = KSEL._make_mxfp4_probe_tables(
+        "index_keys", n_blocks=10, epb=8, width=128, dtype=torch.bfloat16, device="cpu",
+        tile_blocks=4,
+    )
+    assert bool(torch.isfinite(mx_native).all())
+    b_ids = torch.arange(10, dtype=torch.long).repeat_interleave(8)
+    e_ids = torch.arange(8, dtype=torch.long).repeat(10)
+    assert torch.equal(mx_packed.load(0, b_ids, e_ids), mx_native)
+
+    fp8_native, fp8_packed = KSEL._make_fp8_page_probe_tables(
+        "entries_r4", n_blocks=10, epb=8, width=512, rope=64, dtype=torch.bfloat16, device="cpu",
+        tile_blocks=4,
+    )
+    assert bool(torch.isfinite(fp8_native).all())
+    assert torch.equal(fp8_packed.load(0, b_ids, e_ids), fp8_native)
+
+    # check_reader_accuracy accepts matching outputs and rejects divergence / NaN / shape mismatch
+    ref = torch.randn(4, 16, dtype=torch.bfloat16)
+    assert KSEL.check_reader_accuracy(ref.clone(), ref, phase="decode", kernel_name="k") == 0.0
+    bad = ref.clone()
+    bad[0, 0] = bad[0, 0] + 1.0
+    with pytest.raises(KSEL.ReaderAccuracyError, match="diverges"):
+        KSEL.check_reader_accuracy(bad, ref, phase="decode", kernel_name="k")
+    nan_t = ref.clone()
+    nan_t[0, 0] = float("nan")
+    with pytest.raises(KSEL.ReaderAccuracyError, match="non-finite"):
+        KSEL.check_reader_accuracy(nan_t, ref, phase="decode", kernel_name="k")
+    with pytest.raises(KSEL.ReaderAccuracyError, match="shape"):
+        KSEL.check_reader_accuracy(ref[:2], ref, phase="decode", kernel_name="k")
+
+    # Fast compact reader that raises ReaderAccuracyError fails closed to NATIVE
+    lane = _entries_lane()
+
+    def bad_reader_probe(ln, dev):
+        KSEL.check_reader_accuracy(bad, ref, phase="decode", kernel_name="broken_fp8_reader")
+        return (PhaseTiming("decode", FP8_PAGE, "broken_fp8_reader", 1.0, 0.5),)
+
+    probes = {
+        ("sparse_attn_page", FP8_PAGE): bad_reader_probe,
+        ("entries_gather", FP8_PAGE): lambda ln, dev: (
+            PhaseTiming("prefill", FP8_PAGE, "gather_ok", 0.5, 0.4),
+        ),
+    }
+    # Named reduction tolerances exist and replace inline unexplained 2e-2 literals
+    assert KSEL.REDUCTION_READER_RTOL == pytest.approx(2e-2)
+    assert KSEL.REDUCTION_READER_ATOL == pytest.approx(2e-2)
+    sel_src = (_ROOT / "python" / "tnd" / "kv_selector.py").read_text(encoding="utf-8")
+    assert "rtol=2e-2" not in sel_src and "atol=2e-2" not in sel_src
+
+    v_exc = evaluate_lane_format(lane, FP8_PAGE, "cpu", exact=True, probes=probes)
+    assert v_exc.accept is False and v_exc.mode == "accuracy"
+    assert "broken_fp8_reader" in v_exc.reason
+    assert "cliff in" not in v_exc.line()
+
+    # Fast PhaseTiming with accuracy_ok=False also fails closed before Pareto/cliff gates
+    v_flag = evaluate_lane_format(
+        lane, FP8_PAGE, "cpu", exact=True,
+        timings=(
+            PhaseTiming("decode", FP8_PAGE, "fast_but_wrong", 1.0, 0.5,
+                        max_abs_err=0.75, accuracy_ok=False),
+        ),
+    )
+    assert v_flag.accept is False and v_flag.mode == "accuracy"
+    assert "fast_but_wrong" in v_flag.culprit and "0.75" in v_flag.reason
+    flag_line = v_flag.line()
+    assert "cliff in" not in flag_line
+    assert "accuracy mismatch in decode" in flag_line
+
+    # End-to-end decide_lane_storage keeps lane native on accuracy rejection
+    monkeypatch.setitem(KS._READERS, ("sparse_attn_page", FP8_PAGE), lambda dev: "")
+    monkeypatch.setitem(KS._READERS, ("entries_gather", FP8_PAGE), lambda dev: "")
+    new_spec, ds = decide_lane_storage(
+        CacheSpec("v4", (lane,)), None, "cpu", assume_exact=True, probes=probes,
+    )
+    assert new_spec.lane("entries_r4").format == NATIVE
+    assert ds[0].why.startswith("(d) analytical selector rejected [accuracy]")
+
+    # Cache schema version bumped to 2; schema-1 disk files are ignored
+    assert KSEL._CACHE_SCHEMA_VERSION == 2
+    good_probes = {
+        ("index_score", MXFP4): lambda ln, dev: (
+            PhaseTiming("decode", MXFP4, "mx4_ok", 1.0, 0.9, max_abs_err=0.001, accuracy_ok=True),
+        ),
+        ("index_gather", MXFP4): lambda ln, dev: (
+            PhaseTiming("prefill", MXFP4, "mx4_g", 0.5, 0.5, max_abs_err=0.0, accuracy_ok=True),
+        ),
+    }
+    idx_lane = _index_lane()
+    v_fresh = evaluate_lane_format(
+        idx_lane, MXFP4, "cpu", exact=True, probes=good_probes, cache_dir=tmp_path,
+    )
+    assert v_fresh.accept is True and v_fresh.timings[0].max_abs_err == pytest.approx(0.001)
+    files = list(tmp_path.glob("*.json"))
+    assert len(files) == 1
+    payload = json.loads(files[0].read_text(encoding="utf-8"))
+    assert payload["schema"] == 2
+    payload["schema"] = 1
+    files[0].write_text(json.dumps(payload), encoding="utf-8")
+    clear_selector_cache()
+    v_reprobed = evaluate_lane_format(
+        idx_lane, MXFP4, "cpu", exact=True, probes=good_probes, cache_dir=tmp_path,
+    )
+    assert v_reprobed.cached is False and v_reprobed.accept is True
+
+

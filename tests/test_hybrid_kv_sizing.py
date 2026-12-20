@@ -62,6 +62,28 @@ class HybridKvSizing(unittest.TestCase):
         self.assertEqual(_weight_bytes_per_gpu([header], 1), 1700)
         self.assertEqual(_weight_bytes_per_gpu([header], 1, include_mtp=True), 1900)
 
+    def test_block_fp8_weights_are_counted_at_their_width_on_the_gpu(self):
+        """Qwen3.6-35B-A3B-FP8: resident experts stay e4m3 (1 B); dense FP8 weights
+        dequantize to bf16 (2 B) unless TND_DENSE_FP8_RESIDENT=1."""
+        from unittest import mock
+
+        def f8(n, start):
+            return {"dtype": "F8_E4M3", "shape": [n], "data_offsets": [start, start + n]}
+        attn = "model.language_model.layers.0.self_attn.o_proj.weight"
+        expert = "model.language_model.layers.0.mlp.experts.0.down_proj.weight"
+        header = {attn: f8(1000, 0), attn + "_scale_inv": _tensor(4, 1000),
+                  expert: f8(3000, 1004), expert + "_scale_inv": _tensor(4, 4004),
+                  "model.language_model.norm.weight": _tensor(100, 4008)}
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("TND_EXPERT_FP8_RESIDENT", "TND_DENSE_FP8_RESIDENT")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            # auto: experts resident at 1 B, the dense FP8 weight doubles, scales and bf16 as is
+            self.assertEqual(_weight_bytes_per_gpu([header], 1), 2000 + 4 + 3000 + 4 + 100)
+        with mock.patch.dict(os.environ, dict(env, TND_EXPERT_FP8_RESIDENT="0"), clear=True):
+            self.assertEqual(_weight_bytes_per_gpu([header], 1), 2000 + 4 + 6000 + 4 + 100)
+        with mock.patch.dict(os.environ, dict(env, TND_DENSE_FP8_RESIDENT="1"), clear=True):
+            self.assertEqual(_weight_bytes_per_gpu([header], 1), 1000 + 4 + 3000 + 4 + 100)
+
     def test_a_checkpoint_on_disk_is_counted_at_the_bytes_the_loader_keeps(self):
         header = {"model.language_model.lm.w": _tensor(5000, 0),
                   "model.visual.proj.w": _tensor(700, 5000)}
@@ -88,6 +110,18 @@ class HybridKvSizing(unittest.TestCase):
         # 512 blocks of 16 tokens is the floor `compute_auto_num_gpu_blocks` raises a starved pool to.
         self.assertGreater(counted_kept, 512 * 16)
         self.assertGreater(counted_kept, 100_000)
+
+    def test_the_pool_estimate_is_within_5_percent_of_the_pool_the_h100_start_grew_to(self):
+        """Gate F4 on the second H100 screen (DEB, zero-flag start): weights
+        64.56 GiB, linear state 7.13 GiB held back, a 79.22 GiB card. The start logged
+        `est pool=145667` and then grew the pool to 11,446 blocks = 183,136 tokens (-20.5 %)."""
+        args = types.SimpleNamespace(gpu_memory_utilization=None, expert_parallel_size=1,
+                                     tensor_parallel_size=1)
+        card = int(79.22 * GIB)
+        est = _estimate_pool_tokens(args, int(64.56 * GIB) + int(7.13 * GIB), KV_PER_TOKEN, card,
+                                    engine_share=True)
+        self.assertLess(abs(est - 183_136) / 183_136, 0.05)
+        self.assertLessEqual(est, 183_136)       # the safe side: rows are sized from a pool it reaches
 
 
 if __name__ == "__main__":

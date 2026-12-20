@@ -3,7 +3,8 @@ on a CPU under Triton's interpreter. Run it in the /kernel-preflight image:
 
     TRITON_INTERPRET=1 python3 -m pytest -q tests/test_gpt_oss_moe_fused.py
 
-Two checks:
+Four checks. The first two need Triton and `TRITON_INTERPRET=1` (a kernel run on a CPU); the last two
+run everywhere and run the Triton kernels too when CUDA, or Triton's interpreter, is there:
 
 * each kernel alone, T in {1, 7, 64}, 8 experts, top-4, bf16, against the old torch ops (`old_*`
   below, copied from the forward before the change) and against fp32 arithmetic on the same
@@ -24,6 +25,10 @@ so they drift from fp32 further than the kernels do:
   change in the bf16 hidden state passes through GEMM2, whose outputs cancel. Worst of 50 seeds: 33 %
   of the bound (torch emulation, 2026-11-25);
 * the fp32 block: `rtol = 1e-4`, `atol = 1e-5` scaled the same way; only the sum order differs.
+* `route_permute` on random expert ids with one expert that gets no row, over several routing
+  blocks: it equals, in dtype, shape and value, the torch ops the forward ran before it (stable
+  sort, row-to-token map, `row_offsets`, gather of `x`). Exact equality, no tolerance.
+* `route_permute` on a one-token input.
 """
 from __future__ import annotations
 
@@ -42,7 +47,7 @@ try:
 except Exception:                                    # pragma: no cover - no Triton wheel here
     HAVE_TRITON = False
 
-pytestmark = pytest.mark.skipif(
+needs_triton_interpreter = pytest.mark.skipif(
     not (HAVE_TRITON and os.environ.get("TRITON_INTERPRET") == "1"),
     reason="needs Triton and TRITON_INTERPRET=1; run it in the /kernel-preflight image")
 
@@ -84,6 +89,7 @@ def routing(tokens: int, gen: torch.Generator):
     return expert_ids, weights, flat_expert, order
 
 
+@needs_triton_interpreter
 @pytest.mark.parametrize("tokens", [1, 7, 64])
 def test_each_kernel_matches_the_old_ops_and_fp32(tokens):
     gen = torch.Generator().manual_seed(1000 + tokens)
@@ -115,6 +121,7 @@ def test_each_kernel_matches_the_old_ops_and_fp32(tokens):
                                                   TOP_K, torch.bfloat16), **OLD_TOL)
 
 
+@needs_triton_interpreter
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_the_whole_block_matches_the_old_epilogues(dtype):
     """`GptOssMxFp4Experts.forward` takes the fused path here; the reference wraps the old ops
@@ -154,3 +161,60 @@ def test_the_whole_block_matches_the_old_epilogues(dtype):
         torch.testing.assert_close(got, want, atol=1e-5 * scale, rtol=1e-4)
     else:
         torch.testing.assert_close(got, want, atol=2.0 ** -6 * scale, rtol=2.0 ** -6)
+
+
+def old_routing(experts, x, flat_expert):
+    """The forward's torch ops before `route_permute`: stable sort, row-to-token map, offsets from
+    the model's own `row_offsets`, and the gather of `x`."""
+    order = torch.argsort(flat_expert, stable=True)
+    token_of_row = torch.div(order, TOP_K, rounding_mode="floor")
+    offsets = experts.row_offsets(flat_expert)
+    return x.index_select(0, token_of_row), order, token_of_row, offsets
+
+
+def assert_routing_equal(got, want):
+    """Same dtype, shape and values for `x_sorted`, `order`, `token_of_row` and `offsets`."""
+    for name, g, w in zip(("x_sorted", "order", "token_of_row", "offsets"), got, want):
+        assert g.dtype == w.dtype and g.shape == w.shape, name
+        assert torch.equal(g.cpu(), w), name
+
+
+def check_route_permute(x, expert_ids):
+    """`route_permute` against the old ops. The torch path always; the Triton path too when
+    CUDA, or Triton's interpreter, is present."""
+    experts = GptOssMxFp4Experts(num_experts=E, hidden_size=x.shape[1], intermediate_size=64,
+                                 swiglu_limit=LIMIT)
+    flat_expert = expert_ids.reshape(-1)
+    want = old_routing(experts, x, flat_expert)
+    assert_routing_equal(fused._route_permute_torch(x, flat_expert, TOP_K, E), want)
+    assert_routing_equal(fused.route_permute(x, flat_expert, TOP_K, E), want)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    x_dev = x.to(dev)
+    if fused.fused_ok(x_dev):
+        got = fused._route_permute_triton(x_dev, flat_expert.to(dev), TOP_K, E)
+        assert all(t.device == x_dev.device for t in got)
+        assert_routing_equal(got, want)
+        assert_routing_equal(fused.route_permute(x_dev, flat_expert.to(dev), TOP_K, E), want)
+
+
+def test_route_permute_equals_the_old_ops_with_an_expert_that_gets_no_rows():
+    gen = torch.Generator().manual_seed(11)
+    empty_expert = 3
+    # Three full routing blocks and a ragged fourth, so a slot's rank spans blocks.
+    tokens = 3 * fused.ROUTE_BLOCK_R // TOP_K + 3
+    expert_ids = torch.randint(0, E - 1, (tokens, TOP_K), generator=gen)
+    expert_ids[expert_ids >= empty_expert] += 1          # experts 0..7 except 3; repeats allowed
+    x = torch.randn(tokens, 40, generator=gen).bfloat16()
+    offsets = old_routing(GptOssMxFp4Experts(E, 40, 64), x, expert_ids.reshape(-1))[3]
+    assert offsets[empty_expert + 1] == offsets[empty_expert]    # the empty expert owns no row
+    assert offsets[E] == tokens * TOP_K
+    check_route_permute(x, expert_ids)
+
+
+def test_route_permute_takes_a_one_token_input():
+    # Expert 5 twice: the second slot must stay behind the first.
+    expert_ids = torch.tensor([[5, 2, 5, 0]])
+    x = torch.randn(1, 40, generator=torch.Generator().manual_seed(3)).bfloat16()
+    check_route_permute(x, expert_ids)
+    want = fused._route_permute_torch(x, expert_ids.reshape(-1), TOP_K, E)
+    assert want[1].tolist() == [3, 1, 0, 2]              # slots by expert: 0, 2, 5, 5

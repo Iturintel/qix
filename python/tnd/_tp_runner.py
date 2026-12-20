@@ -88,8 +88,14 @@ def maybe_attach_tp_group(model, *, config, make_group=None):
             f"{_TP_WORLD_ENV} or load a TP-capable model."
         )
 
+    # A TpShard is the loader's split geometry, not a group: DeepSeek's
+    # `shard_for_tp` stored it in `_tp_group` at load, and this check then took it
+    # for an attached group and skipped the attach. Every collective stayed
+    # unbound, so each rank ran its shard alone and the output was garbage
+    # (DeepSeek-V2-Lite and GLM-5.2 at TP>1, 2026-12-16;).
+    from tnd.config import TpShard
     existing = getattr(model, "_tp_group", None)
-    if existing is not None:
+    if existing is not None and not isinstance(existing, TpShard):
         # Idempotency: the parity rig creates + attaches its own group before
         # any runner machinery. Never double-create (a second
         # ncclCommInitRank on the same ranks deadlocks) — hand the existing
@@ -172,6 +178,34 @@ def maybe_open_tp_batch_channel(*, world: int, rank: int, assert_equal: bool = T
         "TP batch channel OPEN world=%d rank=%d — rank 0 is authoritative over "
         "the assembled batch; barrier() brackets CUDA-graph capture", world, rank)
     return ch
+
+
+# The startup meeting before graph capture. Barrier tags are their own round
+# kind, so this cannot collide with the publish rounds above; capture barriers
+# use bucket sizes (>= 1) and the ready barrier uses -1.
+_CAPTURE_RENDEZVOUS_TAG = -5
+
+
+def tp_capture_rendezvous(runner) -> None:
+    """Every TP rank meets here once, after loading and before graph capture.
+
+    The ranks finish loading minutes apart: on 8xH200 GLM-5.2-FP8 (2026-09-28;
+    ) rank 0 opened its channel 2.5-3.3 min after the first follower. The per-bucket capture barrier waits only
+    ``TND_TP_BATCH_TIMEOUT_MS`` (30 s), so the early followers gave up and the
+    graph warmup failed on all 8 ranks in all 4 cells. That run served every
+    step eagerly at ~135 ms a step.
+
+    This meeting waits as long as the other startup rounds
+    (``_STARTUP_DEADLINE_MS``). After it, the ranks capture together and the
+    30 s per-bucket barrier only has to cover capture skew. A rank that does
+    not arrive within the deadline still fails the whole group loudly.
+
+    No-op when TP is not wired.
+    """
+    ch = getattr(runner, "_tp_batch_channel", None)
+    if ch is None:
+        return
+    ch.barrier(_CAPTURE_RENDEZVOUS_TAG, _STARTUP_DEADLINE_MS)
 
 
 def tp_capture_barrier(runner, tag: int) -> None:
@@ -263,9 +297,11 @@ _POOL_REPORT_ROUND = -3
 _POOL_AGREED_ROUND = -4
 _READY_TAG = -1
 
-# Every rank has already met at NCCL init and at each capture barrier, so the
-# work left before each startup round is local to the rank (KV calibration,
-# the prefill gates, rank 0's Server construction).
+# The deadline of every startup round, and of the meeting before graph capture
+# (`tp_capture_rendezvous`). Loading is not short: on 8xH200 GLM-5.2-FP8 the
+# ranks finished it 2.5-3.3 min apart (2026-09-28). After that meeting and the
+# capture barriers, the work left before each later startup round is local to
+# the rank (KV calibration, the prefill gates, rank 0's Server construction).
 _STARTUP_DEADLINE_MS = 600_000
 # Followers wait for the stop frame with nothing else to do. A short deadline
 # keeps one wedged follower from holding up rank 0's exit.

@@ -8,6 +8,7 @@
 // of them can be provoked by a request body — a null message content becomes an
 // empty string before the template sees it, and the tokenizer does not throw on
 // well-formed input.
+#include <cerrno>
 #include <cstring>
 #include <gtest/gtest.h>
 
@@ -359,6 +360,29 @@ std::string without_created(std::string body) {
   size_t end = at + key.size();
   while (end < body.size() && body[end] >= '0' && body[end] <= '9') ++end;
   return body.erase(at + key.size(), end - at - key.size());
+}
+
+// a second server on a port the first one listens on fails its bind
+// with the port and "Address already in use", and listen() throws instead of
+// returning as if it had served. Before the fix both sockets took SO_REUSEPORT
+// (cpp-httplib's default) and both bound, so the kernel split the connections.
+TEST_F(HttpMetricsTest, ASecondServerOnAPortInUseFailsToBindAndSaysWhy) {
+  start_server();
+  HttpServer second(*loop_, *tmpl_, *tok_, "test-model", "127.0.0.1", port_, page_.get(),
+                    ServerSamplingParams{});
+  ASSERT_EQ(second.prepare_and_bind(), -1) << "the port was shared: listen() would block";
+  const std::string &why = second.bind_error();
+  EXPECT_NE(why.find("cannot bind 127.0.0.1:" + std::to_string(port_) + ": "), std::string::npos)
+      << why;
+  EXPECT_NE(why.find(std::strerror(EADDRINUSE)), std::string::npos) << why;
+  EXPECT_THROW(second.listen(), std::runtime_error);
+  // The first server still answers every request.
+  auto c = client();
+  for (int i = 0; i < 8; ++i) {
+    auto r = c.Get("/health");
+    ASSERT_TRUE(r != nullptr);
+    EXPECT_EQ(r->status, 200);
+  }
 }
 
 // The ticket's gate: a provider that rejects everything is called on every
@@ -1227,6 +1251,51 @@ TEST_F(HttpMetricsTest, AllFourSubmitSitesProduceExactlyOneSuccessEach) {
   EXPECT_EQ(counter(TerminalSlot::kSuccessStop) +
                 counter(TerminalSlot::kSuccessLength),
             4u);
+}
+
+// a request whose prompt plus max_tokens exceeds the engine's
+// per-sequence capacity (max_blocks_per_seq x block_size; 256 x 16 = 4096
+// tokens here) gets HTTP 400 with an OpenAI-style error on all four submit
+// sites, streamed or not, and never reaches the forward. Before the fix the
+// driver refused it after submit and the client got 200 with a usage body
+// (1x RTX 5060 Ti, TinyLlama-1.1B, prompt 4001 + max_tokens 16 over 2048).
+TEST_F(HttpMetricsTest, APromptPastThePerSequenceCapacityIsA400OnEverySubmitSite) {
+  start_server();
+  auto c = client();
+  // "hi" + 5000 output tokens: over by its max_tokens alone.
+  std::string long_ids;
+  for (int i = 0; i < 4100; ++i) long_ids += (i ? "," : "") + std::to_string(100 + i % 50);
+  const std::string over_prompt =
+      "{\"model\":\"m\",\"prompt\":[" + long_ids + "],\"max_tokens\":4,\"stream\":";
+  const std::vector<std::pair<const char *, std::string>> cases = {
+      {"/v1/chat/completions", chat_body(false, 5000)},
+      {"/v1/chat/completions", chat_body(true, 5000)},
+      {"/v1/completions", over_prompt + "false}"},  // 4100 prompt ids: over by the prompt
+      {"/v1/completions", over_prompt + "true}"},
+  };
+  for (const auto &[path, body] : cases) {
+    auto r = c.Post(path, body, "application/json");
+    ASSERT_TRUE(r != nullptr) << path;
+    EXPECT_EQ(r->status, 400) << path << " " << body.substr(0, 80) << ": " << r->body;
+    const auto j = nlohmann::json::parse(r->body);
+    EXPECT_EQ(j["error"]["type"], "invalid_request_error") << r->body;
+    EXPECT_EQ(j["error"]["code"], "prompt_too_long") << r->body;
+    EXPECT_NE(j["error"]["message"].get<std::string>().find(
+                  "exceeds this engine's per-sequence capacity of 4096 tokens"),
+              std::string::npos)
+        << r->body;
+  }
+  EXPECT_EQ(counter(TerminalSlot::kFailed400), 4u);
+  EXPECT_EQ(total_terminals(), 4u) << "one terminal per request, no more";
+  {
+    std::lock_guard<std::mutex> lk(fwd_.mu);
+    EXPECT_TRUE(fwd_.cohorts.empty()) << "a refused request reached the forward";
+  }
+
+  // A request that fits is still served.
+  auto ok = c.Post("/v1/chat/completions", chat_body(false, 4), "application/json");
+  ASSERT_TRUE(ok != nullptr);
+  EXPECT_EQ(ok->status, 200) << ok->body;
 }
 
 // GET /metrics on the server's own port carries the request metrics under vLLM's names.
@@ -2197,7 +2266,7 @@ TEST_F(HttpMetricsTest, AFloodWithNoDeadlineIsRefused503AtTheQueueCap) {
   }
 }
 
-// PR4 step 7: a submit past the queue cap adds 1 to tnd_request_failures_total{error_code="503"} and
+// PR4 step 7: a submit refused at the queue cap adds 1 to tnd_request_failures_total{error_code="503"} and
 // 1 to tnd_stats_requests_total{outcome="failed"}. Before step 7 the refusal skipped WindowStats, so
 // the second counter missed load shedding. One running row (max_num_seqs 1) and a cap of 1 keep the
 // setup to two held requests.
@@ -2256,7 +2325,13 @@ TEST_F(HttpMetricsTest, AQueueFullRefusalCountsAsFailedInBothFamilies) {
   httplib::Client c2("127.0.0.1", port2);
   c2.set_read_timeout(10, 0);
   const uint64_t failed_before = loop2.window_stats().snapshot().requests_failed;
-  auto r = c2.Post("/v1/chat/completions", chat_body(false, 8), "application/json");
+  // The waiting request holds its prompt plus 1,000 tokens of the 256 blocks;
+  // this one asks for 3,500 more (prompt + 3,500 is ~251 blocks), so the pool
+  // cannot take both. A short request would fit and wait (ServeLoop::submit
+  // counts each request's blocks). It stays inside the 4,096-token
+  // per-sequence capacity (256 x 16): a request past it is a 400 before the
+  // queue is asked, so 4,000 tokens no longer reach this refusal.
+  auto r = c2.Post("/v1/chat/completions", chat_body(false, 3500), "application/json");
   ASSERT_TRUE(r != nullptr);
   ASSERT_EQ(r->status, 503) << r->body;
   EXPECT_EQ(loop2.window_stats().snapshot().requests_failed, failed_before + 1);
@@ -2336,21 +2411,90 @@ TEST_F(HttpMetricsTest, ACancelledRequestsTokensAreInTheVllmCountersOnly) {
             sink->completion_tokens + first->completion_tokens + second->completion_tokens);
 }
 
-// The cap's derivation: the sessions the KV pool holds at the per-sequence cap,
-// not below max_num_seqs, and recomputed when the pool grows.
+// The cap's derivation: the sessions the KV pool and the host tier hold at the
+// session length in use, not below max_num_seqs, and recomputed when the pool grows.
 TEST_F(HttpMetricsTest, TheQueueCapIsTheSessionsTheKvPoolHolds) {
   EXPECT_EQ(queue_cap_sessions(8, 256, 0, 256), 8) << "1 session; max_num_seqs is the floor";
   EXPECT_EQ(queue_cap_sessions(8, 4096, 0, 256), 16) << "16 sessions";
   EXPECT_EQ(queue_cap_sessions(64, 150272, 0, 256), 587);
   EXPECT_EQ(queue_cap_sessions(8, 4096, 0, 0), 8) << "no per-sequence cap: the floor";
-  // The host tier's slots count as the pool's blocks do: the same sum
-  // python/tnd/serve.py http_sessions_held sizes the HTTP workers for.
+  // The host tier's slots count as the pool's blocks do.
   EXPECT_EQ(queue_cap_sessions(64, 3328, 62208, 256), 256) << "13 GPU sessions + 243 host";
   EXPECT_EQ(queue_cap_sessions(8, 4096, 4096 + 255, 256), 32) << "whole sessions of the sum";
   EXPECT_EQ(loop_->queue_cap(), 8);
   ASSERT_TRUE(loop_->grow_kv_blocks(4096));
   EXPECT_EQ(loop_->num_total_blocks(), 4096);
   EXPECT_EQ(loop_->queue_cap(), 16) << "the cap follows the pool";
+}
+
+// The session length in the cap. Counting every session at max_blocks_per_seq refused
+// sessions that fit: (2x B300, 512 sessions of ~205,000 tokens, 256 a
+// rank) had 175,336 GPU blocks, 552,105 host slots, 128 rows and 8,192 blocks per sequence.
+// Its cap was 128 and 130,251 of its 132,216 requests got a 503.
+TEST_F(HttpMetricsTest, TheQueueCapCountsSessionsAtTheirRealLength) {
+  const int64_t gpu = 175336, host = 552105;
+  EXPECT_EQ(queue_cap_sessions(128, gpu, host, 8192), 128) << "the old rule: 88 sessions, so the floor";
+  const int64_t start = queue_session_blocks(128, gpu, 8192, /*observed_blocks=*/0);
+  EXPECT_EQ(start, 1369) << "the GPU pool's share per row";
+  EXPECT_EQ(queue_cap_sessions(128, gpu, host, start), 531);
+  const int64_t seen = queue_session_blocks(128, gpu, 8192, /*observed_blocks=*/1602);
+  EXPECT_EQ(queue_cap_sessions(128, gpu, host, seen), 454) << "205,000-token conversations";
+  EXPECT_EQ(queue_session_blocks(8, 256, 16, 400), 16) << "never longer than one sequence may be";
+  EXPECT_EQ(queue_session_blocks(8, 4, 0, 0), 1);
+  // The HTTP pool: each running and waiting request holds a worker and the control endpoints
+  // keep 8. 128 + 531 + 8 = 667 is the pool serve.py asks for on that node.
+  EXPECT_EQ(queue_cap_within_http(531, 128, 667, 128), 531);
+  EXPECT_EQ(queue_cap_within_http(531, 128, 264, 128), 128) << "264 workers hold 128 waiting requests";
+  EXPECT_EQ(queue_cap_within_http(5000, 587, 300, 64), 587) << "never below the old rule";
+
+  // The loop follows the conversations it serves: 256 blocks, 8 rows, 256 blocks per sequence.
+  ASSERT_EQ(loop_->queue_cap(), 8);
+  fwd_.finish_after = 1000;
+  loop_->open_for_test();
+  ServerSamplingParams sp;
+  sp.max_new_tokens = 100;  // more than the 64 steps between two reads of the mean length
+  std::vector<int32_t> prompt;
+  for (int turn = 0; turn < 2; ++turn) {
+    for (int32_t i = 0; i < 40; ++i) prompt.push_back(7 + static_cast<int32_t>(prompt.size()));
+    auto sink = std::make_shared<CollectingSink>();
+    ASSERT_TRUE(loop_->submit(prompt, sp, sink).accepted);
+    loop_->run_until_drained_for_test(/*max_steps=*/300);
+    ASSERT_TRUE(sink->done);
+    if (turn == 0) {
+      EXPECT_EQ(loop_->queue_cap(), 8) << "no conversation came back yet";
+    }
+  }
+  EXPECT_EQ(loop_->queue_cap(), 51) << "one conversation came back with 80 tokens, 5 blocks: 256 / 5";
+
+  // Combined with step 5a (per-request block check): requests without max_tokens
+  // (counted at max_blocks_per_seq = 256 blocks each) still wait up to the raised
+  // queue_cap (51), even though their nominal blocks pass the 256-block pool on
+  // the 2nd request; the 52nd unbounded request is refused with the block counts.
+  ServerSamplingParams unbounded;
+  unbounded.max_new_tokens = 0;
+  std::vector<std::shared_ptr<CollectingSink>> queued;
+  for (int i = 0; i < 51; ++i) {
+    auto s = std::make_shared<CollectingSink>();
+    ASSERT_TRUE(loop_->submit({1, 2, 3}, unbounded, s).accepted)
+        << "unbounded request " << i << " below observed queue_cap(51) was refused";
+    queued.push_back(s);
+  }
+  auto refused_s = std::make_shared<CollectingSink>();
+  const SubmitResult over = loop_->submit({1, 2, 3}, unbounded, refused_s);
+  ASSERT_TRUE(over.refused) << "52nd unbounded request passes both queue_cap(51) and held_blocks(256)";
+  EXPECT_EQ(over.refusal.queue_cap, 51u);
+  EXPECT_EQ(over.refusal.blocks_held, 256u);
+  EXPECT_EQ(over.refusal.blocks_needed, 256u);
+}
+
+// What one waiting request counts for in the pool check: its prompt and
+// max_tokens in blocks, at most the per-sequence cap.
+TEST_F(HttpMetricsTest, AWaitingRequestCountsItsOwnBlocks) {
+  EXPECT_EQ(queue_blocks_for(512, 128, 16, 256), 40) << "640 tokens";
+  EXPECT_EQ(queue_blocks_for(1, 1, 16, 256), 1);
+  EXPECT_EQ(queue_blocks_for(0, 0, 16, 256), 256) << "no max_tokens: the per-sequence cap";
+  EXPECT_EQ(queue_blocks_for(100000, 100, 16, 256), 256) << "never more than the cap";
+  EXPECT_EQ(queue_blocks_for(17, 0, 16, 0), 2) << "no per-sequence cap: the prompt alone";
 }
 
 // --- checkpoint sampling defaults reach the engine --------------------------

@@ -1,6 +1,6 @@
 {
   "name": "qix",
-  "imageName": "ghcr.io/iturintel/qix:latest",
+  "imageName": "ghcr.io/iturintel/qix:0.1.3-cu12",
   "category": "NVIDIA",
   "isServerless": false,
   "isPublic": false,

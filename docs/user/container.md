@@ -1,16 +1,15 @@
 # Container
 
-The qix container image runs the server with one command on any Linux machine that has an NVIDIA GPU, its driver and
-the NVIDIA Container Toolkit. Nothing else is installed on the machine: the image holds Python, torch, the CUDA
-libraries and qix.
+The qix container image runs the server with one command on any x86_64 Linux machine that has an NVIDIA GPU, its
+driver and the NVIDIA Container Toolkit. The image is `linux/amd64` only. Nothing else is installed on the machine:
+the image holds Python, torch, the CUDA libraries and qix.
 
-**The container image is not published yet.** No `ghcr.io/iturintel/qix` image exists today, so pulling it fails.
-The commands on this page work once a release publishes it. Until then, build the image yourself from the PyPI
-release ([below](#build-the-image-yourself)), or install qix from PyPI ([installation.md](installation.md)) or with
-the install script ([install-script.md](install-script.md)).
+The image is public on GitHub Container Registry as `ghcr.io/iturintel/qix:0.1.3-cu12`; pulling it needs no login. The
+download is about 10.1 GB compressed (4 min 14 s on one test machine). Pin the version tag: `latest` currently points
+at an older build of 0.1.3 (2026-12-08) than `0.1.3-cu12` (2026-12-10) ([Tags](#tags)).
 
 ```bash
-docker run --gpus all -p 8000:8000 -v qix:/cache ghcr.io/iturintel/qix Qwen/Qwen2.5-7B-Instruct
+docker run --gpus all -p 8000:8000 -v qix:/cache ghcr.io/iturintel/qix:0.1.3-cu12 Qwen/Qwen2.5-7B-Instruct
 ```
 
 - `--gpus all` gives the container every GPU. `--gpus '"device=0,1"'` gives it two.
@@ -63,7 +62,7 @@ Any `qix-serve` flag can also follow the model on the command line
 
 ```bash
 docker run --gpus all -p 127.0.0.1:8000:8000 -v qix:/cache -e HF_TOKEN \
-  ghcr.io/iturintel/qix meta-llama/Llama-3.1-8B-Instruct --max-num-seqs 64
+  ghcr.io/iturintel/qix:0.1.3-cu12 meta-llama/Llama-3.1-8B-Instruct --max-num-seqs 64
 ```
 
 ## What happens at start
@@ -75,7 +74,7 @@ The entrypoint, in order:
 2. creates `QIX_CACHE_DIR` and `HF_HOME` and points the start-up, Triton, torch compile and FlashInfer kernel
    caches into `QIX_CACHE_DIR` (`FLASHINFER_WORKSPACE_BASE` defaults to `QIX_CACHE_DIR/flashinfer`), so a new
    container reuses the kernels the last one compiled. When it cannot write there, it says so and exits with code `73`;
-3. runs `qix-doctor --model <model>`, the machine check, when the image has it ([doctor.md](doctor.md)). A FAIL (the doctor's exit code `1`) stops the
+3. runs `qix-doctor --model <model>` (plain `qix-doctor` when the model comes as a `--model` flag), the machine check, when the image has it ([doctor.md](doctor.md)). A FAIL (the doctor's exit code `1`) stops the
    container with code `1`, so a container started without `--gpus` stops at once instead of failing later. WARN
    lines do not stop it, and neither does a doctor that breaks before it finishes (any other exit code): the
    entrypoint says so and starts the server. `QIX_SKIP_DOCTOR=1` skips the check;
@@ -88,9 +87,19 @@ The entrypoint, in order:
 10 s is too short for the shutdown, so stop with `docker stop -t 30`, or start with `docker run --stop-timeout 30`.
 
 The image's health check calls `/health` every 30 s. It does not count a failure in the first 30 minutes, because a
-large model takes minutes to download and load. `docker ps` shows `health: starting` until then.
+large model takes minutes to download and load. `docker ps` shows `health: starting` until `/health` first answers
+`200`, then `healthy`.
 
-A command found on the image's `PATH` runs instead of the server: `docker run --rm -it ghcr.io/iturintel/qix bash`.
+Measured start times, `0.1.3-cu12` with Qwen/Qwen2.5-0.5B-Instruct on one NVIDIA L4 (GCP g2-standard-8):
+
+| Start | `/health` answered `200` after |
+|---|---|
+| first start, empty cache volume (model download included) | 127 s |
+| second start, same cache volume | 73 s |
+
+A larger model takes longer; no other model was timed. `docker stop -t 30` took 2 s on that machine.
+
+A command found on the image's `PATH` runs instead of the server: `docker run --rm -it ghcr.io/iturintel/qix:0.1.3-cu12 bash`.
 
 ## Local models
 
@@ -98,7 +107,7 @@ Mount the folder and pass its path inside the container:
 
 ```bash
 docker run --gpus all -p 127.0.0.1:8000:8000 -v qix:/cache -v /srv/models:/models:ro \
-  ghcr.io/iturintel/qix /models/Qwen2.5-7B-Instruct
+  ghcr.io/iturintel/qix:0.1.3-cu12 /models/Qwen2.5-7B-Instruct
 ```
 
 ## Shared memory
@@ -116,6 +125,9 @@ port published on `127.0.0.1`:
 QIX_MODEL=Qwen/Qwen2.5-7B-Instruct docker compose -f deploy/docker/compose.yaml up -d
 ```
 
+The file uses `ghcr.io/iturintel/qix:0.1.3-cu12`. Compose reads `QIX_MODEL` for every command, so `docker compose ps`
+and `docker compose down` stop with an interpolation error unless `QIX_MODEL` is set too.
+
 ## The cache volume and file owners
 
 The image runs as user `qix`, uid `1000`. A new named volume (`-v qix:/cache`) starts with the right owner. A host
@@ -127,9 +139,11 @@ directory (`-v /srv/qix-cache:/cache`) must be writable by uid `1000`, or run th
 | Tag | What it holds |
 |---|---|
 | `ghcr.io/iturintel/qix:<version>-cu12` | one release, for example `0.1.3-cu12`, on CUDA 12.9: `iturai-qix==<version>` from PyPI |
-| `ghcr.io/iturintel/qix:latest` | the newest release |
+| `ghcr.io/iturintel/qix:latest` | meant to be the newest release |
 
-No tag exists yet: there is no image for 0.1.0 or 0.1.2.
+Published today: `0.1.3-cu12` (built 2026-12-10) and `latest` (built 2026-12-08). Both hold iturai-qix 0.1.3 from the
+same commit, but they are different builds: `latest` points at the older one and has not been moved. Pin
+`0.1.3-cu12`. There is no image for 0.1.0 or 0.1.2.
 
 Each image carries a signed build provenance attestation:
 `gh attestation verify oci://ghcr.io/iturintel/qix:<tag> --owner iturintel`.

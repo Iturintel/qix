@@ -1,6 +1,6 @@
 {
   "name": "dense-one-gpu",
-  "description": "Dense Llama, Mistral, Qwen2 and Qwen3 decoders whose weights fit one GPU with room for KV: one process on one GPU, one whole copy per GPU on 2 or 4 or more, behind the node router. Nothing is sharded, so there is nothing for tensor parallelism to win. Written for 1-, 2- and 4-GPU nodes; the replicas rule is UNMEASURED for dense models. A model that does not fit gets one process and the operator's layout flags, never tensor parallelism.",
+  "description": "Dense Llama, Mistral, Qwen2 and Qwen3 decoders. One GPU: one process. On 2 or more GPUs that are all H100 / H200 / B200 / B300 (a mixed rig of them included) the rules are the ones written for the Hopper plan: one whole copy per GPU when the weights are at most 60% of a card, else one process. On any node with another GPU (RTX, L4, A100, or one of them beside a datacenter card) the test is absolute: one whole copy per GPU when the weights, the headroom and the smallest KV pool the engine starts with fit the smallest card; else the narrowest tensor-parallel group that splits the model and fits (tnd-serve's choose_tp_width); else a refusal with the numbers. Every multi-GPU rule here is UNMEASURED for dense models.",
   "match": {
     "architecture_contains": [
       "LlamaForCausalLM",
@@ -20,6 +20,12 @@
     },
     {
       "when": {
+        "every_gpu_family_in": [
+          "h100",
+          "h200",
+          "b200",
+          "b300"
+        ],
         "gpus_min": 2,
         "weights_max_gpu_share": 0.6
       },
@@ -28,10 +34,31 @@
     },
     {
       "when": {
+        "every_gpu_family_in": [
+          "h100",
+          "h200",
+          "b200",
+          "b300"
+        ],
         "gpus_min": 2
       },
       "layout": "single",
-      "reason": "the weights are not known to fit one {gpu_name} with KV room (over 60% of its memory, or config.json lacks the fields the estimate needs); one process. Tensor parallelism is not chosen here; pass --layout and its flags to try it"
+      "reason": "the weights are not known to fit one {gpu_name} with KV room (over 60% of its memory, or config.json lacks the fields the estimate needs); one process. Tensor parallelism is not chosen on these GPU families (a mixed H100 + H200 or B200 + B300 rig included, as before 2026-12-16); pass --layout tp and its flags to try it"
+    },
+    {
+      "when": {
+        "gpus_min": 2,
+        "copy_fits_smallest_gpu": true
+      },
+      "layout": "replicas",
+      "reason": "the weights, the headroom (max(2 GB, 5.1% of the card)) and the smallest KV pool the engine starts with (512 blocks of 16 tokens) fit the smallest {gpu_name}, so each of the {gpus} GPUs holds a whole copy behind the node router. A one-GPU engine grows its pool into the rest of the card. Nothing is sharded, so replicas add no communication. UNMEASURED on these cards. No run compares replicas with tensor parallelism here."
+    },
+    {
+      "when": {
+        "gpus_min": 2
+      },
+      "layout": "tp",
+      "reason": "one whole copy does not fit the smallest {gpu_name} with the smallest KV pool, so the weights are split over the narrowest tensor-parallel group that fits it; leftover GPUs run further groups behind the node router or stay idle. UNMEASURED: no TP run exists on these cards, and NCCL over PCIe without peer-to-peer is unmeasured."
     }
   ]
 }

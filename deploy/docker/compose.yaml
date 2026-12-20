@@ -3,13 +3,15 @@
 #   QIX_MODEL=Qwen/Qwen2.5-7B-Instruct docker compose -f deploy/docker/compose.yaml up -d
 #   curl http://127.0.0.1:8000/health
 #
+# Compose reads QIX_MODEL for every command, so `docker compose ps` and `down` need it set too.
+#
 # The server has no authentication. The port is published on 127.0.0.1 only; change it to "8000:8000" to open it
 # to the network, and put an authenticating proxy in front first (docs/user/container.md).
 name: qix
 
 services:
   qix:
-    image: ghcr.io/iturintel/qix:latest
+    image: ghcr.io/iturintel/qix:0.1.3-cu12   # pin the version tag: latest is an older build of 0.1.3
     # To build the image from this checkout instead:
     # build: {context: ., args: {QIX_VERSION: ""}}
     restart: unless-stopped

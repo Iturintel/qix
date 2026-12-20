@@ -34,9 +34,34 @@ namespace server {
 // window (a stripped leading space) does so on both sides of the diff.
 using DecodeFn = std::function<std::string(const std::vector<int32_t>&)>;
 
+// One request's streaming decode (Tokenizer::new_decode_stream, the Rust
+// `tokenizers_decode_stream_*` shim). `step` takes one id and appends the text
+// that id completes to *out; it appends nothing while a character is still cut
+// across tokens. `flush` appends what the stream still holds at the end. Each
+// returns true when it appended. Empty `step` = no stream.
+struct DecodeStreamFns {
+  std::function<bool(int32_t, std::string*)> step;
+  std::function<bool(std::string*)> flush;
+};
+
+// Makes a fresh stream per request; the argument is skip_special_tokens.
+// Returns empty DecodeStreamFns when the tokenizer has no stream decode.
+using DecodeStreamFactory = std::function<DecodeStreamFns(bool)>;
+
 class IncrementalDetokenizer {
  public:
+  // Window mode: re-decode a bounded window of ids each push and diff it.
   IncrementalDetokenizer(DecodeFn decode, std::vector<std::string> stop_strings);
+
+  // Stream mode: each push hands one id to `stream.step`, which returns only
+  // complete characters, so no diff and no UTF-8 repair happens here. Stop
+  // strings are matched on the streamed text with the same holdback rule as
+  // window mode. The window mode cuts a character split across tokens into
+  // U+FFFD (step H3); this mode does not.
+  IncrementalDetokenizer(DecodeStreamFns stream, std::vector<std::string> stop_strings);
+
+  // True when built in stream mode.
+  bool streaming() const { return static_cast<bool>(stream_.step); }
 
   // Append one token id and return the NEW text delta that is safe to emit
   // right now. Returns "" when nothing can be emitted yet — either because the
@@ -108,7 +133,19 @@ class IncrementalDetokenizer {
   // trimmed to its last (max_stop_len_ - 1) bytes.
   void AdvanceWindow(const std::string& prefix_text);
 
+  // Stream mode bodies of push() and flush().
+  std::string PushStream(int32_t token_id);
+  std::string FlushStream();
+  // Stream mode: emit pending_ up to a stop match or a stop-prefix holdback.
+  std::string EmitPending();
+
   DecodeFn decode_;
+  DecodeStreamFns stream_;
+  // Stream mode: text the stream returned that is not yet committed (a
+  // possible stop-string prefix), and the scratch the stream appends into.
+  std::string pending_;
+  std::string piece_;
+  size_t n_pushed_ = 0;
   std::vector<std::string> stop_;
   size_t max_stop_len_ = 0;
 
@@ -126,6 +163,9 @@ class IncrementalDetokenizer {
   size_t prefix_offset_ = 0;
   size_t read_offset_ = 0;
   size_t last_window_len_ = 0;   // test hook: size of the most recent decode window
+  // Bytes past the read sub-window's text that were emitted from the current
+  // window while the rest of it was withheld; the next delta starts after them.
+  size_t window_emitted_ = 0;
 
   // Last (max_stop_len_ - 1) bytes of the text decoded before the window start
   // ids_[prefix_offset_]. The stop matcher searches stop_ctx_ + window text, so

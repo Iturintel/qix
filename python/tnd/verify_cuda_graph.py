@@ -38,11 +38,15 @@ logger = logging.getLogger(__name__)
 
 
 class VerifyCUDAGraphRunner:
-    """Captures + replays the bs=B, K+1 pure-verify forward as a CUDA graph.
+    """Captures + replays the ``(B, K)`` pure-verify forward as a CUDA graph.
 
-    One captured graph per ``num_verify`` bucket (B). For single-request
-    spec-decode (the supported/parity-gated case) only B=1 is ever captured.
+    Keyed by ``(num_verify, K)`` with a single shared CUDA graph memory pool
+    (``self._pool``) and a single shared FlashInfer workspace
+    (``prefill_template._workspace``), so adaptive-K governor shifts reuse one
+    graph pool instead of reallocating separate pools or logging warnings.
     """
+
+    supports_bucketed_k = True
 
     def __init__(
         self,
@@ -51,11 +55,16 @@ class VerifyCUDAGraphRunner:
         prefill_template: "FlashInferPrefillRunner",
         num_spec_tokens: int,
         device: str = "cuda",
+        *,
+        graph_pool=None,
     ):
+        k_init = int(num_spec_tokens)
+        if k_init < 1:
+            raise ValueError(f"num_spec_tokens must be >= 1, got {num_spec_tokens!r}")
         self.model = model
         self.kv_cache = kv_cache
         self._template = prefill_template
-        self.K = int(num_spec_tokens)
+        self.K = k_init
         self.qlen = self.K + 1
         self.device = device
         self.max_blocks_per_seq = prefill_template.max_blocks_per_seq
@@ -65,10 +74,43 @@ class VerifyCUDAGraphRunner:
         # blocks (matches CUDAGraphRunner._capture_fi).
         self._capture_seq_len = self.max_blocks_per_seq * self.page_size
 
-        self._pool = torch.cuda.graph_pool_handle()
-        self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self._runners: dict[int, "FlashInferPrefillRunner"] = {}
-        self._buffers: dict[int, dict] = {}
+        if graph_pool is not None:
+            self._pool = graph_pool
+        elif str(device).startswith("cuda"):
+            self._pool = torch.cuda.graph_pool_handle()
+        else:
+            self._pool = None
+        self._graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
+        self._runners: dict[tuple[int, int], "FlashInferPrefillRunner"] = {}
+        self._buffers: dict[tuple[int, int], dict] = {}
+
+    @property
+    def graph_pool(self):
+        """The single CUDA graph memory pool shared across all ``(B, K)`` buckets."""
+        return self._pool
+
+    @property
+    def captured_buckets(self) -> tuple[tuple[int, int], ...]:
+        """Sorted ``(B, K)`` buckets captured so far."""
+        return tuple(sorted(self._graphs.keys()))
+
+    def bucket_key(
+        self, num_verify: int, num_spec_tokens: int | None = None,
+    ) -> tuple[int, int]:
+        """Validate and normalize a ``(B, K)`` verify bucket key."""
+        B = int(num_verify)
+        K = self.K if num_spec_tokens is None else int(num_spec_tokens)
+        if B < 1:
+            raise ValueError(f"num_verify must be >= 1, got {num_verify!r}")
+        if K < 1:
+            raise ValueError(f"num_spec_tokens must be >= 1, got {K!r}")
+        return (B, K)
+
+    def has_bucket(
+        self, num_verify: int, num_spec_tokens: int | None = None,
+    ) -> bool:
+        """True when ``(B, K)`` is already captured."""
+        return self.bucket_key(num_verify, num_spec_tokens) in self._graphs
 
     # -- internals -----------------------------------------------------------
     def _build_runner(self, B: int) -> "FlashInferPrefillRunner":
@@ -91,14 +133,17 @@ class VerifyCUDAGraphRunner:
             kv_dtype=t._kv_dtype,
         )
 
-    def _alloc_buffers(self, B: int) -> dict:
-        n = B * self.qlen
+    def _alloc_buffers(self, B: int, K: int | None = None) -> dict:
+        k = self.K if K is None else int(K)
+        qlen = k + 1
+        n = B * qlen
         dev = self.device
         mb = self.max_blocks_per_seq
         # qo_indptr / query_start_loc are constant for fixed (B, K): the per-row
         # K+1 query lengths cumulated → [0, K+1, 2(K+1), ..., B(K+1)].
-        qo = torch.arange(0, (B + 1) * self.qlen, self.qlen, device=dev)
-        return {
+        qo = torch.arange(0, (B + 1) * qlen, qlen, device=dev)
+        qo_cpu = np.arange(0, (B + 1) * qlen, qlen, dtype=np.int32)
+        buf = {
             # model-forward inputs (int64 — embed/index_select need torch.long)
             "token_ids": torch.zeros(n, dtype=torch.long, device=dev),
             "positions": torch.zeros(n, dtype=torch.long, device=dev),
@@ -111,9 +156,17 @@ class VerifyCUDAGraphRunner:
             "block_table_i32": torch.zeros(B, mb, dtype=torch.int32, device=dev),
             "seq_lens_i32": torch.zeros(B, dtype=torch.int32, device=dev),
             "qo_indptr_i32": qo.to(torch.int32),         # constant
+            "qo_indptr_cpu": qo_cpu,                     # constant host mirror
             # captured output: per-position argmax over [n, vocab]
             "out_argmax": torch.zeros(n, dtype=torch.int32, device=dev),
         }
+        if str(dev).startswith("cuda") and torch.cuda.is_available():
+            buf["h_token_ids"] = torch.empty(n, dtype=torch.int32, pin_memory=True)
+            buf["h_positions"] = torch.empty(n, dtype=torch.int32, pin_memory=True)
+            buf["h_slot_mapping"] = torch.empty(n, dtype=torch.int32, pin_memory=True)
+            buf["h_block_table"] = torch.empty(B, mb, dtype=torch.int32, pin_memory=True)
+            buf["h_seq_lens"] = torch.empty(B, dtype=torch.int32, pin_memory=True)
+        return buf
 
     def _forward_argmax(self, B: int, buf: dict) -> None:
         """The captured region: target forward over the B*(K+1) verify tokens
@@ -137,10 +190,12 @@ class VerifyCUDAGraphRunner:
         am = torch.argmax(logits.to(torch.float32), dim=-1).to(torch.int32)
         buf["out_argmax"].copy_(am)
 
-    def _capture(self, B: int) -> None:
-        logger.info(f"Capturing verify CUDA graph for num_verify={B}, K={self.K}")
+    def _capture(self, B: int, K: int | None = None) -> None:
+        key = self.bucket_key(B, K)
+        B, k = key
+        logger.info("Capturing verify CUDA graph for bucket (B=%d, K=%d) in shared pool", B, k)
         runner = self._build_runner(B)
-        buf = self._alloc_buffers(B)
+        buf = self._alloc_buffers(B, k)
 
         # Seed dummy: seq_lens=max paged length (grid covers full capacity),
         # slot_mapping=-1 makes reshape_and_cache a no-op during capture (the
@@ -155,10 +210,13 @@ class VerifyCUDAGraphRunner:
             buf["block_table_i32"].fill_(0)
             buf["seq_lens_i32"].fill_(self._capture_seq_len)
 
-        # Plan the graph-mode runner for the capture shape (outside capture).
+        # Plan the graph-mode runner for the capture shape (outside capture), from
+        # host lengths so plan() reads no device buffer back (plan W2.5 item 1).
         runner.prepare(
             buf["block_table_i32"], buf["seq_lens_i32"], buf["qo_indptr_i32"],
             scale=None,
+            seq_lens_cpu=np.full(B, self._capture_seq_len, dtype=np.int32),
+            qo_indptr_cpu=buf["qo_indptr_cpu"],
         )
 
         orig = getattr(self.kv_cache, "_flashinfer_prefill_runner", None)
@@ -177,9 +235,9 @@ class VerifyCUDAGraphRunner:
             with torch.cuda.graph(graph, pool=self._pool):
                 self._forward_argmax(B, buf)
 
-            self._graphs[B] = graph
-            self._runners[B] = runner
-            self._buffers[B] = buf
+            self._graphs[key] = graph
+            self._runners[key] = runner
+            self._buffers[key] = buf
         finally:
             self.kv_cache._flashinfer_prefill_runner = orig
             runner._plan_valid = False
@@ -194,37 +252,90 @@ class VerifyCUDAGraphRunner:
         block_table_cpu: np.ndarray,    # [B, max_blocks] int32
         seq_lens_cpu: np.ndarray,       # [B] int32 — FULL paged length per row
         num_verify: int,
+        num_spec_tokens: int | None = None,
     ) -> np.ndarray:
-        """Replay the captured verify forward; return per-position argmax
-        ``[B*(K+1)]`` int32 (host). Lazily captures the (num_verify) bucket on
-        first use."""
-        B = int(num_verify)
-        n = B * self.qlen
-        if token_ids_cpu.shape[0] != n:
-            raise ValueError(
-                f"verify graph expects {n} query tokens (B={B} × (K+1)={self.qlen}), "
-                f"got {token_ids_cpu.shape[0]}"
-            )
-        if B not in self._graphs:
-            self._capture(B)
+        """Replay the captured ``(B, K)`` verify forward; return per-position argmax
+        ``[B*(K+1)]`` int32 (host). Lazily captures the ``(num_verify, K)`` bucket
+        into the shared CUDA graph pool on first use.
 
-        buf = self._buffers[B]
-        runner = self._runners[B]
+        When ``num_spec_tokens`` is omitted, ``K`` is inferred from
+        ``token_ids_cpu.shape[0] // num_verify - 1`` (matching ``self.K`` for
+        single-K callers and seamlessly bucketing adaptive-K shifts).
+        """
+        B = int(num_verify)
+        if B < 1:
+            raise ValueError(f"num_verify must be >= 1, got {num_verify!r}")
+        n_tokens = int(token_ids_cpu.shape[0])
+        if num_spec_tokens is not None:
+            K = int(num_spec_tokens)
+            if K < 1:
+                raise ValueError(f"num_spec_tokens must be >= 1, got {num_spec_tokens!r}")
+            qlen = K + 1
+            if n_tokens != B * qlen:
+                raise ValueError(
+                    f"verify graph expects {B * qlen} query tokens (B={B} × (K+1)={qlen}), "
+                    f"got {n_tokens}"
+                )
+        else:
+            if n_tokens % B != 0:
+                raise ValueError(
+                    f"verify graph expects uniform B*(K+1) query tokens for B={B}, "
+                    f"got {n_tokens}"
+                )
+            qlen = n_tokens // B
+            if qlen < 2:
+                raise ValueError(
+                    f"verify graph expects K+1 >= 2 query tokens per row (B={B}), "
+                    f"got {n_tokens}"
+                )
+            K = qlen - 1
+
+        key = (B, K)
+        if key not in self._graphs:
+            self._capture(B, K)
+
+        buf = self._buffers[key]
+        runner = self._runners[key]
 
         def _t(arr, dtype):
             a = np.ascontiguousarray(arr)
             return torch.from_numpy(a if a.dtype == dtype else a.astype(dtype))
 
-        # Populate static buffers (H2D; copy_ casts int32 source → int64 dest).
-        buf["token_ids"].copy_(_t(token_ids_cpu, np.int32))
-        buf["positions"].copy_(_t(positions_cpu, np.int32))
-        buf["slot_mapping"].copy_(_t(slot_mapping_cpu, np.int32))
-        buf["block_table"].copy_(_t(block_table_cpu, np.int32))
-        buf["seq_lens"].copy_(_t(seq_lens_cpu, np.int32))
+        tok_t = _t(token_ids_cpu, np.int32)
+        pos_t = _t(positions_cpu, np.int32)
+        slot_t = _t(slot_mapping_cpu, np.int32)
         bt_i32 = _t(block_table_cpu, np.int32)
         sl_i32 = _t(seq_lens_cpu, np.int32)
-        buf["block_table_i32"].copy_(bt_i32)
-        buf["seq_lens_i32"].copy_(sl_i32)
+        bt_cols = int(bt_i32.shape[1])
+        mb = self.max_blocks_per_seq
+        if bt_cols > mb:
+            raise ValueError(
+                f"block_table_cpu has {bt_cols} columns, exceeding max_blocks_per_seq={mb}"
+            )
+
+        # Populate static buffers (pinned non-blocking H2D on CUDA, direct copy on CPU/mock).
+        if "h_token_ids" in buf:
+            buf["h_token_ids"].copy_(tok_t)
+            buf["h_positions"].copy_(pos_t)
+            buf["h_slot_mapping"].copy_(slot_t)
+            buf["h_seq_lens"].copy_(sl_i32)
+            buf["token_ids"].copy_(buf["h_token_ids"], non_blocking=True)
+            buf["positions"].copy_(buf["h_positions"], non_blocking=True)
+            buf["slot_mapping"].copy_(buf["h_slot_mapping"], non_blocking=True)
+            buf["seq_lens"].copy_(buf["h_seq_lens"], non_blocking=True)
+            buf["seq_lens_i32"].copy_(buf["h_seq_lens"], non_blocking=True)
+            h_bt = buf["h_block_table"][:, :bt_cols]
+            h_bt.copy_(bt_i32)
+            buf["block_table"][:, :bt_cols].copy_(h_bt, non_blocking=True)
+            buf["block_table_i32"][:, :bt_cols].copy_(h_bt, non_blocking=True)
+        else:
+            buf["token_ids"].copy_(tok_t)
+            buf["positions"].copy_(pos_t)
+            buf["slot_mapping"].copy_(slot_t)
+            buf["seq_lens"].copy_(sl_i32)
+            buf["seq_lens_i32"].copy_(sl_i32)
+            buf["block_table"][:, :bt_cols].copy_(bt_i32)
+            buf["block_table_i32"][:, :bt_cols].copy_(bt_i32)
 
         orig = getattr(self.kv_cache, "_flashinfer_prefill_runner", None)
         self.kv_cache._flashinfer_prefill_runner = runner
@@ -234,8 +345,10 @@ class VerifyCUDAGraphRunner:
             runner.prepare(
                 buf["block_table_i32"], buf["seq_lens_i32"], buf["qo_indptr_i32"],
                 scale=None,
+                seq_lens_cpu=np.ascontiguousarray(seq_lens_cpu, dtype=np.int32),
+                qo_indptr_cpu=buf["qo_indptr_cpu"],
             )
-            self._graphs[B].replay()
+            self._graphs[key].replay()
         finally:
             self.kv_cache._flashinfer_prefill_runner = orig
             runner._plan_valid = False

@@ -758,6 +758,8 @@ void BlockManager::enable_window_planes(int32_t num_planes, int32_t window_token
     plane_is_end_.assign(num_planes, 0);
     plane_live_reply_.assign(num_planes, 0);
     plane_group_.assign(num_planes, -1);
+    plane_save_pending_.assign(static_cast<size_t>(num_planes), 0);
+    plane_save_pending_list_.clear();
     end_groups_.clear();
     std::fill(host_plane_group_.begin(), host_plane_group_.end(), -1);  // their groups are gone
     host_grouped_ = 0;
@@ -800,9 +802,6 @@ void BlockManager::enable_window_planes(int32_t num_planes, int32_t window_token
 }
 
 void BlockManager::enable_state_checkpoints(int32_t num_planes) {
-    if (num_planes > 0 && host_on_)
-        throw std::logic_error("state checkpoints: not supported with the host tier on "
-                               "(no host path copies a checkpoint yet)");
     // The same pool as the window planes. A window of one block keeps the
     // shared paths' block arithmetic defined; sync_window_planes, the only
     // reader of the window, does nothing for this kind.
@@ -814,16 +813,27 @@ int32_t BlockManager::checkpoint_block(int32_t req_idx, int32_t num_tokens, bool
     if (!state_checkpoints_enabled()) return -1;
     if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return -1;
     if (num_tokens <= 0 || num_tokens % block_size_ != 0) return -1;
-    const auto& entry = req_entries_[req_idx];
+    auto& entry = req_entries_[req_idx];
     const int32_t i = num_tokens / block_size_ - 1;  // the block the checkpoint ends
     if (i >= static_cast<int32_t>(entry.blocks.size())) return -1;
     const int32_t b = entry.blocks[i];
     // Unhashed: no hit can find this block, so a plane on it would be lost.
     if (b < 0 || arena_[b].content_hash == 0) return -1;
-    // Turn end: the end class, as a window end plane. free_request puts it in
-    // the request's end group, and the next turn's admission retires the
-    // group (retire_end_groups).
+    // Turn end: the end class, as a window end plane. The block is recorded in
+    // the request's tail_blocks, so free_request puts the plane in the
+    // request's end group (it is on neither the deepest hashed block, which is
+    // a reply block, nor the window tail that sync_window_planes records).
+    // The next turn's admission then retires the group (retire_end_groups):
+    // the plane goes to the interior class and its host copy to the
+    // reuse-first list. Without the record a turn end whose conversation never
+    // returns stays in the end class until it is the oldest end plane.
     const bool as_end = turn_end && plane_classes_ && !protect_active();
+    if (as_end) {
+        const std::pair<int32_t, uint64_t> tail(b, arena_[b].content_hash);
+        if (std::find(entry.tail_blocks.begin(), entry.tail_blocks.end(), tail) ==
+            entry.tail_blocks.end())
+            entry.tail_blocks.push_back(tail);
+    }
     int32_t p = plane_of_[b];
     if (p >= 0) {
         // Same tokens, same state: keep the plane, refresh its place.
@@ -832,6 +842,17 @@ int32_t BlockManager::checkpoint_block(int32_t req_idx, int32_t num_tokens, bool
             plane_cache_insert(p, as_end);
         }
         return p;
+    }
+    // A chunk-edge save never takes an end-class plane: with no free and no
+    // interior plane left it is refused. take_plane would pop the oldest turn
+    // end, the plane a returning conversation hits, for a state that only a
+    // shared prefix or a retry of this request could read.
+    // (1x H200, Qwen3.6-35B-A3B, c64): 9,028 planes evicted, cached_end=0, a
+    // 35 % returning-turn hit rate.
+    if (!as_end && plane_classes_ && !protect_active() && free_planes_.empty() &&
+        lru_next_[num_planes_] == num_planes_) {
+        ++plane_starved_;
+        return -1;
     }
     p = take_plane();
     if (p < 0) {
@@ -844,6 +865,10 @@ int32_t BlockManager::checkpoint_block(int32_t req_idx, int32_t num_tokens, bool
     plane_block_[p] = b;
     plane_holds_[p] = 0;
     plane_cache_insert(p, as_end);
+    // Host tier: the model writes this plane's bytes when the step runs, after
+    // take_host_copies. Until then a copy of it would carry the previous
+    // tenant's state under this block's hash, so host_spill_plane skips it.
+    if (host_on_) mark_plane_save_pending_(p);
     return p;
 }
 
@@ -869,6 +894,25 @@ int32_t BlockManager::restore_checkpoint(int32_t req_idx, int32_t num_tokens) {
     hold_plane(b, /*must_exist=*/true, req_idx);
     entry.plane_blocks.push_back(b);
     return p;
+}
+
+bool BlockManager::drop_checkpoint_plane(int32_t plane, bool drop_host_copy) {
+    if (!state_checkpoints_enabled() || plane < 0 || plane >= num_planes_) return false;
+    const int32_t b = plane_block_[plane];
+    if (b < 0) return false;
+    if (drop_host_copy && host_planes_.size() > 0 && arena_[b].content_hash != 0) {
+        // The copy goes even when a request still holds the GPU plane: the
+        // next find() misses, so no later hit restores the wrong state again.
+        const int32_t s = host_planes_.find(arena_[b].content_hash, block_hash_hi_[b]);
+        if (s >= 0) {
+            host_plane_untag(s);
+            host_planes_.erase(arena_[b].content_hash, block_hash_hi_[b]);
+            ++host_stats_.plane_host_dropped_bad;
+        }
+    }
+    if (plane_holds_[plane] > 0) return false;
+    drop_plane(b);
+    return true;
 }
 
 bool BlockManager::release_checkpoint(int32_t req_idx, int32_t num_tokens) {
@@ -1449,9 +1493,6 @@ void BlockManager::enable_host_tier(int32_t num_host_slots, int32_t max_spill_pe
         throw std::invalid_argument("host tier: max_spill_per_step must be > 0");
     if (num_host_slots > 0 && sliding_window_ > 0)
         throw std::invalid_argument("host tier: not supported with sliding_window > 0");
-    if (num_host_slots > 0 && state_checkpoints_enabled())
-        throw std::invalid_argument("host tier: not supported with state checkpoints "
-                                    "(no host path copies a checkpoint yet)");
     if (!host_copies_.empty())
         throw std::logic_error("host tier: copies are pending; take them before re-enabling");
     host_on_ = num_host_slots > 0;
@@ -1466,6 +1507,7 @@ void BlockManager::enable_host_tier(int32_t num_host_slots, int32_t max_spill_pe
     host_copies_.clear();
     host_stats_ = HostTierStats{};
     step_spills_ = step_plane_spills_ = 0;
+    clear_plane_save_pending_();  // the marks belong to the tier that was on
     restore_pending_.assign(host_on_ ? static_cast<size_t>(arena_.size()) : 0, 0);
     rotate_listed_.assign(host_on_ ? static_cast<size_t>(arena_.size()) : 0, 0);
     std::fill(plane_restore_pending_.begin(), plane_restore_pending_.end(), 0);
@@ -1483,10 +1525,15 @@ int32_t BlockManager::host_spill_conversation(const int32_t* block_ids, int32_t 
     // copy off the same run served every request. Planes still spill when their
     // block is evicted. The models #1012 measured it on (Qwen3-MoE, gpt-oss)
     // have no window planes and keep it.
-    if (num_planes_ > 0) {
+    // State checkpoints (Qwen3.5/3.6) rotate: each listed block's checkpoint
+    // plane is copied with it below (plan W5.4 risk 5). Without the plane a
+    // returning turn whose blocks left the GPU finds no state on either side
+    // and recomputes from token 0 (prepare_async_restore refuses it).
+    if (window_planes_enabled()) {
         ++host_stats_.rotate_skipped_planes;
         return 0;
     }
+    const bool with_planes = state_checkpoints_enabled() && host_planes_.size() > 0;
     // The spill gate is closed: a copy is not expected to pay.
     // The blocks stay cached on
     // the GPU; a later eviction drops them.
@@ -1504,6 +1551,21 @@ int32_t BlockManager::host_spill_conversation(const int32_t* block_ids, int32_t 
         if (lo == 0 || gpu_block_of(lo, hi) != b) continue;
         // A listed restore has not run: the bytes are on the host, not here.
         if (restore_pending_[b]) continue;
+        // The block's checkpoint plane, copied while it stays on the GPU (the
+        // same spill_planes list an eviction uses, copied before the next step
+        // writes, HostTierCopies rule 7). Not a plane a request holds, a tainted
+        // one, or one whose own restore is still listed (its bytes are only on
+        // the host). host_spill_plane skips a plane attached in this schedule
+        // (save-pending) and one whose content the host already has.
+        if (with_planes) {
+            const int32_t p = plane_of_[b];
+            if (p >= 0 && plane_holds_[p] == 0 && !plane_tainted_[p] &&
+                !plane_restore_pending_[p]) {
+                const uint64_t before = host_stats_.plane_spilled;
+                host_spill_plane(lo, hi, p, plane_is_end_[p] != 0, plane_group_[p]);
+                host_stats_.rotate_planes += host_stats_.plane_spilled - before;
+            }
+        }
         int32_t s = host_.find(lo, hi);
         if (s >= 0) {
             ++host_stats_.rotate_present;
@@ -1536,6 +1598,16 @@ void BlockManager::host_spill_plane(uint64_t lo, uint64_t hi, int32_t plane, boo
     // This plane's own restore has not been handed over: its content is still
     // only on the host. Drop the listed restore; the plane gets a new owner.
     if (plane_restore_pending_[plane]) cancel_plane_restore(plane);
+    // A state-checkpoint plane attached in this schedule() holds no bytes of
+    // this block yet: the step that runs after take_host_copies writes them.
+    // A copy now would store the previous tenant's state under this hash, and
+    // a later hit would restore the wrong state without any error. The spill
+    // of the old tenant, listed when this plane was taken, is already in the
+    // lists and reads the old bytes first (HostTierCopies rule 7).
+    if (plane_save_pending_[plane]) {
+        ++host_stats_.plane_unsaved_skipped;
+        return;
+    }
     // Plane classes: an end or tail plane takes any slot and joins the live
     // list. An interior plane takes only a free or reuse-first slot and goes
     // to the reuse-first list: a new conversation's hit on a shared prefix
@@ -1849,6 +1921,9 @@ void BlockManager::cancel_plane_restore(int32_t plane) {
 void BlockManager::take_host_copies(HostTierCopies& out) {
     out.clear();
     out.swap(host_copies_);
+    // The step these lists ride with runs its plane saves after them, so from
+    // the next schedule a marked plane holds its block's bytes.
+    clear_plane_save_pending_();
     if (!host_on_) return;
     for (int32_t b : out.restore_blocks) restore_pending_[b] = 0;
     for (int32_t p : out.restore_planes) plane_restore_pending_[p] = 0;
@@ -1951,6 +2026,25 @@ bool BlockManager::prepare_async_restore(int32_t req_idx, uint64_t req_id, int32
                 plane_scratch_.push_back(hs);
             } else {
                 plane_scratch_.push_back(-1);
+            }
+        }
+        // State checkpoints: the row resumes from the checkpoint on the hit's
+        // last block, and from nothing else. A job for a hit whose last block
+        // has its plane on neither side would restore the blocks and then
+        // start the request past token 0 on a slot that holds no state: refuse
+        // it before anything is reserved. resume_advance cut the hit to a block
+        // with a plane, so this fires only when the plane left since (a host
+        // slot reused, the GPU plane taken). The caller recomputes the hit.
+        if (state_checkpoints_enabled()) {
+            const int32_t last = num_computed / block_size_ - 1;
+            const bool aligned = num_computed % block_size_ == 0;
+            const bool in_range = last >= lo_i && last <= hi_i;
+            const int32_t b = in_range ? host_scratch_[last] : -1;
+            const bool on_gpu = b >= 0 && plane_of_[b] >= 0 && !plane_tainted_[plane_of_[b]];
+            const bool on_host = in_range && plane_scratch_[last - lo_i] >= 0;
+            if (!aligned || !in_range || (!on_gpu && !on_host)) {
+                ++host_stats_.plane_restore_failed;
+                return false;
             }
         }
     }

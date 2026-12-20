@@ -47,8 +47,9 @@ _LOADER = os.path.join(_PYTHON_DIR, "tnd", "model_loader.py")
 # reach `shard_tensor` through a FUSE ROLE rather than a key suffix. `_remap_key`
 # gives these a role and `_TP_ROW_ROLES` keys on it, so a suffix rule would be
 # the wrong mechanism -- not a gap.
+# `q_proj` is NOT here: in models/deepseek.py it is MLA's direct query projection
+# (no q_lora_rank), which builds no fused qkv and so carries no role.
 _COVERED_BY_FUSE_ROLE = {
-    "q_proj": "q",
     "k_proj": "k",
     "v_proj": "v",
     "qkv_proj": "q/k/v",
@@ -132,6 +133,7 @@ class ShardedParamsHaveLoaderRulesTest(unittest.TestCase):
             if attr in _COVERED_BY_FUSE_ROLE or attr in _COLUMN_SHARDED:
                 continue
             if any(s.startswith(attr + ".") or s == attr + ".weight"
+                   or s.endswith("." + attr + ".weight")
                    for s in self.all_suffixes):
                 continue
             uncovered.append(attr)
@@ -227,6 +229,25 @@ class GlmGeometryTest(unittest.TestCase):
         w = torch.zeros(64 * (192 + 128), 512)
         out = shard_tensor("layers.0.self_attn.kv_b_proj.weight", None, w, tp)
         self.assertEqual((2560, 512), tuple(out.shape))
+
+    def test_direct_q_proj_shards_by_head_like_q_b_proj(self):
+        """DeepSeek-V2-Lite has no q_lora_rank: `self_attn.q_proj` is H*(P+R) rows
+        straight from the hidden state. At TP=2 the load refused with
+        `expected (1536, 2048), got (3072, 2048)`. Rank r must get
+        heads [r*H/w, (r+1)*H/w), each P+R rows, in checkpoint order."""
+        import dataclasses
+        import torch
+        from tnd.model_loader import shard_tensor, tp_shard_axis
+        H, P, R, hidden, world = 16, 128, 64, 2048, 2
+        tp0 = dataclasses.replace(self._glm_tp(world), num_heads=H // world,
+                                  qk_nope_head_dim=P, qk_rope_head_dim=R)
+        w = torch.arange(H * (P + R), dtype=torch.float32)[:, None].expand(-1, 4).clone()
+        key = "layers.0.self_attn.q_proj.weight"
+        self.assertEqual(0, tp_shard_axis(key, None))
+        out0 = shard_tensor(key, None, w, tp0)
+        out1 = shard_tensor(key, None, w, dataclasses.replace(tp0, rank=1))
+        self.assertEqual((H // world * (P + R), 4), tuple(out0.shape))
+        self.assertTrue(torch.equal(torch.cat([out0, out1]), w))
 
     def test_a_tensor_exactly_world_times_too_large_is_refused_not_sliced(self):
         """The guard that turned all three bugs into a clean refusal rather than

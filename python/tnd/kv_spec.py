@@ -626,7 +626,15 @@ def _reader_reason(lane: LaneSpec, device, *, env=None, probes=None,
 
 def _candidate(lane: LaneSpec) -> bool:
     """A lane the decision talks about: a kind that may leave the model dtype, or
-    one with a declaration."""
+    one with a declaration.
+
+    Not a lane with no native dtype (``dtype`` None) stored in a non-native format:
+    that format is the only one its model has, so there is nothing to decide.
+    DeepSeek-V4.1's ``window`` lane is one (`FP8_B32`, `v41_cache_spec`): it was a
+    candidate by its kind, check (a) sent it to `NATIVE`, and the load died on "lane
+    window: a native lane needs its dtype" (4x B200, 2026-12-15)."""
+    if lane.dtype is None and lane.format != NATIVE:
+        return False
     return bool(lane.declared) or lane_kind(lane.name) in MODEL_LANES
 
 
@@ -850,14 +858,16 @@ LINEAR_STATE_LANES = ("linear_conv", "linear_state")
 
 def linear_state_checkpoint_lanes(*, num_linear_layers: int, conv_dim: int, conv_kernel: int,
                                   num_v_heads: int, head_k_dim: int, head_v_dim: int,
-                                  conv_dtype) -> tuple:
+                                  conv_dtype, ssm_dtype) -> tuple:
     """The two lanes of one state checkpoint plane, for a hybrid model's
     linear-attention layers (Gated DeltaNet: Qwen3.5 / Qwen3.6).
 
     - ``linear_conv``: the causal conv window, ``conv_kernel - 1`` rows of
       ``conv_dim`` values per layer, in ``conv_dtype`` (the model dtype).
-    - ``linear_state``: the fp32 recurrent state, ``num_v_heads x head_k_dim``
-      rows of ``head_v_dim`` values per layer.
+    - ``linear_state``: the recurrent state, ``num_v_heads x head_k_dim``
+      rows of ``head_v_dim`` values per layer, in ``ssm_dtype``. The live state
+      is fp32; a saved plane may hold it narrower, and the caller names the
+      dtype so the plane that is priced is the plane that is allocated.
 
     Both are in the ``planes`` space: they cost nothing per block of the pool
     (`LaneSpec.block_bytes` is 0) and `plane_bytes` prices one checkpoint. The
@@ -874,9 +884,9 @@ def linear_state_checkpoint_lanes(*, num_linear_layers: int, conv_dim: int, conv
         LaneSpec("linear_conv", int(num_linear_layers), int(conv_dim), format=NATIVE,
                  space="planes", ratio=0, fixed_entries=int(conv_kernel) - 1,
                  dtype=conv_dtype, overlap_tokens=0),
-        LaneSpec("linear_state", int(num_linear_layers), int(head_v_dim), format=FP32,
+        LaneSpec("linear_state", int(num_linear_layers), int(head_v_dim), format=NATIVE,
                  space="planes", ratio=0, fixed_entries=int(num_v_heads) * int(head_k_dim),
-                 overlap_tokens=0),
+                 dtype=ssm_dtype, overlap_tokens=0),
     )
 
 

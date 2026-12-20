@@ -123,6 +123,26 @@ class SharedExpertWidthIsIdempotentTest(unittest.TestCase):
             self.assertEqual(want, mlp.experts[0].intermediate_size)
 
 
+class LoaderGeometryIsNotKeptAsTheGroupTest(unittest.TestCase):
+    """`shard_for_tp(TpShard)` (the loader's call) must leave `_tp_group` unset. A stored TpShard
+    made `maybe_attach_tp_group` skip the real group, so no rank ever all-reduced."""
+
+    def test_a_tp_shard_is_not_stored_but_a_real_group_is(self):
+        from unittest import mock
+        from tnd.config import tp_shard_dims
+        from tnd.models.deepseek import TndDeepseekV2ForCausalLM
+        cfg = _glm_config()
+        with torch.device("meta"):
+            model = TndDeepseekV2ForCausalLM(cfg)
+        with mock.patch.dict(os.environ, {"TND_TP_WORLD_SIZE": "8", "TND_TP_RANK": "0"}):
+            shard = tp_shard_dims(cfg)
+        model.shard_for_tp(shard)
+        self.assertIsNone(getattr(model, "_tp_group", None))
+        group = _Geom(8, 0)
+        model.shard_for_tp(group)
+        self.assertIs(group, model._tp_group)
+
+
 class TheArithmeticOfTheFailureTest(unittest.TestCase):
     """The numbers from the log, so the next reader does not re-derive them."""
 

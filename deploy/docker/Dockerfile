@@ -37,7 +37,7 @@ FROM ${BASE} AS build
 # QIX_VERSION: the iturai-qix release to install from PyPI, for example 0.1.2. Empty means the newest release.
 # A wheel in wheels/ (CI and development builds) is installed instead, and QIX_VERSION then only labels the image.
 ARG QIX_VERSION=""
-# The Python the venv runs. The release wheels are built for CPython 3.10 and 3.12.
+# The Python the venv runs. The release wheels are built for CPython 3.10, 3.11, 3.12 and 3.13.
 ARG PYTHON_VERSION=3.12
 
 ENV UV_PYTHON_INSTALL_DIR=/opt/python \

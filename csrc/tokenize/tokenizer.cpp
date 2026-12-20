@@ -1,5 +1,6 @@
 #include "tokenizer.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "tokenizers_cpp.h"
+#include "tokenizers_c.h"
 #include <nlohmann/json.hpp>
 
 namespace tnd {
@@ -143,6 +145,85 @@ std::string sanitize_tokenizer_blob(const std::string &blob) {
   }
 }
 
+std::vector<int32_t> template_prefix_ids(const std::string &tokenizer_json) {
+  nlohmann::json tj =
+      nlohmann::json::parse(tokenizer_json, nullptr, /*allow_exceptions=*/false);
+  if (tj.is_discarded() || !tj.is_object())
+    return {};
+  auto pit = tj.find("post_processor");
+  if (pit == tj.end() || !pit->is_object())
+    return {};
+
+  // Llama 3 wraps the template in {"type": "Sequence", "processors": [...]}.
+  const nlohmann::json *tmpl = nullptr;
+  auto is_template = [](const nlohmann::json &n) {
+    auto t = n.find("type");
+    return t != n.end() && t->is_string() && *t == "TemplateProcessing";
+  };
+  if (is_template(*pit)) {
+    tmpl = &*pit;
+  } else if (auto procs = pit->find("processors");
+             procs != pit->end() && procs->is_array()) {
+    for (const auto &p : *procs)
+      if (p.is_object() && is_template(p)) {
+        tmpl = &p;
+        break;
+      }
+  }
+  if (tmpl == nullptr)
+    return {};
+
+  auto single = tmpl->find("single");
+  auto specials = tmpl->find("special_tokens");
+  if (single == tmpl->end() || !single->is_array() ||
+      specials == tmpl->end() || !specials->is_object())
+    return {};
+
+  std::vector<int32_t> out;
+  for (const auto &piece : *single) {
+    if (!piece.is_object())
+      return {};
+    if (piece.contains("Sequence"))
+      return out;  // only the tokens before "$A"
+    auto st = piece.find("SpecialToken");
+    if (st == piece.end() || !st->is_object())
+      return {};
+    auto name = st->find("id");
+    if (name == st->end() || !name->is_string())
+      return {};
+    auto entry = specials->find(name->get<std::string>());
+    if (entry == specials->end() || !entry->is_object())
+      return {};
+    auto ids = entry->find("ids");
+    if (ids == entry->end() || !ids->is_array())
+      return {};
+    for (const auto &id : *ids) {
+      if (!id.is_number_integer() || id.get<int64_t>() < 0 ||
+          id.get<int64_t>() > INT32_MAX)
+        return {};
+      out.push_back(static_cast<int32_t>(id.get<int64_t>()));
+    }
+  }
+  return {};  // a template with no "$A" is not a prompt template
+}
+
+std::vector<int32_t> resolve_prompt_prefix(std::vector<int32_t> template_prefix,
+                                           std::optional<bool> add_bos_token,
+                                           std::optional<int32_t> bos_token_id) {
+  if (!add_bos_token.has_value() || !bos_token_id.has_value())
+    return template_prefix;
+  const int32_t bos = *bos_token_id;
+  if (!*add_bos_token) {
+    template_prefix.erase(
+        std::remove(template_prefix.begin(), template_prefix.end(), bos),
+        template_prefix.end());
+    return template_prefix;
+  }
+  if (template_prefix.empty())
+    template_prefix.push_back(bos);
+  return template_prefix;
+}
+
 Tokenizer::Tokenizer(std::unique_ptr<tokenizers::Tokenizer> inner,
                      std::optional<int32_t> eos_token_id,
                      std::optional<int32_t> pad_token_id)
@@ -151,7 +232,103 @@ Tokenizer::Tokenizer(std::unique_ptr<tokenizers::Tokenizer> inner,
   slots_.back()->inner = std::move(inner);
 }
 
-Tokenizer::~Tokenizer() = default;
+Tokenizer::~Tokenizer() {
+#if defined(TOKENIZERS_C_HAS_DECODE_STREAM)
+  if (stream_handle_ != nullptr)
+    tokenizers_free(stream_handle_);
+#endif
+}
+
+namespace {
+std::atomic<uint64_t> g_stream_invalid_prefix{0};
+std::atomic<uint64_t> g_stream_forced{0};
+std::atomic<uint64_t> g_stream_max_pending{0};
+} // namespace
+
+DecodeStream::~DecodeStream() {
+#if defined(TOKENIZERS_C_HAS_DECODE_STREAM)
+  if (state_ != nullptr) {
+    uint64_t invalid = 0, forced = 0, pending = 0;
+    tokenizers_decode_stream_counters(state_, &invalid, &forced, &pending);
+    if (invalid != 0)
+      g_stream_invalid_prefix.fetch_add(invalid, std::memory_order_relaxed);
+    if (forced != 0)
+      g_stream_forced.fetch_add(forced, std::memory_order_relaxed);
+    uint64_t seen = g_stream_max_pending.load(std::memory_order_relaxed);
+    while (pending > seen &&
+           !g_stream_max_pending.compare_exchange_weak(
+               seen, pending, std::memory_order_relaxed)) {
+    }
+    tokenizers_decode_stream_free(state_);
+  }
+#endif
+}
+
+uint64_t Tokenizer::decode_stream_invalid_prefix_total() {
+  return g_stream_invalid_prefix.load(std::memory_order_relaxed);
+}
+uint64_t Tokenizer::decode_stream_forced_total() {
+  return g_stream_forced.load(std::memory_order_relaxed);
+}
+uint64_t Tokenizer::decode_stream_max_pending() {
+  return g_stream_max_pending.load(std::memory_order_relaxed);
+}
+
+std::unique_ptr<DecodeStream>
+Tokenizer::new_decode_stream(bool skip_special_tokens) const {
+#if defined(TOKENIZERS_C_HAS_DECODE_STREAM)
+  if (stream_handle_ == nullptr)
+    return nullptr;
+  void *state = tokenizers_decode_stream_new();
+  if (state == nullptr)
+    return nullptr;
+  return std::unique_ptr<DecodeStream>(
+      new DecodeStream(state, skip_special_tokens));
+#else
+  (void)skip_special_tokens;
+  return nullptr;
+#endif
+}
+
+bool Tokenizer::decode_stream_step(DecodeStream &s, int32_t id,
+                                   std::string *out) const {
+#if defined(TOKENIZERS_C_HAS_DECODE_STREAM)
+  if (s.skip_special_tokens_ && !special_token_ids_.empty() &&
+      special_token_ids_.count(id) != 0)
+    return false;
+  const char *data = nullptr;
+  size_t len = 0;
+  if (tokenizers_decode_stream_step(stream_handle_, s.state_,
+                                    static_cast<uint32_t>(id), &data,
+                                    &len) == 0 ||
+      len == 0)
+    return false;
+  out->append(data, len);
+  return true;
+#else
+  (void)s;
+  (void)id;
+  (void)out;
+  return false;
+#endif
+}
+
+bool Tokenizer::decode_stream_flush(DecodeStream &s, std::string *out) const {
+#if defined(TOKENIZERS_C_HAS_DECODE_STREAM)
+  const char *data = nullptr;
+  size_t len = 0;
+  if (tokenizers_decode_stream_flush(stream_handle_, s.state_, &data, &len) ==
+          0 ||
+      len == 0)
+    return false;
+  out->append(data, len);
+  return true;
+#else
+  (void)s;
+  (void)out;
+  return false;
+#endif
+}
 
 std::unique_ptr<Tokenizer> Tokenizer::from_pretrained(const std::string &path) {
   // TND_TOKENIZER_POOL: independent tokenizer instances (see the pool note in
@@ -194,6 +371,11 @@ std::unique_ptr<Tokenizer> Tokenizer::from_pretrained(const std::string &path,
     tok->slots_.push_back(std::make_unique<Slot>());
     tok->slots_.back()->inner = tokenizers::Tokenizer::FromBlobJSON(sanitized);
   }
+#if defined(TOKENIZERS_C_HAS_DECODE_STREAM)
+  // The streaming-decode instance, from the same blob (see stream_handle_).
+  tok->stream_handle_ =
+      tokenizers_new_from_str(sanitized.data(), sanitized.size());
+#endif
 
   // Parse special-token ids from tokenizer.json "added_tokens" (special==true).
   // The vendored tokenizers-cpp Decode() cannot skip special tokens, so we
@@ -224,6 +406,7 @@ std::unique_ptr<Tokenizer> Tokenizer::from_pretrained(const std::string &path,
 
   // Optionally parse tokenizer_config.json for chat_template, bos/eos tokens,
   // and add_bos_token. Missing/malformed config must not throw.
+  std::optional<bool> cfg_add_bos;
   std::string cfg_path = path + "/tokenizer_config.json";
   std::ifstream cfg_ifs(cfg_path);
   if (cfg_ifs.is_open()) {
@@ -240,6 +423,7 @@ std::unique_ptr<Tokenizer> Tokenizer::from_pretrained(const std::string &path,
       if (auto it = cfg.find("add_bos_token");
           it != cfg.end() && it->is_boolean()) {
         tok->add_bos_token_ = it->get<bool>();
+        cfg_add_bos = it->get<bool>();
       }
 
       // Resolve bos/eos token strings to ids: only accept the id when the
@@ -262,6 +446,13 @@ std::unique_ptr<Tokenizer> Tokenizer::from_pretrained(const std::string &path,
       // Leave chat_template_ empty and ids at their defaults.
     }
   }
+
+  // /v1/completions prompts start with these ids, as Hugging Face's
+  // tokenizer(text) does. Without them Llama-3.2-1B on 1x RTX 5090 (develop
+  // 141c840, 2026-12-16) matched HF greedy output on 1 of 8 prompts; with
+  // <|begin_of_text|> written into the prompt by hand, on 3 of 4.
+  tok->prompt_prefix_ids_ = resolve_prompt_prefix(
+      template_prefix_ids(blob), cfg_add_bos, tok->bos_token_id_);
 
   // Current Hugging Face checkpoints ship the template as its own file
   // (gpt-oss has no "chat_template" key in tokenizer_config.json at all).
@@ -355,6 +546,16 @@ std::vector<int32_t> Tokenizer::encode(const std::string &text) {
   std::unique_lock<std::mutex> lk;
   Slot &slot = lock_encode_slot(lk);
   return slot.inner->Encode(text);
+}
+
+std::vector<int32_t> Tokenizer::encode_prompt(const std::string &text) {
+  std::vector<int32_t> ids = encode(text);
+  const auto &pre = prompt_prefix_ids_;
+  if (pre.empty() ||
+      (ids.size() >= pre.size() && std::equal(pre.begin(), pre.end(), ids.begin())))
+    return ids;
+  ids.insert(ids.begin(), pre.begin(), pre.end());
+  return ids;
 }
 
 std::string Tokenizer::decode_locked(const Slot &slot,

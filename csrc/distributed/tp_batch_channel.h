@@ -212,8 +212,12 @@ public:
 
   // All-ranks host barrier — brackets CUDA-graph capture. Same round, empty
   // payload. Returns only once every rank has arrived; throws (naming the
-  // missing rank + tag) on timeout.
-  void barrier(int64_t tag);
+  // missing rank + tag) on timeout. `deadline_ms` = 0 uses timeout_ms. A
+  // positive value bounds the whole round on every rank, the follower's
+  // connect retries included: a startup meeting passes a long one, because
+  // the ranks finish loading minutes apart and rank 0 may not be listening
+  // yet (8xH200 GLM-5.2-FP8, 2026-09-28: 2.5-3.3 min apart).
+  void barrier(int64_t tag, int32_t deadline_ms = 0);
 
   // Rank 0 only. Publish `frame` as round `step_id` and return once every
   // follower has fetched it. Returns each rank's follow() report, indexed by
@@ -248,10 +252,11 @@ private:
   std::vector<int32_t> serve_round_(uint32_t kind, int64_t id,
                                     const std::vector<uint8_t> &payload,
                                     int32_t timeout_ms);
-  // Rank r>0: fetch (kind, id) from rank 0, sending `report`. Waits up to
-  // `wait_ms` for the response (0 = no deadline). Returns the payload bytes.
+  // Rank r>0: fetch (kind, id) from rank 0, sending `report`. Retries the
+  // connect for `connect_ms` (0 = timeout_ms), then waits up to `wait_ms` for
+  // the response (0 = no deadline). Returns the payload bytes.
   std::vector<uint8_t> fetch_round_(uint32_t kind, int64_t id, int32_t report,
-                                    int32_t wait_ms);
+                                    int32_t wait_ms, int32_t connect_ms = 0);
   // Resolve the rank-0 endpoint once and cache it (per-exchange getaddrinfo is
   // needlessly slow on some platforms — macOS mDNS round-trips).
   void resolve_endpoint_();

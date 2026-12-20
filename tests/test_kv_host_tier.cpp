@@ -2393,5 +2393,307 @@ TEST(KvHostTierRestoreAhead, UnlinkedWindowPlanesStayHiddenUntilCommitAndDedupeC
     EXPECT_EQ(s.bm.host_plane_slots().debug_check(), "");
 }
 
+// ---------------------------------------------------------------------------
+// State checkpoints with the host tier ( W5.4)
+//
+// A checkpoint plane holds a hybrid model's linear state after the last token
+// of its block. The Shadow stores the state as the hash of the block it ends at
+// (Shadow::plane), so a plane is right when it holds the hash of the block the
+// hit ends at. The runner's order is spills and restores first, then the
+// step's saves: each test applies the copies before it writes a save.
+// Three paths restored a wrong state without an error before these rules:
+// a spill listed after the hand-over, a plane copied out before it was
+// written, and a promoted restore-ahead row that named no plane.
+// ---------------------------------------------------------------------------
+
+// G1. Three conversations finish a turn on a pool of 2 planes. Each turn has a
+// 4-block prompt and a reply that fills a fifth block, so the deepest hashed
+// block (a reply block) is not the turn end. The third turn end takes the
+// oldest turn end's plane, so conversation 0's state goes to the host under
+// conversation 0's hash. Conversation 0 returns: its hit ends at the host
+// copy, the restore fills a plane with conversation 0's state, and its
+// admission retires the turn-1 end group. The group exists only when
+// checkpoint_block records the turn end in the request's tail_blocks
+// (free_request groups tail blocks and the deepest hashed block): without it the
+// host copy never retires.
+TEST(KvHostTierCheckpoints, TurnEndCheckpointSpillsAndAReturningTurnRestoresIt) {
+    constexpr int32_t kPlanes = 2;
+    BlockManager bm(64, kBs, 8, true);
+    bm.enable_state_checkpoints(kPlanes);
+    bm.enable_host_tier(32, 64, /*num_host_planes=*/8, 64);
+    Shadow sh(64, 32, kPlanes, 8);
+
+    std::vector<Req> turns;
+    std::vector<int32_t> end_plane;
+    for (int32_t c = 0; c < 3; ++c) {
+        turns.push_back(make_req(c, seq_tokens(1000 * (c + 1), 5 * kBs)));
+        Req& r = turns.back();
+        ASSERT_EQ(admit(bm, r), 0);
+        cache_all(bm, r);
+        const int32_t p = bm.checkpoint_block(r.idx, 4 * kBs, /*turn_end=*/true);
+        ASSERT_GE(p, 0) << "conversation " << c;
+        sh.apply(take(bm));       // the runner copies the step's spills first,
+        sh.plane[p] = r.lo[3];    // then the model saves the state into the plane
+        end_plane.push_back(p);
+        bm.free_request(r.idx);
+    }
+    ASSERT_EQ(end_plane[2], end_plane[0]) << "the third turn end took the oldest turn end's plane";
+    ASSERT_TRUE(plane_on_host(bm, turns[0], 3)) << "conversation 0's state went to the host";
+    EXPECT_EQ(bm.host_tier_stats().plane_spilled, 1u);
+    const int32_t hs = bm.host_plane_slots().find(turns[0].lo[3], turns[0].hi[3]);
+    EXPECT_EQ(sh.host_plane[hs], turns[0].lo[3]) << "the copy holds conversation 0's state, not conversation 2's";
+
+    // Conversation 0 returns: the same 5 blocks plus 2 new ones. Its hit covers
+    // 5 blocks and is cut back to the turn end, the only block with a plane.
+    Req ret = make_req(10, seq_tokens(1000, 7 * kBs));
+    ASSERT_EQ(admit(bm, ret), 4 * kBs) << "the hit ends at the block whose plane is on the host";
+    const int32_t plane = bm.restore_checkpoint(ret.idx, 4 * kBs);
+    ASSERT_GE(plane, 0);
+    sh.apply(take(bm));
+    EXPECT_EQ(sh.plane[plane], turns[0].lo[3]) << "the restored plane holds conversation 0's state";
+    EXPECT_EQ(bm.host_tier_stats().plane_restored, 1u);
+    EXPECT_EQ(bm.window_plane_stats().coverage_misses, 0u);
+
+    // The admission passes conversation 0's turn end: its group retires and the
+    // host copy goes to the reuse-first list.
+    EXPECT_EQ(bm.window_plane_stats().groups_retired, 0u);
+    bm.retire_end_groups(ret.idx);
+    EXPECT_EQ(bm.window_plane_stats().groups_retired, 1u);
+    EXPECT_EQ(bm.host_tier_stats().plane_slots_retired, 1u);
+    EXPECT_TRUE(bm.host_plane_slots().is_reuse_first(hs));
+    EXPECT_EQ(bm.host_plane_slots().debug_check(), "");
+}
+
+// W5.4 risk 5. A conversation rotated out at its turn end (Qwen3.5/3.6 state
+// checkpoints) copies its turn-end checkpoint plane with its blocks, and the
+// plane stays on the GPU. Before, every rotation with planes listed nothing,
+// so a returning turn whose blocks had left the GPU found no state on either
+// side and recomputed from token 0.
+TEST(KvHostTierCheckpoints, RotatedConversationCopiesItsCheckpointPlane) {
+    constexpr int32_t kPlanes = 2;
+    BlockManager bm(64, kBs, 8, true);
+    bm.enable_state_checkpoints(kPlanes);
+    bm.enable_host_tier(32, 64, /*num_host_planes=*/8, 64);
+    Shadow sh(64, 32, kPlanes, 8);
+
+    Req a = make_req(0, seq_tokens(100, 5 * kBs));
+    ASSERT_EQ(admit(bm, a), 0);
+    cache_all(bm, a);
+    const int32_t p = bm.checkpoint_block(a.idx, 4 * kBs, /*turn_end=*/true);
+    ASSERT_GE(p, 0);
+    sh.apply(take(bm));      // the step's copies, then the model saves the state
+    sh.plane[p] = a.lo[3];
+    const auto chain = blocks_of(bm, a.idx);
+    bm.free_request(a.idx);
+
+    // 5 full blocks: the prompt is exactly 5 blocks long
+    EXPECT_EQ(bm.host_spill_conversation(chain.data(), static_cast<int32_t>(chain.size())), 5);
+    HostTierCopies c = take(bm);
+    ASSERT_EQ(c.spill_planes, std::vector<int32_t>{p}) << "the turn-end plane is listed";
+    EXPECT_EQ(c.rotate_blocks.size(), 5u);
+    sh.apply(c);
+    ASSERT_TRUE(plane_on_host(bm, a, 3));
+    const int32_t hs = bm.host_plane_slots().find(a.lo[3], a.hi[3]);
+    EXPECT_EQ(sh.host_plane[hs], a.lo[3]) << "the host copy holds the conversation's state";
+    EXPECT_EQ(bm.host_tier_stats().rotate_planes, 1u);
+    EXPECT_EQ(bm.host_tier_stats().rotate_skipped_planes, 0u);
+    // Nothing left the GPU: the next turn still hits the blocks and their plane.
+    EXPECT_EQ(bm.find_longest_cache_hit(a.lo.data(), a.hi.data(), 4), 4);
+    EXPECT_EQ(bm.resume_advance(a.lo.data(), a.hi.data(), 4, 4 * kBs), 4 * kBs);
+    // A second rotation copies nothing: the host already holds both.
+    EXPECT_EQ(bm.host_spill_conversation(chain.data(), static_cast<int32_t>(chain.size())), 0);
+    EXPECT_TRUE(take(bm).spill_planes.empty());
+    EXPECT_EQ(bm.host_tier_stats().rotate_planes, 1u);
+    EXPECT_EQ(bm.host_plane_slots().debug_check(), "");
+}
+
+// W5.4 risk 2. A restore that failed its token check (the scheduler's
+// kUndoRestoreMiss) drops the GPU plane and the host copy of the same
+// checkpoint. Before, the host copy stayed: every later hit restored the same
+// wrong state and rewound again.
+TEST(KvHostTierCheckpoints, AFailedRestoreDropsTheHostCopyToo) {
+    constexpr int32_t kPlanes = 2;
+    BlockManager bm(64, kBs, 8, true);
+    bm.enable_state_checkpoints(kPlanes);
+    bm.enable_host_tier(32, 64, /*num_host_planes=*/8, 64);
+    Req a = make_req(0, seq_tokens(100, 5 * kBs));
+    ASSERT_EQ(admit(bm, a), 0);
+    cache_all(bm, a);
+    const int32_t p = bm.checkpoint_block(a.idx, 4 * kBs, /*turn_end=*/true);
+    ASSERT_GE(p, 0);
+    take(bm);
+    const auto chain = blocks_of(bm, a.idx);
+    bm.free_request(a.idx);
+    bm.host_spill_conversation(chain.data(), static_cast<int32_t>(chain.size()));
+    take(bm);
+    ASSERT_TRUE(plane_on_host(bm, a, 3));
+    const int32_t used = bm.host_plane_slots().used();
+
+    EXPECT_TRUE(bm.drop_checkpoint_plane(p, /*drop_host_copy=*/true));
+    EXPECT_FALSE(plane_on_host(bm, a, 3)) << "the host copy of the bad state is gone";
+    EXPECT_EQ(bm.host_plane_slots().used(), used - 1);
+    EXPECT_EQ(bm.host_tier_stats().plane_host_dropped_bad, 1u);
+    // The next hit finds the plane on neither side: no restore, a recompute.
+    EXPECT_EQ(bm.resume_advance(a.lo.data(), a.hi.data(), 4, 4 * kBs), 0);
+    EXPECT_EQ(bm.host_plane_slots().debug_check(), "");
+}
+
+// G2. One schedule makes four saves on a pool of 2 planes. The third save takes
+// the oldest plane, which the first save attached in the same schedule: its
+// bytes are written only when the step runs, so a copy of it would carry the
+// previous tenant's state under block 0's hash. It is skipped and counted. After
+// take_host_copies the marks are clear: the fourth save takes a plane that was
+// handed over, and that one spills.
+TEST(KvHostTierCheckpoints, APlaneSavedThisScheduleIsNotSpilledUntilHandedOver) {
+    BlockManager bm(32, kBs, 8, true);
+    bm.enable_state_checkpoints(2);
+    bm.enable_host_tier(32, 64, /*num_host_planes=*/8, 64);
+    Req a = make_req(0, seq_tokens(100, 4 * kBs));
+    ASSERT_EQ(admit(bm, a), 0);
+    cache_all(bm, a);
+
+    const int32_t p0 = bm.checkpoint_block(0, 1 * kBs);
+    const int32_t p1 = bm.checkpoint_block(0, 2 * kBs);
+    ASSERT_GE(p0, 0);
+    ASSERT_GE(p1, 0);
+    ASSERT_NE(p0, p1);
+    ASSERT_EQ(bm.checkpoint_block(0, 3 * kBs), p0) << "no free plane: the oldest cached one is taken";
+    EXPECT_EQ(bm.plane_of(blocks_of(bm, 0)[0]), -1);
+    EXPECT_EQ(bm.host_tier_stats().plane_unsaved_skipped, 1u);
+    EXPECT_EQ(bm.host_tier_stats().plane_spilled, 0u);
+    EXPECT_FALSE(plane_on_host(bm, a, 0)) << "block 0's plane holds no state of block 0";
+    HostTierCopies c = take(bm);
+    EXPECT_TRUE(c.spill_planes.empty());
+
+    // Handed over: the next schedule's save takes block 1's plane, written by the step.
+    ASSERT_EQ(bm.checkpoint_block(0, 4 * kBs), p1);
+    EXPECT_EQ(bm.host_tier_stats().plane_unsaved_skipped, 1u);
+    EXPECT_EQ(bm.host_tier_stats().plane_spilled, 1u);
+    EXPECT_TRUE(plane_on_host(bm, a, 1));
+    c = take(bm);
+    ASSERT_EQ(c.spill_planes.size(), 1u);
+    EXPECT_EQ(c.spill_planes[0], p1);
+    EXPECT_EQ(bm.host_plane_slots().debug_check(), "");
+}
+
+// A hit over blocks that are on the host needs a restore-ahead job. Two
+// conversations finish a 3-block prompt on a pool of 8 blocks; only B saves a
+// turn end. A filler evicts both, so every block is on the host and only B's
+// last block has a plane there. A job for A would restore its blocks and then
+// resume the row past token 0 on a slot that holds no state:
+// prepare_async_restore refuses it before it reserves anything. B's job is made.
+TEST(KvHostTierCheckpoints, AHitWhoseLastBlockHasNoPlaneIsNotRestoredAhead) {
+    BlockManager bm(8, kBs, 8, true);
+    bm.enable_state_checkpoints(2);
+    bm.enable_host_tier(32, 64, /*num_host_planes=*/8, 64);
+    Req a = make_req(0, seq_tokens(100, 3 * kBs));
+    Req b = make_req(1, seq_tokens(5000, 3 * kBs));
+    ASSERT_EQ(admit(bm, a), 0);
+    cache_all(bm, a);
+    bm.free_request(a.idx);
+    ASSERT_EQ(admit(bm, b), 0);
+    cache_all(bm, b);
+    ASSERT_GE(bm.checkpoint_block(b.idx, 3 * kBs, /*turn_end=*/true), 0);
+    take(bm);
+    bm.free_request(b.idx);
+    Req f = make_req(2, seq_tokens(9000, 7 * kBs));  // 8 blocks: the whole pool
+    ASSERT_EQ(admit(bm, f), 0);
+    take(bm);
+    bm.free_request(f.idx);
+    for (int32_t j = 0; j < 3; ++j) {
+        ASSERT_FALSE(bm.gpu_cached(a.lo[j], a.hi[j]));
+        ASSERT_FALSE(bm.gpu_cached(b.lo[j], b.hi[j]));
+    }
+    ASSERT_EQ(bm.prefix_hit_blocks(a.lo.data(), a.hi.data(), 3), 3);
+    ASSERT_TRUE(plane_on_host(bm, b, 2));
+    ASSERT_FALSE(plane_on_host(bm, a, 2));
+
+    PendingRestoreJob job;
+    EXPECT_FALSE(bm.prepare_async_restore(3, 3, 3 * kBs, a.lo.data(), a.hi.data(), 3, job));
+    EXPECT_EQ(bm.num_request_blocks(3), 0) << "nothing was reserved";
+    EXPECT_EQ(bm.host_tier_stats().plane_restore_failed, 1u);
+    EXPECT_EQ(bm.host_tier_stats().restore_ahead_jobs, 0u);
+
+    ASSERT_TRUE(bm.prepare_async_restore(4, 4, 3 * kBs, b.lo.data(), b.hi.data(), 3, job));
+    EXPECT_EQ(job.restore_blocks.size(), 3u);
+    EXPECT_EQ(job.restore_planes.size(), 1u) << "B's last block brings its plane";
+    EXPECT_EQ(bm.host_tier_stats().restore_ahead_jobs, 1u);
+    EXPECT_EQ(bm.host_slots().debug_check(), "");
+    EXPECT_EQ(bm.host_plane_slots().debug_check(), "");
+}
+
+// G3. A pool of 1 plane. Conversation A's turn end holds it. B's turn-end save
+// takes it: A's spill must ride in the same ScheduleResult as B's save row,
+// because the runner copies a step's spills before its saves. (After the
+// hand-over the spill would run a step late and read B's state.) A returns:
+// its hit ends at the plane on the host, restore-ahead reserves a plane, and
+// the promoted row names that plane and is cut to the prompt's last block edge,
+// so the next row saves a checkpoint there. What this test does not cover: the
+// python runner that copies the planes (python/tnd/kv_host_tier.py).
+TEST(KvHostTierScheduler, CheckpointSpillRidesTheSavesBatchAndAPromotedTurnNamesItsPlane) {
+    Sched s(32, 256);
+    s.bm.enable_state_checkpoints(1);
+    s.bm.enable_host_tier(64, 64, /*num_host_planes=*/16);
+    s.sched.set_request_slots(true);
+    s.sched.set_host_restore_ahead(true);
+    s.sched.set_host_restore_caps(4, 16);
+
+    const auto pa = seq_tokens(100, 3 * kBs);
+    s.sched.add_request(1, pa.data(), 3 * kBs, 2);
+    s.run_until_done();
+    ASSERT_EQ(s.bm.window_plane_stats().cached_end, 1) << "A's turn end holds the only plane";
+    const Req a = make_req(-1, pa);
+    ASSERT_FALSE(plane_on_host(s.bm, a, 2));
+
+    // B: a prompt row, then the row that starts on the block edge and saves its turn end.
+    const auto pb = seq_tokens(5000, 3 * kBs);
+    s.sched.add_request(2, pb.data(), 3 * kBs, 2);
+    const ScheduleResult& b1 = s.sched.schedule();
+    ASSERT_EQ(b1.num_scheduled, 1);
+    uint64_t id = 2;
+    int32_t tok = 7000;
+    bool fin = false;
+    s.sched.update_from_output(ModelOutput{1, &id, nullptr, &tok, &fin});
+    const ScheduleResult& b2 = s.sched.schedule();
+    ASSERT_EQ(b2.num_scheduled, 1);
+    ASSERT_EQ(b2.num_computed_tokens[0], 3 * kBs);
+    ASSERT_GE(b2.save_plane[0], 0) << "B saves its turn end";
+    ASSERT_EQ(b2.host_copies.spill_planes.size(), 1u)
+        << "the spill of A's plane rides with the save that took it";
+    EXPECT_EQ(b2.host_copies.spill_planes[0], b2.save_plane[0]);
+    EXPECT_TRUE(plane_on_host(s.bm, a, 2));
+    EXPECT_EQ(s.bm.host_tier_stats().plane_unsaved_skipped, 0u);
+    tok = 7001;
+    s.sched.update_from_output(ModelOutput{1, &id, nullptr, &tok, &fin});
+    ASSERT_EQ(s.sched.num_running() + s.sched.num_waiting(), 0);
+
+    // A's next turn: A's 3 blocks plus 20 new tokens (68 in all, 4 past the edge at 64).
+    std::vector<int32_t> next = pa;
+    for (int32_t k = 0; k < 20; ++k) next.push_back(60000 + k);
+    s.sched.add_request(3, next.data(), static_cast<int32_t>(next.size()), 2);
+    const ScheduleResult& r3 = s.sched.schedule();
+    EXPECT_EQ(r3.num_scheduled, 0) << "the hit waits for its plane's restore";
+    ASSERT_EQ(s.sched.num_restoring(), 1);
+    const auto jobs = s.sched.take_pending_restores();
+    ASSERT_EQ(jobs.size(), 1u);
+    ASSERT_EQ(jobs[0].restore_planes.size(), 1u) << "the plane on the host is the only restore";
+    EXPECT_TRUE(jobs[0].restore_blocks.empty()) << "A's blocks never left the GPU";
+    s.sched.complete_restores({3});
+    ASSERT_EQ(s.sched.num_restored_ready(), 1);
+
+    const ScheduleResult& r4 = s.sched.schedule();
+    ASSERT_EQ(r4.num_scheduled, 1);
+    EXPECT_EQ(r4.req_ids[0], 3u);
+    EXPECT_EQ(r4.num_computed_tokens[0], 3 * kBs);
+    EXPECT_EQ(r4.restore_plane[0], jobs[0].restore_planes[0])
+        << "the promoted row names the plane the job restored";
+    EXPECT_EQ(r4.num_scheduled_tokens[0], kBs)
+        << "cut to the last block edge (64), not the whole 20-token rest";
+    EXPECT_EQ(s.bm.window_plane_stats().coverage_misses, 0u);
+    EXPECT_EQ(s.bm.window_plane_stats().held, 1) << "held until the row's step folds";
+    EXPECT_EQ(s.bm.host_tier_stats().restore_ahead_completed, 1u);
+    EXPECT_EQ(s.bm.host_plane_slots().debug_check(), "");
+}
+
 }  // namespace
 }  // namespace tnd

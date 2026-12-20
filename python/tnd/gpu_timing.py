@@ -20,8 +20,9 @@ never proven GPU-bound is returned with ``gpu_bound=False``.
 WHAT IS NOT CONVERTED. An eager forward of the whole model (the graph families' eager prices,
 `graph_fit.time_replays(gpu=False)`) launches thousands of kernels; its price is meant to hold
 the host's launch cost, the cost the eager road pays while serving. It is reported as kind
-``eager``: it never counts as host-bound, and the CPU-throttle check (below) decides whether it
-is kept.
+``eager``: it never counts as host-bound. A throttled try is measured again unless a fixed cgroup
+CPU quota explains the throttling; then it is kept under a key that holds the quota
+(`tnd.startup_cache._measure_watched`).
 
 EVIDENCE. Every timing is reported to the active `watch()` blocks. `tnd.startup_cache.measured`
 opens one around each measurement: it measures again when a GPU timing was not proven GPU-bound

@@ -25,6 +25,7 @@
 #include "csrc/core/cuda_graph_buffers.h"
 #include "csrc/core/dlpack_interop.h"
 #include "csrc/norm/rmsnorm.h" // tnd::norm::launch_rmsnorm, launch_fused_add_rmsnorm
+#include "csrc/sampling/spec_verify.cuh" // tnd::launch_spec_verify_T
 
 namespace py = pybind11;
 using tnd::dl::TndTensorView;
@@ -677,6 +678,102 @@ void apply_grammar_penalty(py::capsule logits, py::capsule bitmasks,
 #undef AGP
 }
 
+// ===== 12b. spec_verify =====================================================
+namespace {
+bool is_view_contiguous(const TndTensorView &v) {
+  if (v.strides == nullptr) return true;
+  int64_t expected = 1;
+  for (int d = v.ndim - 1; d >= 0; --d) {
+    if (v.size(d) > 1 && v.strides[d] != expected) return false;
+    expected *= v.size(d);
+  }
+  return true;
+}
+} // namespace
+
+void spec_verify(py::capsule logits, py::capsule logit_offsets,
+                 py::capsule draft_tokens, py::capsule spec_k,
+                 py::capsule temperatures, py::capsule top_ks,
+                 py::capsule top_ps, py::capsule min_ps, py::capsule seeds,
+                 py::capsule offsets, py::capsule ignore_eos,
+                 py::capsule eos_ids, py::capsule packed_out,
+                 uintptr_t stream) {
+  auto lg = VW(logits), lo = VW(logit_offsets), dt = VW(draft_tokens),
+       sk = VW(spec_k), tp = VW(temperatures), tk = VW(top_ks),
+       pp = VW(top_ps), mp = VW(min_ps), sd = VW(seeds), of = VW(offsets),
+       ig = VW(ignore_eos), eo = VW(eos_ids), po = VW(packed_out);
+  if (lg.ndim != 2 || !is_view_contiguous(lg)) {
+    throw std::runtime_error("spec_verify: logits must be 2D contiguous CUDA");
+  }
+  if (dt.ndim != 2 || !dt.is_i32() || !is_view_contiguous(dt)) {
+    throw std::runtime_error(
+        "spec_verify: draft_tokens must be [B, K_max] contiguous int32 CUDA");
+  }
+  cudaSetDevice(lg.device_id);
+  const int bs = static_cast<int>(dt.size(0));
+  const int kmax = static_cast<int>(dt.size(1));
+  const int total_rows = static_cast<int>(lg.size(0));
+  const int vocab = static_cast<int>(lg.size(1));
+  if (po.ndim != 2 || !po.is_i32() || !is_view_contiguous(po) ||
+      po.size(0) != bs || po.size(1) != tnd::spec_verify_packed_cols(kmax)) {
+    throw std::runtime_error(
+        "spec_verify: packed_out must be [B, K_max + 3] contiguous int32 CUDA");
+  }
+  auto check_1d_row = [&](const TndTensorView &v, const char *name,
+                          bool dtype_ok) {
+    if (v.ndim != 1 || v.size(0) != bs || !is_view_contiguous(v) || !dtype_ok) {
+      throw std::runtime_error(std::string("spec_verify: ") + name +
+                               " must be 1D contiguous CUDA of length " +
+                               std::to_string(bs));
+    }
+  };
+  check_1d_row(lo, "logit_offsets", lo.is_i32());
+  check_1d_row(sk, "spec_k", sk.is_i32());
+  check_1d_row(tp, "temperatures", tp.is_f32());
+  check_1d_row(tk, "top_ks", tk.is_i32());
+  check_1d_row(pp, "top_ps", pp.is_f32());
+  check_1d_row(mp, "min_ps", mp.is_f32());
+  check_1d_row(sd, "seeds",
+               (sd.dtype.code == tnd::dl::kDLInt ||
+                sd.dtype.code == tnd::dl::kDLUInt) &&
+                   sd.dtype.bits == 64);
+  check_1d_row(of, "offsets",
+               (of.dtype.code == tnd::dl::kDLInt ||
+                of.dtype.code == tnd::dl::kDLUInt) &&
+                   of.dtype.bits == 64);
+  const bool has_ign = (ig.ndim > 0 && ig.size(0) > 0);
+  if (has_ign) {
+    check_1d_row(ig, "ignore_eos", ig.is_i32());
+  }
+  const int neos = (eo.ndim > 0) ? static_cast<int>(eo.size(0)) : 0;
+  if (neos > 0 && (eo.ndim != 1 || !eo.is_i32() || !is_view_contiguous(eo))) {
+    throw std::runtime_error(
+        "spec_verify: eos_ids must be 1D contiguous int32 CUDA");
+  }
+  const int32_t *draft_ptr = kmax > 0 ? dt.ptr<int32_t>() : nullptr;
+  const int32_t *ign_ptr = has_ign ? ig.ptr<int32_t>() : nullptr;
+  const int32_t *eos_ptr = neos > 0 ? eo.ptr<int32_t>() : nullptr;
+  cudaStream_t st = as_stream(stream);
+#define SV(T)                                                                  \
+  tnd::launch_spec_verify_T<T>(                                                \
+      lg.ptr<T>(), lo.ptr<int32_t>(), draft_ptr, sk.ptr<int32_t>(),            \
+      tp.ptr<float>(), tk.ptr<int32_t>(), pp.ptr<float>(), mp.ptr<float>(),    \
+      sd.ptr<uint64_t>(), of.ptr<uint64_t>(), ign_ptr, eos_ptr,                \
+      po.ptr<int32_t>(), bs, total_rows, vocab, kmax, neos, st)
+  switch (dtype_of(lg)) {
+  case DT::F32:
+    SV(float);
+    break;
+  case DT::F16:
+    SV(__half);
+    break;
+  case DT::BF16:
+    SV(__nv_bfloat16);
+    break;
+  }
+#undef SV
+}
+
 // ===== 13. rmsnorm / fused_add_rmsnorm (output passed in) ====================
 namespace {
 tnd::norm::DType norm_dtype(const TndTensorView &v) {
@@ -751,6 +848,7 @@ PYBIND11_MODULE(_paged_cuda, m) {
   m.def("fused_penalties", &fused_penalties);
   m.def("batched_sampling", &batched_sampling);
   m.def("apply_grammar_penalty", &apply_grammar_penalty);
+  m.def("spec_verify", &spec_verify);
   m.def("rmsnorm", &rmsnorm);
   m.def("fused_add_rmsnorm", &fused_add_rmsnorm);
 

@@ -13,7 +13,10 @@ Vendored sources
    ``vllm/model_executor/layers/fused_moe/fused_moe.py``.
    All quantization paths (fp8_w8a8 / int8 / per-channel / block-wise group_n /
    group_k / a_scale / b_scale / HAS_BIAS / b_bias) have been STRIPPED — only the
-   non-quant fp16/bf16 GEMM path is kept.
+   non-quant fp16/bf16 GEMM path is kept. The tile lookup (``get_default_config``,
+   ``get_fp8_config``) tries the exact device's tuned table, then a same-
+   compute-capability device's table, then ``_default_rule_config``, which is
+   vLLM v0.30.0's default tile rule (Apache-2.0).
 
    P0 of ```` re-introduces ONE
    block-scaled B path as the constexpr ``WEIGHT_FP8`` arm of the same kernel
@@ -82,6 +85,8 @@ import glob
 import json
 import logging
 import os
+from collections.abc import Iterable
+from typing import NamedTuple
 
 import torch
 import triton
@@ -914,27 +919,53 @@ def _require_host_int(name: str, value) -> int:
     return value
 
 
-def _static_default_config(M: int, E: int) -> dict:
-    """Static (non-autotuned) tile config — the fallback when no tuned file
-    matches the (E, N, device) shape.
+def _default_rule_config(M: int, E: int) -> dict:
+    """Tile config from vLLM's default rule, whose tiles grow with ``M``. It is
+    the last stop of the lookup in ``get_default_config`` / ``get_fp8_config``:
+    no tuned table for this device, and none for another device of the same
+    compute capability.
 
-    Adapted from vLLM v0.10.1.1 ``get_default_config`` (Apache-2.0); only the
-    two non-quant branches are kept (``M <= E`` vs the larger-M default). These
-    dicts carry no ``num_warps``/``num_stages`` → ``invoke_fused_moe_kernel``
-    falls back to Triton's launch defaults (4 / 3), exactly as before.
+    Provenance: vLLM tag v0.30.0, ``get_default_config``, the final ``else``
+    branch ("General defaults for bf16/fp16 and fp8 per-tensor"),
+    https://raw.githubusercontent.com/vllm-project/vllm/v0.30.0/vllm/model_executor/layers/fused_moe/fused_moe.py
+    (Apache-2.0, Copyright contributors to the vLLM project). Dropped from the
+    port: the ``VLLM_BATCH_INVARIANT`` early return, the ROCm ``num_stages``,
+    the ``fp8_w8a8`` block-wise and int4/int8 ``wna16`` branches, ``SPLIT_K``
+    (``fused_moe_kernel`` has no such parameter) and ``block_k = 128`` for
+    ``dtype == "fp8_w8a8"`` (TND's FP8 arm is ``fp8_w8a16``).
+
+    It replaces the old two-branch fallback (vLLM v0.10.1.1: ``M <= E`` gave
+    BM16/BN32/BK64, larger ``M`` gave BM64/BN64/BK32, both at Triton's 4 warps
+    and 3 stages). At ``M > 512`` this rule gives BM128/BN128/BK64, 8 warps,
+    3 stages. Every tile has BK and BN in {64, 128}, so every row is
+    ``fp8_config_eligible``. The rule is pure host arithmetic on ``M`` and
+    ``E``: it applies to every input, so no further fallback exists, and it
+    stays CUDA-graph-capturable.
+
+    UNMEASURED on every TND GPU: the gate is expert GEMM time against vLLM at
+    M = 32, 256, 4,160 and 8,192.
     """
-    if M <= E:
-        return {
-            "BLOCK_SIZE_M": 16,
-            "BLOCK_SIZE_N": 32,
-            "BLOCK_SIZE_K": 64,
-            "GROUP_SIZE_M": 1,
-        }
+    if M <= 32:
+        block_m = 16
+    elif M <= 96:
+        block_m = 32
+    elif M <= 512:
+        block_m = 64
+    else:
+        block_m = 128
+    block_n = 64 if M <= 64 else 128
+    # Small batches are memory-bound and favour a deep K tile.
+    block_k = 128 if M <= 64 else 64
+    # Grouping adjacent M-blocks shares weight tiles in L2, and only helps when
+    # an expert sees enough rows for several M-blocks.
+    group_m = 16 if M // max(E, 1) > 128 else 1
     return {
-        "BLOCK_SIZE_M": 64,
-        "BLOCK_SIZE_N": 64,
-        "BLOCK_SIZE_K": 32,
-        "GROUP_SIZE_M": 8,
+        "BLOCK_SIZE_M": block_m,
+        "BLOCK_SIZE_N": block_n,
+        "BLOCK_SIZE_K": block_k,
+        "GROUP_SIZE_M": group_m,
+        "num_warps": 4 if M <= 128 else 8,
+        "num_stages": 4 if M <= 32 else 3,
     }
 
 
@@ -946,8 +977,41 @@ def _device_name() -> str | None:
     config-filename convention), or ``None`` off-GPU."""
     try:
         return torch.cuda.get_device_name(0).replace(" ", "_")
-    except Exception:  # noqa: BLE001 — CPU / no device → static fallback
+    except Exception:  # noqa: BLE001 — CPU / no device → default tile rule
         return None
+
+
+# Compute capability (major, minor) of every device that has a tuned table
+# under ``configs/``. These are NVIDIA's published values, not measurements.
+# A new table for a new device name needs its row here, or the table is used
+# only on that exact device. Keep the keys equal to the ``device_name=`` part of
+# the file names in ``configs/triton_*/``.
+_DEVICE_CAPABILITY: dict[str, tuple[int, int]] = {
+    "NVIDIA_A100-SXM4-40GB": (8, 0),
+    "NVIDIA_H100": (9, 0),
+    "NVIDIA_H100_80GB_HBM3": (9, 0),
+    "NVIDIA_H200": (9, 0),
+}
+
+
+def _device_capability() -> tuple[int, int] | None:
+    """``torch.cuda.get_device_capability`` as ``(major, minor)``, or ``None``
+    off-GPU."""
+    try:
+        major, minor = torch.cuda.get_device_capability(0)
+    except Exception:  # noqa: BLE001 — CPU / no device → no same-capability table
+        return None
+    return int(major), int(minor)
+
+
+def _same_capability_devices(device_name: str,
+                             capability: tuple[int, int] | None) -> list[str]:
+    """Devices other than ``device_name`` with a tuned table and the same
+    compute capability, in name order so the pick is deterministic."""
+    if capability is None:
+        return []
+    return sorted(name for name, cap in _DEVICE_CAPABILITY.items()
+                  if cap == capability and name != device_name)
 
 
 # Weight dtype tag of the tuned tables for the WEIGHT_FP8 arm: e4m3 expert
@@ -997,21 +1061,28 @@ def _load_tuned_configs(E: int, N: int, device_name: str,
 def get_default_config(M: int, E: int, N: int, K: int, topk: int) -> dict:
     """Tile config for the fused-MoE GEMM.
 
-    Prefers an autotuned ``configs/.../E={E},N={N},device_name={dev}.json`` table
-    (``N`` = the per-expert intermediate ``I`` = ``w2.shape[2]``, matching
-    SGLang/vLLM), snapping ``M`` to the nearest tuned key by ``abs`` distance —
-    exactly SGLang's ``try_get_optimal_moe_config`` rule. Falls back to the
-    static heuristic when no tuned file matches. The choice is a pure function of
-    the host int ``M`` (no device reads / ``.item()``), so the path stays
+    Lookup order, first hit wins:
+
+    1. the autotuned ``configs/.../E={E},N={N},device_name={dev}.json`` table of
+       this exact device (``N`` = the per-expert intermediate ``I`` =
+       ``w2.shape[2]``, matching SGLang/vLLM);
+    2. the table of another device with the same compute capability
+       (``_DEVICE_CAPABILITY``);
+    3. vLLM's default rule (``_default_rule_config``), whose tiles grow with ``M``.
+
+    A table snaps ``M`` to the nearest tuned key by ``abs`` distance — exactly
+    SGLang's ``try_get_optimal_moe_config`` rule. ``_resolve_tile_table`` logs
+    the source once per (E, N, dtype). The choice is a pure function of the host
+    int ``M`` (no device reads / ``.item()``), so the path stays
     CUDA-graph-capturable.
     """
     dev = _device_name()
     if dev is not None and os.environ.get("TND_DISABLE_TUNED_MOE", "0") != "1":
-        tuned = _load_tuned_configs(E, N, dev)
+        tuned = _resolve_tile_table(E, N, dev, False)
         if tuned:
             key = min(tuned.keys(), key=lambda x: abs(x - M))
             return tuned[key]
-    return _static_default_config(M, E)
+    return _default_rule_config(M, E)
 
 
 @functools.lru_cache(maxsize=32)
@@ -1022,9 +1093,12 @@ def _filtered_tuned_configs_fp8(E: int, N: int, device_name: str) -> dict | None
     the 256-tile conflict of plan T0c. An FP8 table wins when one exists.
     Without one, the bf16 table's eligible rows are used, as before E1: they
     were timed on a 2-byte B operand, but no shipped FP8 table exists yet, and
-    the static fallback is slower on the shapes that have a bf16 table
+    the default tile rule is slower on the shapes that have a bf16 table
     (UNMEASURED by how much). ``None`` when neither table exists or no row
-    survives (the caller then takes the static fallback, always eligible)."""
+    survives (the caller then tries another device of the same compute
+    capability, then the default rule, whose tiles are always eligible).
+    This function reads ``device_name``'s own tables only; the same-capability
+    step is ``_resolve_tile_table``."""
     tuned = _load_tuned_configs(E, N, device_name, FP8_CONFIG_DTYPE)
     if not tuned:
         tuned = _load_tuned_configs(E, N, device_name)
@@ -1046,21 +1120,143 @@ def _filtered_tuned_configs_fp8(E: int, N: int, device_name: str) -> dict | None
     return keep or None
 
 
+@functools.lru_cache(maxsize=64)
+def _resolve_tile_table(E: int, N: int, device_name: str,
+                        fp8: bool) -> dict | None:
+    """The tuned ``{M: config}`` table for one (E, N) on this device, or
+    ``None`` when ``_default_rule_config`` applies. Order, first hit wins:
+
+    1. this exact device's table (for ``fp8``: ``_filtered_tuned_configs_fp8``,
+       which already prefers an FP8 table over the bf16 one and drops
+       ineligible rows);
+    2. the same read for each other device of the same compute capability, in
+       name order;
+    3. ``None``.
+
+    The ``lru_cache`` makes this log exactly once per (E, N, dtype), and keeps
+    the per-call cost of ``get_default_config`` at one dict lookup. The
+    capability read lives here, not in the callers, for the same reason: the
+    callers run once per layer per step.
+
+    A same-capability or default pick is UNMEASURED on this GPU. The gate is
+    expert GEMM time against vLLM at M = 32, 256, 4,160 and 8,192.
+    """
+    read = _filtered_tuned_configs_fp8 if fp8 else _load_tuned_configs
+    dtype = FP8_CONFIG_DTYPE if fp8 else "bf16/fp16"
+    exact = read(E, N, device_name)
+    if exact:
+        logger.info("MoE tiles (E=%d, N=%d, %s): tuned table for %s",
+                    E, N, dtype, device_name)
+        return exact
+    capability = _device_capability()
+    for other in _same_capability_devices(device_name, capability):
+        family = read(E, N, other)
+        if family:
+            logger.warning(
+                "MoE tiles (E=%d, N=%d, %s): no tuned table for %s; using the "
+                "table of %s (same compute capability %d.%d). UNMEASURED on "
+                "this GPU", E, N, dtype, device_name, other, *capability)
+            return family
+    logger.warning(
+        "MoE tiles (E=%d, N=%d, %s): no tuned table for %s or any device of "
+        "the same compute capability; using vLLM v0.30.0's default tile rule "
+        "(tiles grow with M). UNMEASURED on this GPU", E, N, dtype, device_name)
+    return None
+
+
 def get_fp8_config(M: int, E: int, N: int, K: int, topk: int) -> dict:
     """Tile config for the WEIGHT_FP8 arm: the FP8 tuned table
     (``benchmarks/tune_moe.py --weight-dtype fp8``) restricted to fp8-eligible
-    tiles (the 128x128 scale-grid alignment), same M-snapping rule as
-    ``get_default_config``; static fallback (always eligible) when no FP8
-    table exists or nothing survives. Pure
+    tiles (the 128x128 scale-grid alignment), same lookup order and M-snapping
+    rule as ``get_default_config`` (exact device, same compute capability,
+    vLLM's default rule; every default-rule tile is eligible). Pure
     function of the host int ``M`` — CUDA-graph-capturable like the bf16 path.
     """
     dev = _device_name()
     if dev is not None and os.environ.get("TND_DISABLE_TUNED_MOE", "0") != "1":
-        tuned = _filtered_tuned_configs_fp8(E, N, dev)
+        tuned = _resolve_tile_table(E, N, dev, True)
         if tuned:
             key = min(tuned.keys(), key=lambda x: abs(x - M))
             return tuned[key]
-    return _static_default_config(M, E)
+    return _default_rule_config(M, E)
+
+
+class MoeTileClass(NamedTuple):
+    """One tile config the lookup returns, and the ``M`` values to run so that
+    every Triton variant a served step can launch with it is compiled.
+
+    ``ms`` is ascending. It is empty when the caller passed ``ran_ms`` that
+    already cover every variant of this config."""
+    config: dict
+    ms: tuple
+
+
+def _int_arg_class(n: int) -> int:
+    """Triton's specialisation class of an int launch argument. ``fused_moe_kernel``
+    has no ``do_not_specialize``, so ``EM`` and ``num_valid_tokens`` each compile one
+    variant per class: ``1`` folds into the kernel as a constant, a multiple of 16
+    is assumed 16-divisible, and every other value is generic."""
+    if n == 1:
+        return 1
+    return 16 if n % 16 == 0 else 0
+
+
+def _moe_launch_variant(M: int, E: int, top_k: int, block_m: int) -> tuple:
+    """What, beyond the tile config, picks the Triton variants that ``fused_experts``
+    launches for ``M`` tokens: the aligner arm (``moe_align_block_size`` runs no
+    kernel on the naive arm, the fused kernel up to ``_align_fused_max_slots``, and
+    the four stages above it; each aligner arm compiles per ``block_m``), and the
+    specialisation class of the two int arguments that move with ``M``
+    (``num_valid_tokens = M * top_k``, and ``EM`` = that plus ``E * (block_m - 1)``)."""
+    numel = M * top_k
+    padded = numel + E * (block_m - 1)
+    if not _use_fused_aligner(numel, E):
+        arm = "stages"
+    elif _naive_block_assignment_ok(numel, top_k, block_m, E, padded):
+        arm = "naive"
+    else:
+        arm = "fused"
+    return arm, _int_arg_class(numel), _int_arg_class(padded)
+
+
+def moe_tile_classes(E: int, N: int, K: int, top_k: int, m_max: int, *,
+                     fp8: bool = False,
+                     ran_ms: Iterable[int] = ()) -> list[MoeTileClass]:
+    """The distinct tile configs ``get_default_config`` (``fp8=False``) or
+    ``get_fp8_config`` (``fp8=True``) returns for ``M`` in ``[1, m_max]``, in the
+    order of their smallest ``M``, each with the smallest ``M`` for every launch
+    variant it has (``_moe_launch_variant``). Running ``fused_experts`` once per
+    listed ``M`` compiles every MoE kernel a step of up to ``m_max`` tokens can
+    launch, so no served step compiles one.
+
+    ``ran_ms`` are token counts a load-time step already ran through the same
+    entry (the decode graph buckets). A variant one of them reaches is left out,
+    so ``ms`` holds only what is still to run. A config whose every variant ran
+    stays in the list with an empty ``ms``. A value below 1 is ignored.
+
+    It reads the lookup itself for each ``M``, so a tuned table, a same-capability
+    table and the default rule are all covered whatever their ``M`` keys are. The
+    work is one lookup per ``M`` on the host: no device read, no kernel."""
+    lookup = get_fp8_config if fp8 else get_default_config
+    configs: dict = {}
+    first_ms: dict = {}
+    for M in range(1, int(m_max) + 1):
+        cfg = lookup(M, E, N, K, top_k)
+        ckey = tuple(sorted(cfg.items()))
+        configs.setdefault(ckey, dict(cfg))
+        first_ms.setdefault(ckey, {}).setdefault(
+            _moe_launch_variant(M, E, top_k, cfg["BLOCK_SIZE_M"]), M)
+    ran = set()
+    for M in ran_ms:
+        if int(M) >= 1:
+            cfg = lookup(int(M), E, N, K, top_k)
+            ran.add((tuple(sorted(cfg.items())),
+                     _moe_launch_variant(int(M), E, top_k, cfg["BLOCK_SIZE_M"])))
+    return [
+        MoeTileClass(configs[ckey], tuple(sorted(
+            m for variant, m in variants.items() if (ckey, variant) not in ran)))
+        for ckey, variants in first_ms.items()
+    ]
 
 
 def invoke_fused_moe_kernel(

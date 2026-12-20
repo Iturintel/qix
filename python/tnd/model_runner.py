@@ -34,6 +34,7 @@ from tnd._tp_runner import (
     maybe_attach_tp_group,
     maybe_open_tp_batch_channel,
     tp_capture_barrier,
+    tp_capture_rendezvous,
 )
 
 
@@ -109,6 +110,8 @@ if TYPE_CHECKING:
     pass
 
 logger = logging.getLogger(__name__)
+
+_NO_MISSED_ROWS: frozenset = frozenset()   # `_copy_state_checkpoints`: no restore missed
 
 
 def _grammar_active(batch, sampling_params) -> bool:
@@ -540,6 +543,71 @@ def spec_slots_host(batch, num_reqs: int, slot_space: int):
     return np.where(s < 0, np.int32(slot_space), s).astype(np.int32)
 
 
+def check_in_flight_rows(rows, flat, slots, query_start_loc, num_reqs: int) -> None:
+    """Raise on the host when a step's in-flight rows would index outside the step.
+
+    An in-flight row (``row_token_in_flight``) reads its input token from the last-token
+    store at its request index (``slots``) and writes it into the step's token ids at its
+    query start (``flat``), one `index_copy_` on the device. A bad index there is a
+    device-side assert that poisons the CUDA context and kills the server, and the
+    traceback names a later CUDA call, not the copy (1x H200, Qwen3.6-35B-A3B
+    , `index_copy_: index out of bounds`). The arrays are on
+    the host already, so the check costs no device sync: a few compares over at most
+    ``num_reqs`` values. ``rows`` are the batch rows of ``flat`` and ``slots``."""
+    qsl = np.asarray(query_start_loc).reshape(-1)
+    if qsl.shape[0] < num_reqs + 1:
+        raise RuntimeError(
+            f"in-flight rows: query_start_loc has {qsl.shape[0]} entries for {num_reqs} rows")
+    qsl = qsl[:num_reqs + 1].astype(np.int64)
+    rows = np.asarray(rows, dtype=np.int64)
+    flat = np.asarray(flat, dtype=np.int64)
+    slots = np.asarray(slots, dtype=np.int64)
+    num_tokens = int(qsl[-1])
+    bad = ((flat < 0) | (flat >= num_tokens) | (qsl[rows + 1] <= qsl[rows]) | (slots < 0))
+    if bad.any():
+        raise RuntimeError(
+            f"in-flight rows {rows[bad][:8].tolist()} would index outside the step: token "
+            f"positions {flat[bad][:8].tolist()} of {num_tokens} tokens, request indices "
+            f"{slots[bad][:8].tolist()}, row lengths "
+            f"{(qsl[rows + 1] - qsl[rows])[bad][:8].tolist()} ({int(bad.sum())} of "
+            f"{rows.shape[0]} in-flight rows, {num_reqs} rows in the step)")
+
+
+def _decode_graph_miss(runner_ok, num_prefills, num_decodes, max_batch, ctx_ok, plan_eager,
+                       graphs_skipped, num_tokens, no_fi_graph, no_mla_graph, logprobs,
+                       seeded, verify, ep_convoy, use_graph, cohort_ok) -> str:
+    """The first reason a step's decode rows did not replay a captured graph.
+
+    Mirrors the ``use_graph`` conjunction in ``_forward_impl``, in its order, so a
+    mixed step's GRAPH_HITS record can say ``decode:<why>`` and not "unattributed".
+    """
+    if not runner_ok:
+        return "no_graph_runner"
+    if num_prefills != 0 or num_decodes <= 0:
+        return "no_decode_rows"
+    if num_decodes > max_batch:
+        return "past_max_batch"
+    if not ctx_ok:
+        return "plan_eager" if plan_eager else "past_context_bucket"
+    if graphs_skipped:
+        return "model_owns_graphs"
+    if num_tokens != num_decodes:
+        return "verify_rows"
+    if no_fi_graph or no_mla_graph:
+        return "no_attention_graph"
+    if logprobs:
+        return "logprobs"
+    if seeded:
+        return "seeded"
+    if verify:
+        return "spec_verify"
+    if ep_convoy:
+        return "ep_convoy"
+    if use_graph and not cohort_ok:
+        return "sampling_cohort"
+    return "replay_failed" if use_graph else "model_eager"
+
+
 def row_sampling_inputs(batch):
     """The step's per-row sampling arrays when its rows DIFFER, else None.
 
@@ -813,6 +881,261 @@ def _deferred_out(ids, sampled, spec_accept, spec_verify_mask) -> dict:
     return out
 
 
+def _verify_graph_uniform_k(batch: dict, num_reqs: int, num_tokens: int) -> int | None:
+    """Return uniform K >= 1 iff every row in ``batch`` has exact query length K + 1.
+
+    ``VerifyCUDAGraphRunner`` captures a static constant-stride ``qo_indptr`` of
+    ``[0, K+1, 2(K+1), ...]``. Checking only ``num_tokens % num_reqs == 0`` is
+    insufficient under variable per-row ``spec_k`` (e.g., ``spec_k=[1, 3]`` gives
+    ``qsl=[0, 2, 6]`` and ``6 % 2 == 0``, which would split row 1's tokens into
+    row 0's attention). Returns ``None`` whenever lengths are non-uniform, < 2,
+    or ``query_start_loc`` is missing/malformed.
+    """
+    n_reqs = int(num_reqs)
+    n_toks = int(num_tokens)
+    if n_reqs <= 0 or n_toks <= 0 or (n_toks % n_reqs) != 0:
+        return None
+    row_len = n_toks // n_reqs
+    if row_len < 2:
+        return None
+    qsl_raw = batch.get("query_start_loc")
+    if qsl_raw is None:
+        return None
+    qsl = np.asarray(qsl_raw)
+    if qsl.ndim != 1 or len(qsl) < n_reqs + 1:
+        return None
+    if int(qsl[0]) != 0 or int(qsl[n_reqs]) != n_toks:
+        return None
+    if not bool(np.all(np.diff(qsl[:n_reqs + 1]) == row_len)):
+        return None
+    return row_len - 1
+
+
+_SPEC_VERIFY_RNG_STEP = 0
+
+
+def _has_non_greedy_verify(sampling_params, rows_cpu, spec_verify_mask,
+                           num_reqs: int) -> bool:
+    """True iff any verify row in this step runs non-greedy sampling (T != 0)."""
+    if spec_verify_mask is None:
+        return False
+    if rows_cpu is not None:
+        temps = np.asarray(rows_cpu["temperature"], dtype=np.float32)
+        for i in range(num_reqs):
+            if spec_verify_mask[i] and float(temps[i]) != 0.0:
+                return True
+        return False
+    return float(getattr(sampling_params, "temperature", 0.0) or 0.0) != 0.0
+
+
+def _spec_verify_packed(batch: dict, num_reqs: int, logits, spec_verify_mask,
+                        rows_plan, sampling_params, rows_cpu, row_seeds,
+                        eos_token_ids, want_seed: bool | None = None):
+    """Run lossless GPU-or-CPU speculative verification (``verify_gpu_or_cpu``)
+    over every verify row and return ``(packed_out, spec_k_v)`` on ``logits.device``.
+
+    Module-level helper (no new runner method) so minimal runner stubs stay
+    compatible, and reads seeds strictly through ``row_seeds_tensor`` gated on
+    ``want_seed``.
+    """
+    global _SPEC_VERIFY_RNG_STEP
+    from tnd.speculative import verify_gpu_or_cpu
+
+    v_rows = [i for i in range(num_reqs) if spec_verify_mask[i]]
+    bv = len(v_rows)
+    if bv == 0:
+        return None, None
+
+    qsl_cpu = np.asarray(batch["query_start_loc"][:num_reqs + 1])
+    if rows_plan is not None:
+        row_lo, row_hi = rows_plan.verify_lo, rows_plan.verify_hi
+    else:
+        row_lo, row_hi = qsl_cpu[:-1], qsl_cpu[1:]
+        if int(logits.shape[0]) < int(qsl_cpu[-1]):
+            raise RuntimeError(
+                f"spec_verify needs every verify row; the model returned "
+                f"{int(logits.shape[0])} rows for {int(qsl_cpu[-1])} tokens"
+            )
+
+    token_ids_cpu = np.asarray(batch["token_ids"], dtype=np.int32)
+    positions_cpu = np.asarray(batch["positions"], dtype=np.int64)
+    batch_spec_k = batch.get("spec_k")
+
+    logit_offsets = np.zeros(bv, dtype=np.int32)
+    spec_k_v = np.zeros(bv, dtype=np.int32)
+    draft_lists: list[np.ndarray] = []
+    for v, i in enumerate(v_rows):
+        lo_i = int(row_lo[i])
+        hi_i = int(row_hi[i])
+        q_lo = int(qsl_cpu[i])
+        q_hi = int(qsl_cpu[i + 1])
+        k_from_span = max(0, hi_i - lo_i - 1)
+        if batch_spec_k is not None:
+            k_i = min(int(batch_spec_k[i]), k_from_span)
+        else:
+            k_i = k_from_span
+        logit_offsets[v] = lo_i
+        spec_k_v[v] = k_i
+        draft_lists.append(token_ids_cpu[q_lo + 1 : q_lo + 1 + k_i])
+
+    k_max = int(spec_k_v.max()) if bv > 0 else 0
+    draft_mat = np.zeros((bv, k_max), dtype=np.int32)
+    for v, d_row in enumerate(draft_lists):
+        if d_row.size > 0:
+            draft_mat[v, : d_row.size] = d_row
+
+    if rows_cpu is not None:
+        t_all = np.asarray(rows_cpu["temperature"], dtype=np.float32)
+        tk_all = np.asarray(rows_cpu["top_k"], dtype=np.int32)
+        tp_all = np.asarray(rows_cpu["top_p"], dtype=np.float32)
+        mp_all = np.asarray(rows_cpu["min_p"], dtype=np.float32)
+        temps_v = np.array([float(t_all[i]) for i in v_rows], dtype=np.float32)
+        top_ks_v = np.array([int(tk_all[i]) for i in v_rows], dtype=np.int32)
+        top_ps_v = np.array([float(tp_all[i]) for i in v_rows], dtype=np.float32)
+        min_ps_v = np.array([float(mp_all[i]) for i in v_rows], dtype=np.float32)
+    else:
+        temps_v = np.full(
+            bv, float(getattr(sampling_params, "temperature", 0.0) or 0.0),
+            dtype=np.float32,
+        )
+        top_ks_v = np.full(
+            bv, int(getattr(sampling_params, "top_k", -1) or -1),
+            dtype=np.int32,
+        )
+        top_ps_v = np.full(
+            bv, float(getattr(sampling_params, "top_p", 1.0) or 1.0),
+            dtype=np.float32,
+        )
+        min_ps_v = np.full(
+            bv, float(getattr(sampling_params, "min_p", 0.0) or 0.0),
+            dtype=np.float32,
+        )
+
+    batch_ign = batch.get("ignore_eos")
+    if batch_ign is not None:
+        ign_arr = np.asarray(batch_ign)
+        ignore_eos_v = np.array([int(bool(ign_arr[i])) for i in v_rows], dtype=np.int32)
+    else:
+        ign_scalar = int(bool(getattr(sampling_params, "ignore_eos", False)))
+        ignore_eos_v = np.full(bv, ign_scalar, dtype=np.int32)
+
+    if want_seed is None:
+        if row_seeds is not None:
+            want_seed = bool((np.asarray(row_seeds, dtype=np.int64) >= 0).any())
+        else:
+            row_seeds, want_seed = seed_inputs(batch, sampling_params)
+    if want_seed:
+        seeds_all, seed_mask_all = row_seeds_tensor(
+            row_seeds, sampling_params, num_reqs, torch.device("cpu"),
+        )
+    else:
+        seeds_all, seed_mask_all = None, None
+    _SPEC_VERIFY_RNG_STEP += 1
+    step_ctr = _SPEC_VERIFY_RNG_STEP
+    base_seed = int(torch.initial_seed()) & 0x7FFFFFFFFFFFFFFF
+    seeds_v = np.zeros(bv, dtype=np.int64)
+    offsets_v = np.zeros(bv, dtype=np.int64)
+    for v, i in enumerate(v_rows):
+        is_seeded = seeds_all is not None and (
+            seed_mask_all is None or bool(seed_mask_all[i])
+        )
+        if is_seeded:
+            seeds_v[v] = int(seeds_all[i].item())
+            offsets_v[v] = int(positions_cpu[int(qsl_cpu[i])])
+        else:
+            seeds_v[v] = (
+                base_seed ^ (((i + 1) * 0x9E3779B97F4A7C15) & 0x7FFFFFFFFFFFFFFF)
+            )
+            offsets_v[v] = step_ctr
+
+    eos_list = list(eos_token_ids) if eos_token_ids else []
+    packed_out = verify_gpu_or_cpu(
+        logits,
+        logit_offsets,
+        draft_mat,
+        spec_k_v,
+        temperatures=temps_v,
+        top_ks=top_ks_v,
+        top_ps=top_ps_v,
+        min_ps=min_ps_v,
+        seeds=seeds_v,
+        offsets=offsets_v,
+        ignore_eos=ignore_eos_v,
+        eos_ids=eos_list,
+        return_packed=True,
+    )
+    return packed_out, spec_k_v
+
+
+def _spec_verify_packed_outputs(
+    ids, sampled, verify_mask, packed_out, spec_k_v,
+    *, num_spec_tokens: int | None = None,
+) -> dict:
+    """Single packed D2H copy for ``spec_verify`` results plus compatible
+    ``per_position_argmax`` and ``spec_emitted``/``accepted_counts`` fields.
+
+    When ``num_spec_tokens`` exceeds step-local ``k_max`` (e.g. variable
+    ``spec_k`` under ``NgramSuffixProposer`` / ``SpecBudgetGovernor``),
+    ``spec_emitted`` is right-padded with ``-1`` to width
+    ``max(k_max, num_spec_tokens) + 1`` so callers such as
+    ``worker.py._verify_inputs -> drafts_from_accept(..., self._num_spec_tokens)``
+    always receive ``K + 1`` columns.
+    """
+    from tnd.speculative import (
+        SPEC_VERIFY_COL_ACCEPTED,
+        SPEC_VERIFY_COL_TOKENS_START,
+        effective_argmax_from_verify,
+    )
+
+    (req_ids, req_indices), (next_tokens, finished) = ids, sampled
+    n = int(next_tokens.shape[0])
+    bv, pcols = int(packed_out.shape[0]), int(packed_out.shape[1])
+    tok_width = pcols - 2  # k_max + 1
+    target_width = max(tok_width, int(num_spec_tokens or 0) + 1)
+    rows = np.flatnonzero(np.asarray(verify_mask, dtype=bool)[:n])
+    if bv != rows.size:
+        raise RuntimeError(
+            f"spec_verify returned {bv} rows; the step has {rows.size} verify rows"
+        )
+    flat = torch.cat([
+        next_tokens.reshape(-1).to(torch.int32),
+        finished.reshape(-1).to(torch.int32),
+        packed_out.reshape(-1).to(torch.int32),
+    ]).cpu().numpy()
+    plain_toks = flat[:n]
+    plain_fin = flat[n : 2 * n]
+    packed_v = flat[2 * n :].reshape(bv, pcols)
+    acc_v = packed_v[:, SPEC_VERIFY_COL_ACCEPTED]
+    emitted_v = packed_v[:, SPEC_VERIFY_COL_TOKENS_START : SPEC_VERIFY_COL_TOKENS_START + tok_width]
+    if target_width > tok_width:
+        emitted_v_padded = np.full((bv, target_width), -1, dtype=np.int32)
+        emitted_v_padded[:, :tok_width] = emitted_v
+    else:
+        emitted_v_padded = emitted_v
+    hit_eos_v = packed_v[:, -1].astype(bool)
+
+    out = {
+        "req_ids": np.asarray(req_ids).astype(np.uint64),
+        "req_indices": np.asarray(req_indices).astype(np.int32),
+    }
+    batch_fields = accept_in_batch_order(plain_toks, plain_fin, rows, acc_v, emitted_v_padded)
+    batch_fields["finished"][rows] = hit_eos_v
+    out.update(batch_fields)
+    out["spec_hit_eos"] = hit_eos_v.copy()
+    out["spec_verify_packed"] = packed_v.copy()
+
+    em_lists = [
+        [int(emitted_v[v, j]) for j in range(int(acc_v[v]))]
+        for v in range(bv)
+    ]
+    eff_ppa = effective_argmax_from_verify(em_lists, acc_v, spec_k_v)
+    it = iter(eff_ppa)
+    out["per_position_argmax"] = [
+        next(it) if verify_mask[i] else None for i in range(n)
+    ]
+    return out
+
+
 def _per_position_argmax(batch: dict, num_reqs: int, logits, spec_verify_mask,
                          rows_plan=None):
     """#7 S4: the target model's argmax at every position of each verify row,
@@ -880,13 +1203,18 @@ def standard_flashinfer_active(model, kv_cache, *, max_seq_len: int, fi_min_seq_
     share its workspace.
 
     Otherwise: a runner is attached and the context is past the FlashInfer floor, or the KV is
-    fp8 and an FI graph bank exists (design §2.6).
+    fp8 and an FI graph bank exists (design §2.6), or `paged_attention_v1` does not fit this
+    GPU's shared memory at the engine's block-table width (``kv_cache._v1_decode_fits`` False,
+    set by `BaseModelRunner._build_kv_cache`; ARCH-1). The fp8 floor
+    (`TND_FP8_FI_MIN_SEQ_LEN`) only picks the faster kernel when both can run; when v1 cannot,
+    FlashInfer must serve every step.
     """
     if getattr(model, "plans_own_attention", False):
         return False
     return (
         kv_cache._flashinfer_runner is not None
-        and (max_seq_len > fi_min_seq_len or (is_fp8_kv and fi_graph_available))
+        and (max_seq_len > fi_min_seq_len or (is_fp8_kv and fi_graph_available)
+             or not getattr(kv_cache, "_v1_decode_fits", True))
     )
 
 
@@ -1553,7 +1881,11 @@ class GenerationModelRunner(BaseModelRunner):
                 )
             elif fi_pf is not None:
                 try:
-                    from tnd.prefill_cuda_graph import PrefillCUDAGraphRunner
+                    from tnd.prefill_cuda_graph import PrefillCUDAGraphRunner, PROMPT_GRAPH_ROWS
+                    # Plan W2.5: the token buckets come from the step's prompt-token budget, the
+                    # row count from the engine's prompt-row cap (`max_prefill_seqs`, published
+                    # by `tnd.serve`), else PROMPT_GRAPH_ROWS.
+                    _pf_rows = int(os.environ.get("TND_MAX_PREFILL_SEQS", "0") or 0)
                     self._prefill_graph_runner = PrefillCUDAGraphRunner(
                         model=self.model,
                         kv_cache=self.kv_cache,
@@ -1564,6 +1896,8 @@ class GenerationModelRunner(BaseModelRunner):
                             else self.config.vocab_size
                         ),
                         device=self.device,
+                        top_tokens=self._probe_rows(),
+                        max_rows=_pf_rows if _pf_rows > 0 else PROMPT_GRAPH_ROWS,
                         flashinfer_prefill_template=fi_pf,
                         eos_token_ids=self.eos_token_ids,
                         # OWN pool — must NOT share the decode graph's.
@@ -1617,6 +1951,12 @@ class GenerationModelRunner(BaseModelRunner):
         # meet its peers must not serve.
         _ep_warmup_barrier(
             self, _EP_BARRIER_DECODE_WARMUP if _warm else _EP_BARRIER_NO_WARMUP)
+        # EVERY TP RANK MEETS BEFORE THE FIRST CAPTURE, for the same reason: the
+        # ranks finish loading minutes apart, and the per-bucket capture barrier
+        # waits only 30 s (`tp_capture_rendezvous`). Outside the try, like the EP
+        # barrier: a rank that cannot meet its peers must not serve.
+        if _warm:
+            tp_capture_rendezvous(self)
         self._decode_graphs_skipped = False
         if _warm:
             # THE GRAPH PLANNER is made before the captures (not started), so the
@@ -1685,7 +2025,7 @@ class GenerationModelRunner(BaseModelRunner):
                 # EP/TP collective: ranks would price buckets differently, split
                 # differently, and stop meeting in the collective.
                 if not probe and not self._graph_runner._collective_forward:
-                    self._graph_runner.measure_replay_costs()
+                    self._graph_runner.measure_replay_costs(self._replay_cost_key_inputs())
                 # THE GRAPH PLANNER (csrc/core/graph_planner.h): every
                 # family registers its recordings and load-time prices; from
                 # here on the C++ planner chooses each step's replays and the
@@ -1815,7 +2155,9 @@ class GenerationModelRunner(BaseModelRunner):
         ``unbind_kv_cache`` when it binds arenas to the cache on its first
         forward (DeepSeek-V4, V4.1)."""
         from tnd import memory_probe as mp
-        from tnd.config import compute_auto_num_gpu_blocks, default_gpu_memory_utilization
+        from tnd.config import (compute_auto_num_gpu_blocks, default_gpu_memory_utilization,
+                                first_map_keeps_captures, start_pool_utilization)
+        from tnd.kv_growth import first_map_blocks, kv_growth_keeps_util_share
         t0 = time.perf_counter()
         dev = torch.device(self.device)
         bs = int(self._kvb.block_size)
@@ -1982,10 +2324,18 @@ class GenerationModelRunner(BaseModelRunner):
         free, total = torch.cuda.mem_get_info(dev)
         util = self.gpu_memory_utilization
         util = default_gpu_memory_utilization(total) if util is None else util
+        keep_share, _ = kv_growth_keeps_util_share(
+            types.SimpleNamespace(gpu_memory_utilization=self.gpu_memory_utilization))
+        # A model with per-request state outside the KV blocks (`allocate_request_state`)
+        # has that state in `used_bytes`, which the default util never priced: price the
+        # start pool from free memory when `Grower` ignores util anyway.
+        pool_util = start_pool_utilization(
+            util, holds_request_state=callable(getattr(self.model, "allocate_request_state", None)),
+            keeps_util_share=keep_share)
         n = compute_auto_num_gpu_blocks(
             self._kvb.sizing_config, block_size=bs, dtype=self._kvb.size_dtype,
             free_bytes=free, total_bytes=total, used_bytes=total - free,
-            gpu_memory_utilization=util, max_batch_size=self.max_batch_size,
+            gpu_memory_utilization=pool_util, max_batch_size=self.max_batch_size,
             max_blocks_per_seq=self.max_blocks_per_seq,
             max_num_batched_tokens=self.max_num_batched_tokens,
             per_block_bytes=self._kvb.arena_bytes_per_block,
@@ -2018,31 +2368,49 @@ class GenerationModelRunner(BaseModelRunner):
         # The capacity: every block the GPU could hold if nothing but the setup
         # needed memory. Address space only; the first map (`first_map_blocks`) is
         # mapped now, `Grower.settle` maps the rest after the last capture.
-        from tnd.kv_growth import first_map_blocks, kv_growth_keeps_util_share
-        keep_share, _ = kv_growth_keeps_util_share(
-            types.SimpleNamespace(gpu_memory_utilization=self.gpu_memory_utilization))
-        first = first_map_blocks(n, setup, self._kv_pool_bytes(1), keep_share)
+        first = first_map_blocks(n, setup, self._kv_pool_bytes(1),
+                                 first_map_keeps_captures(util, pool_util, keep_share))
         space = self._kv_space(n, (free - setup) // self._kv_pool_bytes(1), first=first)
         if space is not None and first < n:
             logger.info("KV pool: %d of the %d blocks the probe priced mapped before the graph "
-                        "captures; the GPU share outside util %.2f is kept, so the captures' "
-                        "price (%.2f GiB) stays free until the pool settles after them",
+                        "captures; the GPU share outside util %.2f is kept or the pool was priced "
+                        "from free memory, so the captures' price (%.2f GiB) stays free "
+                        "until the pool settles after them",
                         first, n, util, setup / mp.GIB)
             n = first
         self.num_gpu_blocks = n
-        self._build_kv_cache(space.capacity if space is not None else n, space=space)
-        # State a model builds per pool on its first forward (gpt-oss: the sink
-        # runners) is built here, before KV growth reads free memory. A model that
-        # captures graphs builds it during capture; one that captures none built
-        # it on the first request, inside the one-step margin
-        # (`TndGptOssForCausalLM.prepare_kv_cache`).
-        prepare = getattr(self.model, "prepare_kv_cache", None)
-        if prepare is not None:
-            before = torch.cuda.mem_get_info(dev)[0]
-            prepare(self.kv_cache)
-            logger.info("KV pool: %s prepared its per-pool state on the serving pool: %.2f GiB",
-                        type(self.model).__name__,
-                        (before - torch.cuda.mem_get_info(dev)[0]) / mp.GIB)
+        try:
+            self._build_kv_cache(space.capacity if space is not None else n, space=space)
+            # State a model builds per pool on its first forward (gpt-oss: the sink
+            # runners; DeepSeek-V4.1: V41PagedRunner's arenas) is built here, before
+            # KV growth reads free memory and before host-tier attachment queries
+            # `host_tier_spec`. A model that captures graphs builds it during capture;
+            # one that captures none (e.g. window_planes > 0 or --no-cuda-graph) would
+            # otherwise leave arenas unbound until the first request, crashing host-tier
+            # startup or allocating inside the one-step margin
+            # (`TndGptOssForCausalLM.prepare_kv_cache`, `V41ServeModel.prepare_kv_cache`).
+            prepare = getattr(self.model, "prepare_kv_cache", None)
+            if callable(prepare):
+                before = torch.cuda.mem_get_info(dev)[0]
+                prepare(self.kv_cache)
+                logger.info("KV pool: %s prepared its per-pool state on the serving pool: %.2f GiB",
+                            type(self.model).__name__,
+                            (before - torch.cuda.mem_get_info(dev)[0]) / mp.GIB)
+        except torch.cuda.OutOfMemoryError as e:
+            # `compute_auto_num_gpu_blocks` raises a starved pool to its floor and lets the
+            # engine try. When the whole card cannot hold even that next to the measured
+            # reserves, the try ends here: Qwen3-14B (27.51 GB) on one 32 GB RTX 5090,
+            # 2026-12-17, the 512-block floor left no room for FlashInfer's 384 MB
+            # workspaces. Stop with the numbers, not an allocator traceback.
+            self._release_kv()
+            from tnd.config import KVPoolStarved
+            raise KVPoolStarved(
+                f"the model does not fit this GPU with a usable KV pool: {n} blocks of "
+                f"{self._kv_pool_bytes(1) * 1024 / mp.GIB:.2f} MiB ({n * int(self._kvb.block_size)} "
+                f"tokens) plus the measured reserves ({(setup + prefill) / mp.GIB:.2f} GiB) "
+                f"do not fit in {free / mp.GIB:.2f} GiB free after the weights "
+                f"({total / mp.GIB:.2f} GiB card). Use more GPUs (tensor parallelism), a "
+                f"GPU with more memory, or a smaller model. ({e})") from None
         if space is not None:
             from tnd.kv_growth import Grower, device_memory
             logger.info("KV pool: %d blocks mapped of %d reserved (the allocation line above "
@@ -2054,6 +2422,34 @@ class GenerationModelRunner(BaseModelRunner):
                 step_rows=self._step_rows(rows))
         self._kv_probe_pending = False
         log_gpu_memory("after kv (measured)", self.device)
+
+    def _replay_cost_key_inputs(self) -> dict | None:
+        """What the decode graphs' replay prices depend on beyond the graph runner's own sizes
+        (`CUDAGraphRunner.replay_cost_key`): the checkpoint (`startup_cache.model_identity`),
+        the dtype, the KV layout and the parallel layout. None when a fact cannot be read:
+        the prices are then measured and not cached."""
+        from tnd import startup_cache as sc
+        from tnd.config import ep_world_size, tp_world_size
+        try:
+            args = getattr(self, "_load_args", None) or {}
+            spec = getattr(self, "kv_spec", None)
+            bs = int(self._kvb.block_size)
+            return {
+                "checkpoint": sc.model_identity(args.get("model_name_or_path"),
+                                                args.get("revision")),
+                "quantization": args.get("quantization"),
+                "dtype": str(getattr(self, "dtype", None)),
+                "block_size": bs,
+                "kv_bytes_per_block": self._kv_pool_bytes(1),
+                "kv_spec": spec.summary(bs) if spec is not None else None,
+                "lanes": [[d.lane, d.format]
+                          for d in (getattr(self, "kv_lane_decisions", None) or [])],
+                "parallel": [ep_world_size(), tp_world_size()],
+            }
+        except Exception as e:  # noqa: BLE001 -- no key: measure, keep nothing
+            logger.warning("startup cache: decode_graph_replay_costs: no key (%s: %s); measuring",
+                           type(e).__name__, e)
+            return None
 
     def _probe_cache(self, rows: int, vocab: int, ctx_ok: bool) -> tuple:
         """``(key, path, value)`` of this start's memory-probe entry in the startup cache
@@ -2246,6 +2642,9 @@ class GenerationModelRunner(BaseModelRunner):
         # The variants no load-time step reaches, on this rank alone (no exchange), on every
         # path: a served step that compiles stalls its EP group, and on one GPU its batch.
         self._warm_kernel_variants()
+        # The MoE tile classes a served step can reach (plan W6.4). Called through the class,
+        # as `_serves_pairs` is, so a runner stub that drives this method needs no copy of it.
+        GenerationModelRunner._warm_moe_tiles(self)
         if keep_util_share and self._ep_warm_wanted():
             # Under EP the grower keeps the util share, so `_measure_serve_step` (which
             # warms the serving kernels on one GPU) does not run. The warm part runs here
@@ -2260,8 +2659,14 @@ class GenerationModelRunner(BaseModelRunner):
             # After the serving-step measure: it sets the grower's keep, and the probe-cache
             # settle adds the bytes a start from the cache has not used yet on top of it.
             self._settle_probe_cache()
-            self._kv_grower.attach(grow, cap, keep_util_share=keep_util_share, why=why,
-                                   budget=budget)
+            # A hybrid linear-attention model (`needs_slot_owner_table`) keeps its full prompt
+            # chunk where the start-up price table has no price for it: its 8,192-row chunk
+            # was 10-14 % cheaper per prompt token than 4,096 (1x H200, Qwen3.6, run
+            #), and a missing price halved it. Every other
+            # model keeps the half-budget floor measured on DeepSeek-V4-Flash.
+            self._kv_grower.attach(
+                grow, cap, keep_util_share=keep_util_share, why=why, budget=budget,
+                no_price_floor="top" if self.needs_slot_owner_table() else "half")
             if not keep_util_share:
                 log_gpu_memory("after kv growth", self.device)
 
@@ -2513,6 +2918,113 @@ class GenerationModelRunner(BaseModelRunner):
                            "a variant no load-time step reached", type(e).__name__, e)
             return
         logger.info("%s", line)
+
+    def _moe_warm_m_max(self) -> int:
+        """The most tokens one step can carry through a MoE layer: the step token cap, else
+        the grower's most rows per step, else the probe's prompt rows plus the decode rows
+        (`_step_rows`). The same bound `_measure_serve_step` uses; no new constant."""
+        cap = int(self.max_num_batched_tokens or 0)
+        if cap:
+            return cap
+        rows = int(getattr(getattr(self, "_kv_grower", None), "step_rows", 0) or 0)
+        if rows:
+            return rows
+        return self._step_rows(int(getattr(getattr(self, "memory_probe", None), "rows", 0) or 0))
+
+    @staticmethod
+    def _moe_tile_warm_refusal(layer) -> str | None:
+        """Why ``fused_experts`` is not this MoE layer's entry, or None when it is. The warm
+        runs ``fused_experts``; a layer on another entry has its own warm or none."""
+        if not getattr(layer, "_use_fused", False):
+            return "the layer runs the per-expert loop (TND_DISABLE_FUSED_MOE), not fused_experts"
+        if getattr(layer, "_ep_dispatcher", None) is not None or getattr(layer, "ep_world", 1) > 1:
+            return ("expert parallelism runs fused_experts_slots behind an exchange "
+                    "(the EP serve warm covers those steps)")
+        if getattr(layer, "_int4_resident", False):
+            return "packed-int4 experts run fused_experts_w4a16"
+        return None
+
+    def _warm_moe_tiles(self) -> None:
+        """Run ``fused_experts`` once for every tile config and Triton variant the lookup can
+        pick for 1 .. the step's token cap, before the server is ready, so no served step
+        compiles a MoE kernel (plan W6.4).
+
+        1x B200, Qwen3-30B-A3B bf16 (E=128, N=768): the load captured decode buckets up to
+        128 and ran the probe step at the prompt budget. `_default_rule_config` has six tile
+        classes below 8,192 tokens, so a served prompt step of M = 300 compiled a class that
+        no load-time step ran. A tuned table (H100, borrowed by H200) has the same gap at
+        its own M keys. `tnd.kernels.fused_moe_triton.moe_tile_classes` lists the configs the
+        lookup returns, with the smallest M for each launch variant (the aligner arm and
+        Triton's specialisation of `EM` and `num_valid_tokens`).
+
+        The layer is a `DeepseekMoE` (Qwen3-MoE, Qwen3.x-MoE, DeepSeek-V2/V3): its real
+        `w1`/`w2` (and FP8 scales), so the strides and dtypes are the served ones, with zero
+        activations and routing that spreads over the experts. The decode graph buckets
+        already ran their variants, so those are left out. Rank-local, no exchange. The tensor
+        parallel layer runs the same entry on its own shard. A layer on another entry
+        (expert parallelism, packed int4, the per-expert loop) is skipped and the log says
+        why. A CPU device and a model with no such layer do nothing. A failure is logged and
+        the start goes on: the class then compiles when served.
+
+        Triton keeps each compiled kernel on disk, so the first start on a node pays each
+        compile once and a later start loads them. The log line measures that time."""
+        if torch.device(self.device).type != "cuda" or not isinstance(self.model, torch.nn.Module):
+            return
+        moe_cls = getattr(sys.modules.get("tnd.models.deepseek"), "DeepseekMoE", None)
+        layers = [m for m in self.model.modules() if moe_cls and isinstance(m, moe_cls)]
+        if not layers:
+            return
+        try:
+            self._run_moe_tile_warm(layers)
+        except Exception as e:  # noqa: BLE001 -- the class then compiles when served
+            logger.warning("moe tile warm-up: stopped (%s: %s); a served step may compile a "
+                           "tile class no load-time step reached", type(e).__name__, e)
+
+    def _run_moe_tile_warm(self, layers) -> None:
+        """The body of `_warm_moe_tiles`: group the layers by expert shape (one layer each
+        stands for the group), plan the tile classes and run them."""
+        from tnd.kernels.fused_moe_triton import fused_experts, moe_tile_classes
+        dev = torch.device(self.device)
+        refusals: dict = {}
+        groups: dict = {}
+        for layer in layers:
+            why = self._moe_tile_warm_refusal(layer)
+            if why is not None:
+                refusals[why] = refusals.get(why, 0) + 1
+                continue
+            # What the first CUDA forward does, outside inference mode as it does: stack the
+            # experts, and move FP8 stacks that a post-load `model.to` left behind.
+            layer._ensure_stacked()
+            layer._fp8_device_sync(torch.empty(0, device=dev))
+            key = (tuple(layer.w1.shape), tuple(layer.w1.stride()), layer.w1.dtype,
+                   bool(layer._fp8_resident), int(layer.top_k))
+            groups.setdefault(key, layer)
+        for why, n in refusals.items():
+            logger.info("moe tile warm-up: skipped %d layer(s): %s", n, why)
+        ran = tuple(getattr(getattr(self, "_graph_runner", None), "captured_buckets", ()) or ())
+        m_max = self._moe_warm_m_max()
+        with torch.inference_mode():
+            for (w1_shape, _strides, _w1_dtype, fp8, top_k), layer in groups.items():
+                t0 = time.perf_counter()
+                E, two_I, K = w1_shape
+                dtype = layer.gate.weight.dtype
+                if dtype not in (torch.float16, torch.bfloat16):
+                    dtype = self.dtype
+                classes = moe_tile_classes(E, two_I // 2, K, top_k, m_max, fp8=fp8, ran_ms=ran)
+                run = sorted({m for c in classes for m in c.ms})
+                for m in run:
+                    x = torch.zeros(m, K, dtype=dtype, device=dev)
+                    ids = (torch.arange(m * top_k, device=dev, dtype=torch.int32)
+                           % E).view(m, top_k)
+                    w = torch.full((m, top_k), 1.0 / top_k, dtype=dtype, device=dev)
+                    fused_experts(x, layer.w1, layer.w2, w, ids, scales=layer._fp8_scales())
+                torch.cuda.synchronize(dev)
+                logger.info(
+                    "moe tile warm-up: %d configs, M = %s, %.0f ms (E=%d, I=%d, K=%d, %s%s; "
+                    "step cap %d tokens; decode graph buckets %s already ran)",
+                    sum(1 for c in classes if c.ms), run, (time.perf_counter() - t0) * 1e3,
+                    E, two_I // 2, K, str(dtype).replace("torch.", ""),
+                    " fp8 weights" if fp8 else "", m_max, list(ran))
 
     def _warm_serve_steps_ep(self) -> None:
         """Run, once and in lockstep on every EP rank, the steps a served step can take, on
@@ -2900,7 +3412,7 @@ class GenerationModelRunner(BaseModelRunner):
         else:
             self._build_kv_cache(n)
         prepare = getattr(self.model, "prepare_kv_cache", None)
-        if prepare is not None:
+        if callable(prepare):
             prepare(self.kv_cache)
         self._register_kv_for_rdma()
         if getattr(self, "_sleep_graphs", False):
@@ -2924,13 +3436,25 @@ class GenerationModelRunner(BaseModelRunner):
         (`tnd.kv_host_tier.host_plane_slots`); None = this runner's rows
         (``max_batch_size``). ``tail_blocks``: the engine's tail planes per
         request; None = the C++ serve loop's value
-        (`tnd.kv_host_tier.plane_tail_blocks`). Returns the tier or
+        (`tnd.kv_host_tier.plane_tail_blocks`). Both are for DeepSeek-V4's window planes.
+        A model that keeps state checkpoint planes (``model.host_tier_tensors()``,
+        Qwen3.5/3.6) gets a planes space sized by `tnd.kv_host_tier.host_state_plane_slots`
+        instead, and `_step_copies` runs its copies. Returns the tier or
         None. Call after the pool exists and before the first step; give the
         engine the tier's slot count with `tnd.kv_host_tier.enable_on_engine`."""
-        from tnd.kv_host_tier import build_host_tier
+        from tnd.kv_host_tier import build_host_tier, host_tier_spec_for
         if self.kv_host_tier is not None:
             self.kv_host_tier.close()
             self.kv_host_tier = None
+        if gib != 0 and self.kv_cache is not None:
+            prepare = getattr(self.model, "prepare_kv_cache", None)
+            if callable(prepare):
+                try:
+                    host_tier_spec_for(self.kv_cache, self.model)
+                except RuntimeError:
+                    prepare(self.kv_cache)
+                except (NotImplementedError, ValueError):
+                    pass
         cap = max_copy_per_step   # None: staging sized from the pool (stage_rows)
         if plane_conversations is None and getattr(self, "max_batch_size", None):
             plane_conversations = int(self.max_batch_size)
@@ -3477,6 +4001,7 @@ class GenerationModelRunner(BaseModelRunner):
                 slots = np.asarray(batch["req_indices"])[:num_reqs][rows]
                 # an in-flight row is a one-token row: its flat token index is its query start
                 flat = parts[5][rows]
+                check_in_flight_rows(rows, flat, slots, parts[5], num_reqs)
                 store = self._ensure_last_token_store(int(slots.max()))
                 parts += [flat, slots]
         # Each part starts on a 512-byte boundary, as a tensor of its own from the caching
@@ -3521,6 +4046,7 @@ class GenerationModelRunner(BaseModelRunner):
         # flags any row with nothing to copy from the host). Its flat index is
         # the row's query start.
         flat = np.asarray(batch["query_start_loc"])[rows].astype(np.int64)
+        check_in_flight_rows(rows, flat, slots, batch["query_start_loc"], num_reqs)
         store = self._ensure_last_token_store(int(slots.max()))
         return (
             torch.from_numpy(flat).to(self.device, non_blocking=True),
@@ -3623,8 +4149,7 @@ class GenerationModelRunner(BaseModelRunner):
                 self._kv_grower.tick()
             if _tm is not None:
                 _tm.append(("grow", time.perf_counter()))
-            if self.kv_host_tier is not None:
-                self.kv_host_tier.run_step(batch)
+            _missed = self._step_copies(batch)      # the "tier" section: the host tier, then the checkpoints
             if _tm is not None:
                 _tm.append(("tier", time.perf_counter()))
             self._release_for_prompt_step(batch)
@@ -3687,6 +4212,8 @@ class GenerationModelRunner(BaseModelRunner):
                 _sp.cut("launch_sample" if _sp.cuts else "launch_graph")
             if self._step_plan is not None:
                 self._step_plan.drop_marks()    # parts the plan timed that did not run
+            if _missed:
+                out = self._drop_missed_rows(out, _missed)
             req_ids = np.asarray(out["req_ids"]).astype(np.uint64).copy()
             req_idx = np.asarray(out["req_indices"]).astype(np.int64).copy()
             n = int(req_ids.shape[0])
@@ -3813,6 +4340,11 @@ class GenerationModelRunner(BaseModelRunner):
         }
         if accept is not None:
             out.update(self._accept_from_host(slot, accept, out))
+        if _prof:
+            # `ev.synchronize()` above ran with the GIL released. The C++ bridge
+            # (forward_bridge.cpp, GilHoldMark) takes this out of `gil_hold_collect`;
+            # the wait itself is `bridge_collect`.
+            out["gil_released_ms"] = (_done - _tt0) * 1e3
         return out
 
     def _copy_accept_to_host(self, out: dict, slot: int):
@@ -4039,6 +4571,13 @@ class GenerationModelRunner(BaseModelRunner):
                 and (bool(getattr(self.model, "spec_slots_available", False))
                      or bool(getattr(self.model, "keeps_request_state", False))))
 
+    def needs_slot_owner_table(self) -> bool:
+        """True when the model takes the engine's slot owner table in
+        `bind_request_slots` (``takes_slot_owner``; the hybrid linear-attention
+        model). The engine must then build it: `EngineCore.set_slot_owner_table(True)`
+        / `_tnd_server.Server.set_slot_owner_table(True)`, with request slots on."""
+        return self.needs_request_slots() and bool(getattr(self.model, "takes_slot_owner", False))
+
     def _serves_pairs(self) -> bool:
         """True when every decode row this server runs is two positions: an MTP pair, or a
         row without a draft padded to two (DeepSeek-V4 MTP with no collective in the
@@ -4193,8 +4732,8 @@ class GenerationModelRunner(BaseModelRunner):
         wait inside the step included, the cost a served step pays (a V4 step waits on the
         device inside its launch, so no timing of it is GPU-bound; 1x B200: 220-900 ms of
         enqueue against 32-72 ms of device time with `gpu_ms`'s pre-roll). One startup-cache
-        entry per bucket (`tnd.startup_cache.measured`, written only when the CPU quota did not
-        throttle the process meanwhile): a start with the same GPU model, software, flags and
+        entry per bucket (`tnd.startup_cache.measured`, written when no unexplained CPU
+        throttling hit it; a fixed quota is part of the key): a start with the same GPU model, software, flags and
         sizes reads it and runs nothing. The walk runs only when a bucket has no entry, before
         the cache's watch opens.
 
@@ -4525,6 +5064,10 @@ class GenerationModelRunner(BaseModelRunner):
                     walked[0], "MTP pairs, two positions each" if pairs else "one token each")
         for line in table.lines():
             logger.info("mixed route price: %s", line)
+        # The KV growth's floor rung comes from this table (`kv_growth.priced_floor_rows`).
+        grower = getattr(self, "_kv_grower", None)
+        if grower is not None:
+            grower.set_step_price(mr.prompt_step_ms(table))
         if skipped:
             logger.warning("mixed route price: %d shapes did not fit in free memory beside the "
                            "pool and have no price (the static rule decides them): %s",
@@ -4686,14 +5229,16 @@ class GenerationModelRunner(BaseModelRunner):
                 self._kv_grower.tick()
             # Host tier (plan-2026-11-16 B3): spill the blocks this step hands to
             # new owners, then restore host hits, before any KV write or read of
-            # the step and outside every captured graph. GPU events only.
-            if self.kv_host_tier is not None:
-                self.kv_host_tier.run_step(batch)
+            # the step and outside every captured graph. GPU events only. The
+            # state checkpoint copies follow it (`_step_copies`).
+            _missed = self._step_copies(batch)
             self._release_for_prompt_step(batch)
             # L1-C dispatch: MIXED batches with overlap_mode enabled take the
             # dual-stream split path (`_forward_routed`: `_verify_rows_allow_split`,
             # then `_mixed_route`).
             out = self._forward_routed(batch, sampling_params, output_token_ids)
+            if _missed:
+                out = self._drop_missed_rows(out, _missed)
             self._note_prompt_cache(batch)      # `_release_for_prompt_step`
             chk = getattr(self.model, "check_deferred", None)
             if chk is not None:
@@ -4735,6 +5280,25 @@ class GenerationModelRunner(BaseModelRunner):
     # L1-C dual-stream overlap — MIXED-batch split (see __init__ for the
     # design rationale and safety gates).
     # -----------------------------------------------------------------
+
+    def _sample_pf_graph_logits(self, logits, prefill_sub: dict, sampling_params):
+        """Draw the prompt row's token from the logits its graph replay left behind.
+
+        The captured forward is the same one a greedy row replays. Only the draw
+        differs: it runs here, outside the graph, on the same `Sampler` call the
+        eager path makes, so a sampling request gets the same distribution with or
+        without the graph. Returns ``(token int32[1], finished bool[1])``.
+        """
+        rows_cpu = row_sampling_inputs(prefill_sub)
+        if rows_cpu is not None:
+            rows_t = RowSampling.from_host(rows_cpu, logits.size(0), logits.device)
+            tok, fin = self.sampler.sample_rows(logits, rows_t, None)
+        else:
+            tok, fin = self.sampler.sample(logits, sampling_params, None)
+        if self.eos_token_ids and not getattr(sampling_params, "ignore_eos", False):
+            for eid in self.eos_token_ids:
+                fin |= tok == eid
+        return tok.to(torch.int32), fin
 
     def _batch_slice_decode_only(self, batch: dict) -> dict:
         """Slice the batch dict to decode rows only [0:num_decodes).
@@ -4916,36 +5480,53 @@ class GenerationModelRunner(BaseModelRunner):
         # _forward_impl (~3-5 ms CPU enqueue — no GPU overlap, the MVP fallback).
         pf_runner = self._prefill_graph_runner
         pf_n = int(prefill_sub["num_reqs"])
-        pf_seq_len = int(np.asarray(prefill_sub["seq_lens"])[0]) if pf_n == 1 else 0
-        # Query-token count for the single prefill row. For a FRESH full
-        # prefill this equals pf_seq_len (the row's full context). With a
-        # cached prefix (prefix caching / LPM scheduling, both default-ON),
-        # only the uncached query SUFFIX is fed: pf_query_tokens < pf_seq_len.
-        # ``num_tokens`` is the flat query-buffer length for this sub-batch
-        # (== len(token_ids) == query_start_loc[1] for a single row).
-        pf_query_tokens = int(prefill_sub["num_tokens"]) if pf_n == 1 else 0
-        # Greedy detection: matches the forward-and-sample gates in
-        # _forward_impl. ``temperature == 0.0`` is the most common path.
-        is_greedy = float(getattr(sampling_params, "temperature", 0.0)) == 0.0
-        # A mixed step's sampling_params is row 0's; the prefill row may want
-        # different settings, and the captured prefill graph is greedy-only.
-        if row_sampling_inputs(batch) is not None:
-            is_greedy = False
-        use_pf_graph = (
-            pf_runner is not None
-            and pf_n == 1
-            and is_greedy
-            and pf_seq_len > 0
-            # The captured graph is hardwired for a fresh FULL prefill: it
-            # writes token_ids[:seq_len], sets FlashInfer seq_lens/qo_indptr to
-            # the full bucket, and samples at seq_len-1 — i.e. it assumes
-            # query_tokens == context_len. A cached-prefix row (query < context)
-            # would copy a short query buffer into a seq_len-sized dest and
-            # crash. Gate those out to the eager fallback, which handles cached
-            # prefixes correctly via block_table/seq_lens.
-            and pf_query_tokens == pf_seq_len
-            and pf_seq_len <= (pf_runner.buckets[-1] if pf_runner.buckets else 0)
-        )
+        # The prompt graph takes up to `max_rows` prompt rows of up to its top bucket's tokens in
+        # all, and each row may start past position 0: a later chunk of a long prompt, or a
+        # prompt after a prefix-cache hit (plan W2.5). Each row's context length is a
+        # replay input, so neither shape needs an eager step any more.
+        pf_query_tokens = int(prefill_sub["num_tokens"])
+        # The prefill rows' own sampling settings decide how their tokens are drawn. Greedy
+        # rows take the argmax inside the captured graph. Sampling rows (top_k/top_p/temperature)
+        # replay the same forward and draw their tokens outside the graph, from the logits the
+        # graph leaves in a static buffer.
+        pf_rows = row_sampling_inputs(prefill_sub) if pf_n >= 1 else None
+        if pf_rows is not None:
+            pf_greedy, pf_cohort = mixed_graph_cohort(pf_rows, pf_n)
+        else:
+            pf_greedy, pf_cohort = decode_graph_cohort(sampling_params, prefill_oti)
+        pf_sampled = False
+        # Why the prompt half has no graph, or None when it has one. The mixed
+        # GRAPH_HITS record below prints it as `prefill:<why>`.
+        pf_why = None
+        if pf_runner is None:
+            pf_why = "no_runner"
+        elif (pf_why := pf_runner.refusal(pf_n, pf_query_tokens)) is not None:
+            pass
+        elif bool((np.asarray(prefill_sub["seq_lens"])[:pf_n] <= 0).any()):
+            pf_why = "empty_row"
+        elif _grammar_active(prefill_sub, sampling_params):
+            # The argmax graph takes no bitmask, and a sampled row draws outside it
+            # without one: a grammar row masks before it draws, so it runs eager.
+            pf_why = "grammar"
+        elif not pf_greedy:
+            if pf_rows is not None and prefill_oti is not None:
+                pf_cohort = None    # `Sampler.sample_rows` refuses a penalty history
+            if pf_cohort is None:
+                # a penalty history, or a negative temperature, has no captured cohort
+                pf_why = "sampling_cohort"
+            elif getattr(sampling_params, "logprobs", None) is not None or \
+                    getattr(sampling_params, "prompt_logprobs", None):
+                pf_why = "logprobs"
+            elif seed_inputs(prefill_sub, sampling_params)[1]:
+                pf_why = "seeded"
+            else:
+                pf_sampled = True
+        elif pf_rows is not None and prefill_oti is not None \
+                and sampling_params.penalties_active:
+            pf_why = "sampling_cohort"      # a greedy row with a penalty history stays eager
+        use_pf_graph = pf_why is None
+        # Whether the prompt graph really ran: `run` can still refuse (below).
+        pf_hit = [use_pf_graph]
 
         # STREAM CHOICE. The side stream exists so a ~25 ms EAGER prefill
         # enqueue overlaps the decode graph replay. A captured prefill graph
@@ -5013,6 +5594,8 @@ class GenerationModelRunner(BaseModelRunner):
                     # prefill first: the decode half starts after the prefill graph
                     self._decode_stream.wait_stream(main_stream)
 
+        pf_why_run = [None]
+
         def _run_prefill_half(stream):
             with torch.cuda.stream(stream):
                 if use_pf_graph:
@@ -5021,16 +5604,24 @@ class GenerationModelRunner(BaseModelRunner):
                         positions_cpu=np.asarray(prefill_sub["positions"]),
                         slot_mapping_cpu=np.asarray(prefill_sub["slot_mapping"]),
                         block_table_cpu=np.asarray(prefill_sub["block_table"]),
-                        seq_len=pf_seq_len,
+                        seq_lens_cpu=np.asarray(prefill_sub["seq_lens"]),
+                        query_start_loc_cpu=np.asarray(prefill_sub["query_start_loc"]),
                         ignore_eos=bool(getattr(sampling_params, "ignore_eos", False)),
+                        **({"return_logits": True} if pf_sampled else {}),
                     )
                     if pg_out is None:
-                        # Bucket overflow (seq_len > max bucket). Fall back.
+                        # The rows do not fit a captured graph (`PrefillCUDAGraphRunner.run`).
+                        pf_hit[0] = False
+                        pf_why_run[0] = "run_refused"
                         return self._forward_impl(
                             prefill_sub, sampling_params, prefill_oti,
                             materialize=False,
                         )
-                    next_tok_gpu, finished_gpu = pg_out
+                    if pf_sampled:
+                        next_tok_gpu, finished_gpu = self._sample_pf_graph_logits(
+                            pg_out[2], prefill_sub, sampling_params)
+                    else:
+                        next_tok_gpu, finished_gpu = pg_out
                     return {
                         "req_ids": np.asarray(prefill_sub["req_ids"]).astype(np.uint64),
                         "req_indices": np.asarray(prefill_sub["req_indices"]).astype(np.int32),
@@ -5043,6 +5634,7 @@ class GenerationModelRunner(BaseModelRunner):
                 )
 
         dec_graph: list = []
+        dec_why: list = []
 
         def _enqueue_decode():
             # Graph replay when the gates allow, else eager. Cheap to enqueue:
@@ -5075,6 +5667,7 @@ class GenerationModelRunner(BaseModelRunner):
             dec_graph.append(getattr(self, "_decode_replayed", False) or (
                 getattr(_m, "records_graph_hits", False)
                 and bool(getattr(_m, "_last_decode_graph", False))))
+            dec_why.append(getattr(self, "_decode_graph_why", None))
             return out
 
         # TND_TORCH_PROFILE: while its window records, each half runs inside a labelled
@@ -5136,12 +5729,22 @@ class GenerationModelRunner(BaseModelRunner):
         # of its prefill half did (this runner's prefill graph, or the model's own
         # recordings, `_last_prefill_graph`). Both halves have run on the host.
         _m = getattr(self, "model", None)
+        _dec_hit = bool(dec_graph and dec_graph[0])
+        _pf_hit = pf_hit[0] or (getattr(_m, "records_graph_hits", False)
+                                 and bool(getattr(_m, "_last_prefill_graph", False)))
+        # An eager mixed step names the half that missed and why: `prefill:<why>`,
+        # `decode:<why>`, or both joined by `+`.
+        _why = None
+        if not (_dec_hit and _pf_hit):
+            _parts = []
+            if not _pf_hit:
+                _parts.append("prefill:" + (pf_why_run[0] or pf_why or "model_eager"))
+            if not _dec_hit:
+                _parts.append("decode:" + ((dec_why[0] if dec_why else None) or "unknown"))
+            _why = "+".join(_parts)
         GRAPH_HITS.record(
-            "mixed",
-            bool(dec_graph and dec_graph[0])
-            and (use_pf_graph or (getattr(_m, "records_graph_hits", False)
-                                  and bool(getattr(_m, "_last_prefill_graph", False)))),
-            int(batch.get("num_tokens", 0) or 0))
+            "mixed", _dec_hit and bool(_pf_hit),
+            int(batch.get("num_tokens", 0) or 0), _why)
 
         _t2 = time.perf_counter_ns() if self._ovl_prof else 0
         # Main stream's subsequent ops (the cat below) wait for the side
@@ -5496,10 +6099,102 @@ class GenerationModelRunner(BaseModelRunner):
         # device (the shift carry): those rows' blocks are bound past the host
         # range, and their slots are not emptied at the host start.
         carry = spec_carry_host(batch, n)
+        # The engine's slot owner table (`needs_slot_owner_table`): only for a model
+        # that takes it, and only on a batch the engine built; warm-up and probe
+        # batches carry none, and the model then builds the table itself.
+        kw = {}
+        owner = batch.get("slot_owner")
+        if owner is not None and getattr(self.model, "takes_slot_owner", False):
+            kw["owner"] = owner
         if carry is None or carry[1] is None:
-            bind(*args)
+            bind(*args, **kw)
         else:
-            bind(*args, moved=carry[1].astype(bool))
+            bind(*args, moved=carry[1].astype(bool), **kw)
+
+    def _step_copies(self, batch: dict) -> frozenset:
+        """A served step's copies that run before its forward, in this order: the KV host
+        tier's (`KVHostTier.run_step`: spills, then restores), then the state checkpoints'
+        (`_copy_state_checkpoints`). Returns the request ids whose restore missed.
+
+        The order is a rule. The scheduler hands out a plane before it takes the step's
+        host copy lists (`SchedulerCore::hand_restore_planes_`, then `take_host_copies`).
+        When a save takes a plane from an older block, the tier's list spills the older
+        block's state from that plane. That spill must read the plane before this step's
+        save overwrites it, and it must read the plane's tag (`tokens`) before the save
+        sets the new one. The other way round, the tier copies the NEW state under the OLD
+        block's hash, and a later hit on the old block restores another prompt's state.
+        A restore from the host fills a plane the same step's prefix hit then copies into
+        its slot, so that copy must come after the tier's restore too. Both orders are
+        stream order on the forward stream: nothing waits here."""
+        if self.kv_host_tier is not None:
+            self.kv_host_tier.run_step(batch)
+        return self._copy_state_checkpoints(batch)
+
+    def _copy_state_checkpoints(self, batch: dict) -> frozenset:
+        """A served step's state checkpoint copies
+        (`TndQwen3XMoeForCausalLM.copy_state_checkpoints_for_batch`): each row's slot into the
+        plane the scheduler named for its save, then each named plane into a prefix hit's
+        slot. After the rows are bound to their slots and before the forward, and after the
+        KV host tier's copies of the step (`_step_copies`). Called at the
+        two served-step entries (`forward`, `forward_launch`) and not in
+        `_bind_request_slots`, which warm-up and probe batches also run: those carry no real
+        request. A model without the hook, or with checkpoints off, costs one attribute read.
+
+        Returns the request ids whose restore missed (empty on every hit). Those rows are
+        rewound through `undo_failed_rows(requeue=2)` before the forward (C++ recomputes them
+        from token 0) and `_drop_missed_rows` removes them from the step's output. The
+        forward still runs their rows (the batch layout is fixed), on a state nobody reads."""
+        fn = getattr(self.model, "copy_state_checkpoints_for_batch", None)
+        if fn is None:
+            return _NO_MISSED_ROWS
+        misses: list = []
+        fn(batch, misses)
+        if not misses:
+            return _NO_MISSED_ROWS
+        self.model.undo_missed_restores(misses)
+        logger.warning(
+            "state_checkpoint_restore_miss: %d row(s) of this step rewound to recompute from "
+            "token 0 (request ids %s)", len(misses), [m[0] for m in misses])
+        return frozenset(m[0] for m in misses)
+
+    @staticmethod
+    def _drop_missed_rows(out: dict, missed: frozenset) -> dict:
+        """Remove the rows of `missed` request ids from a step's output dict
+        (`req_ids`, `req_indices`, `tokens`, `finished`, and the logprob arrays
+        `logprob_token_ids`, `logprobs`, `logprob_ranks` when the step has them). The C++
+        side reads tokens by request id, so a shorter output is valid. A step with an accept
+        decision, per-position verify argmaxes, or the materialized verify outputs
+        (`accepted_counts`, `spec_emitted`, `spec_verify`) refuses: its verify rows are
+        positional and stay full length."""
+        if not missed:
+            return out
+        verify_keys = ("spec_accept", "per_position_argmax", "accepted_counts",
+                       "spec_emitted", "spec_verify")
+        present = [k for k in verify_keys if out.get(k) is not None]
+        if present:
+            raise RuntimeError("state_checkpoint_restore_miss on a step with speculative "
+                               f"verify outputs ({', '.join(present)}) is not supported")
+        ids = np.asarray(out["req_ids"])
+        keep = np.flatnonzero(~np.isin(ids, np.fromiter(missed, dtype=ids.dtype)))
+        res = dict(out)
+        for k in ("req_ids", "req_indices", "tokens", "finished",
+                  "logprob_token_ids", "logprobs", "logprob_ranks"):
+            v = res.get(k)
+            if v is None:
+                continue
+            if torch.is_tensor(v):
+                # `keep` is host-side. A CPU tensor indexes with it directly. A device
+                # tensor gets a pinned index and a non-blocking copy, so the miss path
+                # adds no blocking pageable transfer.
+                if v.device.type == "cpu":
+                    v = v[torch.from_numpy(keep)]
+                else:
+                    idx = torch.from_numpy(keep).pin_memory().to(v.device, non_blocking=True)
+                    v = v[idx]
+            else:
+                v = np.asarray(v)[keep]
+            res[k] = v
+        return res
 
     def _forward_impl(
         self,
@@ -5800,6 +6495,7 @@ class GenerationModelRunner(BaseModelRunner):
         # eager). Lazily captures per (num_verify) bucket; falls through to the
         # eager verify path on any failure (kept correct). Off by default
         # (requires spec_verify_mask) and with TND_DISABLE_VERIFY_GRAPH=1.
+        _vg_runner = getattr(self, "_verify_graph_runner", None)
         if (
             captured_tokens is None
             and sampled_logits is None
@@ -5813,20 +6509,22 @@ class GenerationModelRunner(BaseModelRunner):
             and num_prefills > 0
             and num_decodes == 0
             and num_reqs > 0
-            and num_tokens % num_reqs == 0
+            and (_vg_k := _verify_graph_uniform_k(batch, num_reqs, num_tokens)) is not None
+            and (_vg_runner is None or _vg_runner.K == _vg_k)
             and int(spec_verify_mask.sum()) == num_reqs   # all rows are verify
             and getattr(self.kv_cache, "_flashinfer_prefill_runner", None) is not None
             and getattr(sampling_params, "logprobs", None) is None
+            and not _has_non_greedy_verify(sampling_params, rows_cpu, spec_verify_mask, num_reqs)
         ):
             try:
-                if getattr(self, "_verify_graph_runner", None) is None:
-                    K = (num_tokens // num_reqs) - 1
+                if _vg_runner is None:
                     from tnd.verify_cuda_graph import VerifyCUDAGraphRunner
                     self._verify_graph_runner = VerifyCUDAGraphRunner(
                         self.model, self.kv_cache,
-                        self.kv_cache._flashinfer_prefill_runner, K, self.device,
+                        self.kv_cache._flashinfer_prefill_runner, _vg_k, self.device,
                     )
-                ppa_flat = self._verify_graph_runner.run(
+                    _vg_runner = self._verify_graph_runner
+                ppa_flat = _vg_runner.run(
                     token_ids_cpu=np.asarray(batch["token_ids"][:num_tokens]),
                     positions_cpu=np.asarray(batch["positions"][:num_tokens]),
                     slot_mapping_cpu=np.asarray(batch["slot_mapping"][:num_tokens]),
@@ -5857,12 +6555,30 @@ class GenerationModelRunner(BaseModelRunner):
         # a model that counts its own forwards (DeepSeek-V4's selecting graphs)
         # says itself whether it replayed one.
         self._decode_replayed = captured_tokens is not None
+        # Why this step's decode rows missed the graph (None: they replayed it).
+        # A mixed step reads it into its GRAPH_HITS record as `decode:<why>`.
+        self._decode_graph_why = None if captured_tokens is not None else (
+            _decode_graph_miss(
+                self._use_cuda_graph and self._graph_runner is not None, num_prefills,
+                num_decodes, self.max_batch_size, _ctx_ok, _plan_dec is None
+                and plan is not None and _gfam is not None,
+                getattr(self, "_decode_graphs_skipped", False), num_tokens,
+                flashinfer_active and not fi_graph_available,
+                mla_active and not mla_graph_available, want_logprobs, want_seed,
+                spec_verify_mask is not None,
+                group_prefills(ep_plan) and ep_world_size() > 1, use_graph,
+                is_greedy or (sampling_cohort is not None and not mla_active
+                              and _lazy_sampling_ok)))
         if num_prefills == 0 and num_decodes > 0 and spec_verify_mask is None:
             if captured_tokens is not None:
                 GRAPH_HITS.record("decode", True, num_decodes)
             elif sampled_logits is None and not getattr(self.model, "records_graph_hits", False):
                 GRAPH_HITS.record("decode", False, num_decodes)
 
+        spec_accept = None
+        spec_verify_packed = None
+        spec_verify_k_v = None
+        per_position_argmax = None
         if captured_tokens is None and sampled_logits is None:
             # Eager path (prefill present, long-ctx decode → FlashInfer, or
             # graph disabled/failed). max_seq_len already fetched above.
@@ -6232,10 +6948,31 @@ class GenerationModelRunner(BaseModelRunner):
             # (n-gram on a FlashInfer runner) keeps it; with a narrow head
             # (`rows_plan`) its rows are found through `LogitRows`.
             spec_accept = self._take_spec_accept(spec_verify_mask)
-            per_position_argmax = (
-                None if spec_accept is not None
-                else _per_position_argmax(batch, num_reqs, logits, spec_verify_mask,
-                                          rows_plan))
+            spec_verify_packed = None
+            spec_verify_k_v = None
+            per_position_argmax = None
+            if spec_accept is None and spec_verify_mask is not None:
+                use_packed_verify = (
+                    _has_non_greedy_verify(
+                        sampling_params, rows_cpu, spec_verify_mask, num_reqs
+                    )
+                    or (
+                        batch.get("spec_k") is not None
+                        and logits.is_cuda
+                        and _cops.available("spec_verify")
+                    )
+                )
+                if use_packed_verify:
+                    spec_verify_packed, spec_verify_k_v = _spec_verify_packed(
+                        batch, num_reqs, logits, spec_verify_mask, rows_plan,
+                        sampling_params, rows_cpu, row_seeds,
+                        getattr(self, "eos_token_ids", None),
+                        want_seed=want_seed,
+                    )
+                else:
+                    per_position_argmax = _per_position_argmax(
+                        batch, num_reqs, logits, spec_verify_mask, rows_plan,
+                    )
 
             # A4: snapshot raw logits (pre-grammar-mask) so returned logprobs
             # reflect the true model distribution (HF/vLLM parity). Clone
@@ -6396,8 +7133,25 @@ class GenerationModelRunner(BaseModelRunner):
             # function and serialize the streams); a verify step splits only
             # when the model hands its accept decision over on the device
             # (`_splits_verify_step`). Caller must not set them.
+            deferred_accept = spec_accept
+            if deferred_accept is None and spec_verify_packed is not None:
+                emitted_dev = spec_verify_packed[:, 1:-1]
+                _cfg_k = getattr(self, "_num_spec_tokens", None)
+                if _cfg_k is None:
+                    _cfg_k = batch.get("num_spec_tokens")
+                target_w = max(int(emitted_dev.shape[1]), int(_cfg_k or 0) + 1)
+                if target_w > int(emitted_dev.shape[1]):
+                    pad_dev = torch.full(
+                        (int(emitted_dev.shape[0]), target_w - int(emitted_dev.shape[1])),
+                        -1, dtype=emitted_dev.dtype, device=emitted_dev.device,
+                    )
+                    emitted_dev = torch.cat([emitted_dev, pad_dev], dim=1)
+                deferred_accept = (
+                    spec_verify_packed[:, 0],
+                    emitted_dev,
+                )
             return _deferred_out((req_ids, req_indices), (next_tokens, finished),
-                                 spec_accept, spec_verify_mask)
+                                 deferred_accept, spec_verify_mask)
 
         # M3 `d2h` phase (step_profile.py): the blocking copies below, logprobs
         # included. One branch on a flag read at import.
@@ -6405,6 +7159,15 @@ class GenerationModelRunner(BaseModelRunner):
         if spec_accept is not None:
             out = spec_accept_outputs((req_ids, req_indices), (next_tokens, finished),
                                       spec_verify_mask, spec_accept)
+        elif spec_verify_packed is not None:
+            _cfg_k = getattr(self, "_num_spec_tokens", None)
+            if _cfg_k is None:
+                _cfg_k = batch.get("num_spec_tokens")
+            out = _spec_verify_packed_outputs(
+                (req_ids, req_indices), (next_tokens, finished),
+                spec_verify_mask, spec_verify_packed, spec_verify_k_v,
+                num_spec_tokens=_cfg_k,
+            )
         else:
             out = {
                 "req_ids": req_ids.astype(np.uint64),

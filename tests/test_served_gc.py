@@ -19,7 +19,50 @@ from tnd import served_gc
 class FreezeAfterWarm(unittest.TestCase):
     def tearDown(self):
         served_gc.unfreeze()
+        served_gc._FREEZE_OWNERS = 0
         gc.enable()
+
+    def test_two_owners_freeze_and_only_the_last_unfreeze_turns_collection_back_on(self):
+        """Copilot, PR 1255: `gc` is process-wide. Worker A closing must not turn automatic
+        collection on while worker B still serves."""
+        gc.enable()
+        served_gc.freeze_after_warm("a", env={})
+        served_gc.freeze_after_warm("b", env={})
+        self.assertFalse(gc.isenabled())
+        served_gc.unfreeze()                     # A closes: B still serves
+        self.assertFalse(gc.isenabled())
+        self.assertGreater(gc.get_freeze_count(), 0)
+        served_gc.unfreeze()                     # B closes: the last owner
+        self.assertTrue(gc.isenabled())
+        self.assertEqual(gc.get_freeze_count(), 0)
+
+    def test_a_close_that_times_out_leaves_collection_off(self):
+        """Copilot, PR 1254: `close(timeout=...)` can return with the driver thread alive."""
+        import threading
+        import types
+
+        from tnd.worker import InferenceWorker
+
+        release = threading.Event()
+        thread = threading.Thread(target=release.wait, daemon=True)
+        thread.start()
+        lock = threading.RLock()
+        stub = types.SimpleNamespace(
+            _lock=lock, _not_idle=threading.Condition(lock), _not_full=threading.Condition(lock),
+            _shutdown_started=False, _active={}, _queue=[], _stop_event=threading.Event(),
+            _thread=thread)
+        gc.enable()
+        served_gc.freeze_after_warm("worker", env={})
+        try:
+            InferenceWorker.close(stub, timeout=0.2)
+            self.assertTrue(thread.is_alive())
+            self.assertFalse(gc.isenabled(), "a live driver thread must not meet an automatic collection")
+            release.set()
+            thread.join(timeout=5)
+            InferenceWorker.close(stub, timeout=0.2)
+            self.assertTrue(gc.isenabled())
+        finally:
+            release.set()
 
     def test_moves_the_warm_heap_out_of_reach_and_turns_automatic_collection_off(self):
         gc.unfreeze()
@@ -100,6 +143,101 @@ class TheStepCallbackCollectsBetweenSteps(unittest.TestCase):
             if was:
                 gc.enable()
         self.assertEqual((len(ran), cb.gc_idle.forced), (1, 1))
+
+
+class LogprobsProbe(unittest.TestCase):
+    def test_the_probe_asks_for_logprobs_writes_one_line_per_row_and_keeps_the_sync_loop(self):
+        """TND_PROBE_LOGPROBS_FILE: the step asks the runner for top-k logprobs, appends one
+        JSON line per sampled row, and drops the async launch/collect pair."""
+        import json
+        import tempfile
+        import numpy as np
+        try:
+            from tnd.serve import make_forward_cb, probe_logprob_rows
+        except ImportError as exc:
+            self.skipTest(f"tnd.serve not importable: {exc}")
+
+        asked = []
+
+        class _Runner:
+            eos_token_ids = None
+
+            def forward_launch(self, *a, **k):          # the async loop would take this
+                raise AssertionError("the probe runs the synchronous loop")
+
+            def forward(self, batch, sp, ids):
+                asked.append(sp.logprobs)
+                return {"req_ids": np.array([7, 9]), "tokens": np.array([5, 6]),
+                        "finished": np.array([False, False]),
+                        "logprob_token_ids": np.array([[5, 5, 8], [6, 6, 2]], dtype=np.int32),
+                        "logprobs": np.array([[-0.5, -0.5, -1.5], [-0.25, -0.25, -2.0]],
+                                             dtype=np.float32)}
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "lp.jsonl")
+            old = {k: os.environ.get(k) for k in ("TND_PROBE_LOGPROBS_FILE", "TND_PROBE_LOGPROBS_K")}
+            os.environ["TND_PROBE_LOGPROBS_FILE"], os.environ["TND_PROBE_LOGPROBS_K"] = path, "2"
+            try:
+                cb = make_forward_cb(_Runner())
+                cb({"num_reqs": 2}, {}, None)
+            finally:
+                for k, v in old.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+            rows = [json.loads(line) for line in open(path, encoding="utf-8")]
+        self.assertEqual(asked, [2])
+        self.assertEqual([(r["req_id"], r["token"]) for r in rows], [(7, 5), (9, 6)])
+        self.assertEqual(rows[0]["top"], [[5, -0.5], [5, -0.5], [8, -1.5]])
+        self.assertFalse(hasattr(cb, "launch"))
+        self.assertEqual(probe_logprob_rows({"req_ids": [1], "tokens": [2]}), [])
+
+
+class TensorParallelRanksCollectOnTheForcedStepOnly(unittest.TestCase):
+    def test_no_tp_step_is_idle_and_the_follower_branch_freezes(self):
+        """H2: with `tp_size` > 1 `_gc_after_step` never counts a step idle, so
+        every rank collects only at the forced index; and the follower branch of
+        `_serve_tnd`, which returns before rank 0's freeze, freezes before it follows."""
+        import numpy as np
+        try:
+            from tnd.serve import make_forward_cb
+        except ImportError as exc:
+            self.skipTest(f"tnd.serve not importable: {exc}")
+
+        class _Runner:
+            eos_token_ids = None
+
+            def forward(self, batch, sp, ids):
+                return {"req_ids": np.array([1]), "tokens": np.array([5]),
+                        "finished": np.array([True])}      # every step finishes its rows
+
+        def run(tp_size):
+            cb = make_forward_cb(_Runner(), tp_size=tp_size)
+            ran = []
+            cb.gc_idle._collect = lambda: ran.append(1)
+            cb.gc_idle.interval = cb.gc_idle._due = 2
+            was = gc.isenabled()
+            gc.disable()
+            try:
+                for _ in range(4):
+                    cb({"num_reqs": 1}, {}, None)
+            finally:
+                if was:
+                    gc.enable()
+            return len(ran), cb.gc_idle.forced
+
+        self.assertEqual(run(1), (2, 0))   # idle at steps 2 and 4: collected at both
+        self.assertEqual(run(2), (1, 1))   # idle never: collected at the forced step 4
+
+        with open(_SERVE, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_serve_tnd")
+        calls = _calls(fn)
+        freeze = min(ln for ln, nm in calls if nm == "_follower_gc.freeze_after_warm")
+        follow = min(ln for ln, nm in calls if nm == "_tp_runner.tp_follower_main")
+        self.assertLess(freeze, follow)
+        td = next(n for n in ast.walk(fn)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_follower_teardown")
+        self.assertIn("_follower_gc.unfreeze", [nm for _, nm in _calls(td)])
 
 
 class TheLibraryWorkerCollectsBetweenSteps(unittest.TestCase):

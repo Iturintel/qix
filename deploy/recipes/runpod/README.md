@@ -1,17 +1,16 @@
 # qix on RunPod
 
-A RunPod pod runs the image `ghcr.io/iturintel/qix:latest` on one GPU and serves the OpenAI API on port 8000.
+A RunPod pod runs the image `ghcr.io/iturintel/qix:0.1.3-cu12` on one GPU and serves the OpenAI API on port 8000.
 [`qix-template.json`](qix-template.json) is the pod template. It uses the image's own entry point, so the
 container start command stays empty; every setting is an environment variable.
 
-**The image is not published yet.** `ghcr.io/iturintel/qix:latest` does not exist today, so the pod fails to pull it
-until a release publishes the image.
+The image is public, so the pod needs no registry credentials. This template has not been run on RunPod yet.
 
 ## Settings
 
 | Setting | Value | What it does |
 |---|---|---|
-| Container image | `ghcr.io/iturintel/qix:latest` | the qix image |
+| Container image | `ghcr.io/iturintel/qix:0.1.3-cu12` | the qix image, release 0.1.3 (`latest` is an older build of it) |
 | Container start command | empty | the image's entry point starts `qix-serve` |
 | Expose HTTP ports | `8000` | the OpenAI API and `GET /health` |
 | Volume mount path | `/cache` | weights and qix's start-up cache survive a pod restart. The image runs as uid 1000, so the volume must be writable by that uid; if it is not, the container stops with exit 73 and says so |
@@ -24,13 +23,17 @@ until a release publishes the image.
 | `HF_HOME` | `/cache/huggingface` | where the weights download to |
 | `HF_TOKEN` | empty | a Hugging Face token, needed only for a gated model |
 
-Pick a GPU qix has code for: A100, L40S, H100 or H200 (see the
-[installation page](../../../docs/user/installation.md)).
+Pick a GPU qix has code for, compute capability 8.0, 8.9, 9.0, 10.0 or 10.3: A100, L4, L40S, H100, H200, B200 or
+B300 (see the [installation page](../../../docs/user/installation.md)).
 
 ## Create the template and a pod
 
-In the console: **Templates → New Template**, and copy the table above. Or use RunPod's REST API with your own
-API key:
+In the console: **Templates → New Template**, and copy the table above.
+
+**The REST commands below do not work today.** They and [`qix-template.json`](qix-template.json) target RunPod's
+REST API v1 (`rest.runpod.io`). RunPod retired v1 on 2026-11-15, and `rest.runpod.io` no longer resolves. These
+commands have not been ported to its current API. The console path above does not use this API, so the retired API
+does not affect it.
 
 ```bash
 # 1. the template; the answer carries its id
@@ -48,7 +51,9 @@ To serve another model, change `QIX_MODEL` on the pod (**Edit Pod**), not in the
 
 ## Reach the server
 
-RunPod's proxy serves the port at `https://<pod id>-8000.proxy.runpod.net`. The first start downloads the
+RunPod's proxy serves the port at `https://<pod id>-8000.proxy.runpod.net`. RunPod's documentation says the proxy
+closes any request that runs longer than 100 seconds, with HTTP 524; use `"stream": true` for long generations.
+The first start downloads the
 weights and tunes kernels for the GPU; `GET /health` answers `200` when the model is loaded.
 
 ```bash

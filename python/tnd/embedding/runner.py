@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 class EmbeddingModelRunner(BaseModelRunner):
     """Runs model forward + pooler for embedding batches."""
 
+    #: Embedding batches are prefill-only (see the module docstring), so the v1 decode
+    #: shared-memory start check does not apply (ARCH-1).
+    _serves_decode = False
+
     def __init__(
         self,
         model_name_or_path: str,

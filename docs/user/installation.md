@@ -6,16 +6,26 @@ a CUDA toolkit with nvcc, or FlashInfer's prebuilt kernels (the "Machine" row un
 | Channel | What you run | What you get | Page |
 |---|---|---|---|
 | Wheel | `uv pip install` or `pip install` | the `tnd` package and `qix-serve` in your own Python environment. This is the way to use qix. No CUDA toolkit is needed to serve once FlashInfer's prebuilt kernels are installed next to it ([Serving with the driver only](#serving-with-the-driver-only)); without them, FlashInfer compiles its attention kernels with `nvcc` at the first start | [below](#install-the-wheel) |
-| Linux packages | `apt install` or `dnf install` of the release files | `/opt/qix` with its own Python, torch and CUDA libraries, FlashInfer's prebuilt kernels, and a `qix` systemd service. **Not built yet:** no release has the files | [linux-packages.md](linux-packages.md) |
-| Install script | one shell command | `/opt/qix` and a service, on hosts without the packages | [install-script.md](install-script.md) |
-| Container image | `docker run` | qix in an image, caches in `/cache/qix`. **The image is not published yet** | [container.md](container.md) |
-| Kubernetes | a Helm chart, or one manifest | qix pods on one GPU node, caches on a volume at `/cache`. Runs the container image, so it waits for it | [kubernetes.md](kubernetes.md) |
-| Cloud images and recipes | a VM image, or a recipe per cloud | a GPU VM with qix installed. Both run the container image, so they wait for it | [cloud-images.md](cloud-images.md), [cloud-recipes.md](cloud-recipes.md) |
+| Linux packages | `apt install` or `dnf install` of the release files | `/opt/qix` with its own Python, torch and CUDA libraries, FlashInfer's prebuilt kernels, and a `qix` systemd service. The files are attached to the GitHub release from v0.1.3 | [linux-packages.md](linux-packages.md) |
+| Install script | one shell command | `~/.local/share/qix` as a user, or `/opt/qix` as root, with FlashInfer's prebuilt kernels, plus an optional systemd service as root (`--service`). Served from the `main` branch | [install-script.md](install-script.md) |
+| Container image | `docker run` | qix in an image, caches in `/cache/qix`. Public: `ghcr.io/iturintel/qix:0.1.3-cu12`, linux/amd64 only | [container.md](container.md) |
+| Kubernetes | a Helm chart, or one manifest | qix pods on one GPU node, caches on a volume at `/cache`. Runs the container image. The Helm chart is not in a chart repository: install it from a copy of the repository | [kubernetes.md](kubernetes.md) |
+| Cloud images and recipes | a VM image, or a recipe per cloud | a GPU VM with qix installed. Both run the container image. One Google Cloud image is public; no AWS or Azure image is built. No recipe has been run on a GPU yet | [cloud-images.md](cloud-images.md), [cloud-recipes.md](cloud-recipes.md) |
 | Build from source | CMake, or `pip install .` | a build you can change, or one against another `torch` | [build-from-source.md](build-from-source.md) |
 
-What is published today: the wheel on PyPI (`iturai-qix` 0.1.0, 0.1.2 and 0.1.3, for Python 3.10 and 3.12; 0.1.3 is the newest) and the
-install script. The Linux packages and the container image are not published yet, and Kubernetes, the cloud images
-and the cloud recipes all run that image. Each of their pages says so at the top.
+What is published today, checked 2026-12-16:
+
+- The wheel on PyPI: `iturai-qix` 0.1.3, the newest, for Python 3.10, 3.11, 3.12 and 3.13. 0.1.0 and 0.1.2 have
+  Python 3.10 and 3.12 only.
+- The install script.
+- The `.deb` and `.rpm` packages, on the GitHub release from v0.1.3.
+- The container image `ghcr.io/iturintel/qix`, tags `0.1.3-cu12` and `latest`. Both hold release 0.1.3 from the
+  same commit, but they are different builds: `latest` was built on 2026-12-08 and `0.1.3-cu12` on 2026-12-10.
+- One Google Cloud machine image, in family `qix` of project `iturai-qix-images`
+  ([cloud-images.md](cloud-images.md)).
+
+Not published: the Helm chart in a chart repository, and AWS or Azure machine images. The cloud recipes have not
+been run on a GPU yet.
 
 A source build installs in one of two ways:
 
@@ -45,9 +55,34 @@ qix-serve --model Qwen/Qwen2.5-7B-Instruct
 `pip install iturai-qix` works the same way. You do not have to activate
 the environment: `.venv/bin/tnd-serve` starts the server with that environment's Python.
 
-PyPI has wheels for Python 3.10 and 3.12. Wheels for 3.11 and 3.13 come with the next release; until then, on 3.11
-or 3.13 the installer finds no wheel and falls back to the source package, a CUDA build that needs a CUDA toolkit
-(not tested). Use 3.10 or 3.12.
+PyPI has wheels for Python 3.10 to 3.13 from release 0.1.3 (0.1.0 and 0.1.2 have 3.10 and 3.12 only). On
+another Python, or with 0.1.0 or 0.1.2 pinned on 3.11 or 3.13, the installer finds no wheel and falls back to the
+source package, a CUDA build that needs a CUDA toolkit (not tested).
+
+**The release after 0.1.3 installs FlashInfer's prebuilt kernels itself.** When `qix-serve` starts in an
+environment with no `flashinfer-jit-cache`, and the machine has no `nvcc` or no working C++ compiler, it installs the
+prebuilt kernels into that environment before FlashInfer loads (`tnd.flashinfer_toolchain.fetch_prebuilt`). It runs
+the commands `python -m tnd.flashinfer_toolchain prebuilt` prints, so it downloads from https://flashinfer.ai. It also
+replaces a `flashinfer-jit-cache` whose version is not the installed `flashinfer-python`'s (FlashInfer refuses that
+pair). It does nothing when `TND_DISABLE_FLASHINFER=1` or `nvidia-smi` lists no GPU. Several ranks of one start share
+one install, and when it fails the other ranks of that start do not retry it; a restart tries again. The install
+may move `flashinfer-python` to the release FlashInfer publishes kernels for (0.6.18 on Blackwell or CUDA 13). `QIX_PREBUILT_KERNELS=0` turns it off.
+With the kernels in place, a `pip` or `uvx` start needs neither `nvcc` nor `g++`, only a C compiler and this Python's
+headers for Triton (`gcc` and `python3-dev` on Debian and Ubuntu; uv's own Pythons carry their headers). A failed
+download is logged, and the start then refuses or fails as below. Run once on an L4 with nvcc and no `g++`: the first install took 38 s (0.4 s from uv's cache), chat answered, and a restart installed nothing.
+
+**On 0.1.3, install `g++` first.** Without FlashInfer's prebuilt kernels, FlashInfer compiles its kernels with `nvcc` at the
+first start, and `nvcc` needs the host C++ compiler. A machine with `gcc` but no `g++` stops at warm-up:
+
+```text
+gcc: fatal error: cannot execute ‘cc1plus’: execvp: No such file or directory
+nvcc fatal   : Failed to preprocess host compiler properties.
+```
+
+The `qix-doctor` of 0.1.3 does not catch this: it printed `PASS C toolchain /usr/bin/gcc and Python.h` on the same
+machine. The release after 0.1.3 adds a `C++ compiler` row that warns ([doctor.md](doctor.md)). The fix is `apt-get install g++ python3-dev` on Debian and Ubuntu. Seen on 2026-12-16 on a Google Cloud Deep Learning VM
+image (`common-cu129-ubuntu-2404-nvidia-580`), which has `nvcc` and `gcc` but no `g++`. After `apt-get install g++`,
+the `uvx` command below answered 94 s after start.
 
 ### One line with `uvx`
 
@@ -59,11 +94,11 @@ runs the command:
 uvx --python 3.12 --from iturai-qix qix-serve --model Qwen/Qwen2.5-7B-Instruct
 ```
 
-`--python` takes 3.10 or 3.12, the versions PyPI has wheels for (3.11 and 3.13 come with the next
-release); uv downloads that Python if the machine lacks it. The
+`--python` takes 3.10 to 3.13, the versions 0.1.3 has wheels for; uv downloads that Python if the machine lacks it. The
 second run reuses the cached environment and skips the install. The machine still needs what the
-table below lists: a CUDA toolkit with `nvcc`, or FlashInfer's prebuilt kernels (the "Machine"
-row).
+table below lists: a CUDA toolkit with `nvcc` and `g++` (see "On 0.1.3, install `g++` first" above), or
+FlashInfer's prebuilt kernels (the "Machine" row). The release after 0.1.3 installs those kernels into the cached
+environment at the first start, as described above.
 
 **A wheel you built yourself.** To install your own build instead of the PyPI release, put the
 wheel files in a folder and point the installer at it: `uv pip install iturai-qix --find-links ./wheels/`.
@@ -92,7 +127,7 @@ The two pairs we built and served with:
 
 CUDA toolkit 13.2 does not compile `csrc/models/v4_decode_topk.cu`. A wheel built on your own
 machine is tagged `linux_x86_64`, not `manylinux_2_28_x86_64`: it installs on the same Linux
-release or a newer one. ["What `pip install .` builds"](#what-pip-install--builds) lists what
+release or a newer one. ["What `pip install .` builds"](#what-pip-install-builds) lists what
 goes into the wheel.
 
 What the wheel needs and brings:
@@ -100,10 +135,10 @@ What the wheel needs and brings:
 | | |
 |---|---|
 | Machine | Linux on x86_64 with glibc 2.28 or newer (the wheel's tag is `manylinux_2_28_x86_64`), an NVIDIA GPU, its driver, a C and C++ compiler and the Python headers (Triton builds a small C launcher with them; FlashInfer compiles C++). A CUDA toolkit with `nvcc`, or FlashInfer's prebuilt kernels: `flashinfer-jit-cache` at the installed `flashinfer-python` version, from https://flashinfer.ai/whl/cu128 (the Linux packages install it; see [Serving with the driver only](#serving-with-the-driver-only)). The wheel keeps `flashinfer-python` below 0.6.18, the newest release with prebuilt cu128 kernels (0.6.17 on 2026-12-03), so pip installs 0.6.17. On a machine without nvcc, add the kernels: `uv pip install "flashinfer-jit-cache==0.6.17" --no-index --find-links https://flashinfer.ai/whl/cu128/flashinfer-jit-cache/`. FlashInfer 0.7 is not supported yet: PyPI `iturai-qix` 0.1.2 and 0.1.3 have the cap, but 0.1.0 has none and installs 0.7, so with 0.1.0 pin `"flashinfer-python>=0.6.13,<0.6.18"` beside it, or install 0.1.3 |
-| Python | 3.10 or 3.12: the PyPI releases (0.1.0, 0.1.2, 0.1.3) have one wheel file for each. 3.11 and 3.13 wheels come with the next release. Not 3.14: `torch` 2.8.0 has no 3.14 wheel |
+| Python | 3.10 to 3.13 for 0.1.3, one wheel file each; 3.10 or 3.12 for 0.1.0 and 0.1.2. Not 3.14: `torch` 2.8.0 has no 3.14 wheel |
 | `torch` | `2.8.0`, installed with the wheel. The CUDA library in the wheel loads only against the `torch` release it was built with |
 | Other packages installed with it | `flashinfer-python`, `transformers`, `huggingface_hub`, `safetensors`, `numpy` |
-| GPUs it has code for | compute capability 8.0, 8.9, 9.0, 10.0 and 10.3: A100, L40S, H100 and H200, B200, B300 |
+| GPUs it has code for | compute capability 8.0, 8.9, 9.0, 10.0 and 10.3: A100, L4, L40S, H100 and H200, B200, B300 |
 | Size | 22.5 MB per wheel for 0.1.0; later wheels also carry the FP8 and gpt-oss Hopper kernels and are larger |
 
 If another `torch` is installed over the wheel's, `tnd` stops at import and names both versions
@@ -115,12 +150,15 @@ What was run, and what was not:
   and `qix-serve --model Qwen/Qwen2.5-7B-Instruct` answered its first request 142 s after start.
 - One B300, Ubuntu 24.04, Python 3.12, release 0.1.2 from PyPI, 2026-12-07: the install took 33 s
   with its dependencies, the server was ready 150 s after start, and it answered 64 of 64 requests.
-- The release workflow of the next release builds the 3.11 and 3.13 wheels with the same recipe as 3.10 and 3.12; no published release has them yet. For
+- The release workflow builds the 3.11 and 3.13 wheels with the same recipe as 3.10 and 3.12; 0.1.3 is the first release that has them. For
   each of 3.10 to 3.13, the wheel's dependencies (`torch` 2.8.0, `flashinfer-python`,
   `transformers` and the rest) resolve on Linux x86_64 (`uv pip compile`, 2026-12-03). No 3.11 or
   3.13 wheel has been installed on a GPU yet.
 - That machine had a CUDA toolkit installed. FlashInfer compiled its kernels with it at the first
   start. A machine with the driver only and the prebuilt kernels has not been tested on a GPU yet.
+- One L4 (Google Cloud g2-standard-8), Ubuntu 24.04, release 0.1.3, `Qwen/Qwen2.5-0.5B-Instruct`, 2026-12-16:
+  `uvx --python 3.12 --from iturai-qix qix-serve --model <model>` with no prebuilt kernels failed at warm-up with
+  the `cc1plus` error above. After `apt-get install g++` the same command answered 94 s after start.
 - No other GPU, no multi-GPU layout and no DeepSeek-V4 model has been served from the wheel. The
   Python 3.10 wheel was built and never installed.
 
@@ -170,7 +208,8 @@ check and serves on qix's own attention kernel:
 | found | any | Starts. FlashInfer compiles a kernel that is not prebuilt, once, and caches it under the qix cache directory (`$QIX_CACHE_DIR/flashinfer`, by default `~/.cache/qix/flashinfer`; [configuration.md](configuration.md)) |
 | none | installed | Starts. A kernel outside the prebuilt set (another head size, say) stops the server when first used, with an error that names the kernel and the fix. A feature that probes its kernel first (fp8 KV cache, paged prefill) is turned off instead, and the log line names the kernel |
 | none | not installed, but kernels compiled earlier on this machine by the same `flashinfer-python` version | Starts with a warning and loads those kernels. Any other kernel fails by name when first used, or turns its feature off as above |
-| none | not installed, nothing compiled | Refuses to start. The error names the missing package and prints the install commands. `TND_FLASHINFER_JIT_CHECK=warn` starts it anyway |
+| none | not installed, nothing compiled | From the release after 0.1.3: installs the prebuilt kernels first (`QIX_PREBUILT_KERNELS=0` turns that off), then starts. When that install fails, or on 0.1.3: refuses to start. The error names the missing package and prints the install commands. `TND_FLASHINFER_JIT_CHECK=warn` starts it anyway |
+| found, but no working C++ compiler (`gcc` without `g++`) | not installed | From the release after 0.1.3: installs the prebuilt kernels first, then starts. On 0.1.3: the first kernel FlashInfer compiles fails with the `cc1plus` error |
 
 Other run-time compilers on the serving path:
 
@@ -181,8 +220,12 @@ Other run-time compilers on the serving path:
   `ptxas fatal : Value 'sm_103a' is not defined for option 'gpu-name'`. Triton also builds a small
   C launcher with the host C compiler and `Python.h` the first time it runs. FlashInfer compiles C++, and with `gcc` alone it
   stops with a `cc1plus` error. Install `g++`, which brings `gcc` with it, and the Python headers
-  (`apt-get install g++ python3-dev` on Debian and Ubuntu). The start-up check warns when no C
-  compiler is found.
+  (`apt-get install g++ python3-dev` on Debian and Ubuntu). uv's own Pythons carry their headers;
+  a venv made from the distribution's `/usr/bin/python3` does not until `python3-dev` is installed.
+  Without the compiler or the headers, 0.1.3 dies on its first request
+  (`Python.h: No such file or directory`, seen on a GCP L4 on 2026-12-17). From the release after
+  0.1.3 the server refuses to start instead, and names the fix; `TND_TRITON_LAUNCHER_CHECK=warn`
+  starts it anyway.
 - **torch** compiles a few element-wise ops with NVRTC, a library that comes with `torch` itself.
   It needs no toolkit. The NVRTC that `torch` 2.8.0 installs is from CUDA 12.8 and does not know the B300
   (`sm_103`), and `torch` pins it exactly, so the wheel cannot require a newer one. On a B300, a model that
@@ -190,6 +233,9 @@ Other run-time compilers on the serving path:
   about it (the `NVRTC` row), and `qix-doctor --fix` installs one that knows the B300. Both come with the
   release after 0.1.3: the `qix-doctor` of 0.1.3 has no `NVRTC` row and no `--fix`, and passes a B300 that has
   the fault. By hand, on any release: `pip install "nvidia-cuda-nvrtc-cu12>=12.9,<13" --no-deps`.
+
+Verified on 2026-12-16 on one L4 with release 0.1.3: the install script put `flashinfer-jit-cache` 0.6.17+cu128
+next to the wheel, and the server answered 63 s after start. That machine also had `nvcc`.
 
 Not verified: no GPU machine without a CUDA toolkit has served from the wheel yet. The kernel list
 above was read from the `flashinfer-jit-cache` 0.6.13+cu128 wheel's file list, and the start-up
@@ -203,7 +249,7 @@ the real `flashinfer-python` 0.6.13 `JitSpec` on a CPU machine, not on a GPU.
 | OS | Linux, x86_64 | The packaged build targets Linux on x86_64. No file in the open tree checks the platform. |
 | CMake | 3.22.1 or newer for the CMake build; 3.24 or newer and below 4 for `pip install .` | `CMakeLists.txt:1` (`cmake_minimum_required`); `pyproject.toml:9` |
 | C++ compiler | C++17 | `CMakeLists.txt:4` (`CMAKE_CXX_STANDARD 17`) |
-| Python | 3.10 or newer | `pyproject.toml` (`requires-python = ">=3.10"`). No file in the open tree sets an upper bound. The next release builds wheels for 3.10 to 3.13 (the `classifiers` in `pyproject.toml`); the published 0.1.0, 0.1.2 and 0.1.3 have 3.10 and 3.12 only; a source build on a newer Python needs a `torch` that supports it. |
+| Python | 3.10 or newer | `pyproject.toml` (`requires-python = ">=3.10"`). No file in the open tree sets an upper bound. Releases build wheels for 3.10 to 3.13 (the `classifiers` in `pyproject.toml`); 0.1.3 has all four, 0.1.0 and 0.1.2 have 3.10 and 3.12 only; a source build on a newer Python needs a `torch` that supports it. |
 | Rust (`cargo`) | any recent stable toolchain | `CMakeLists.txt` builds tokenizers-cpp, which compiles its Rust code with `cargo`. Needed for a build from source only; the wheel carries the built library. |
 | pybind11 | any version CMake finds through `python -m pybind11 --cmakedir`; 2.12 or newer for `pip install .` | `CMakeLists.txt:1495-1509`; `pyproject.toml:11`. Without it the Python bindings and the HTTP server are not built. |
 | CUDA toolkit | optional; see below | `CMakeLists.txt:81-121` |

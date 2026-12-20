@@ -189,6 +189,7 @@ def _runner(gpu, rows=8192, mbps=256, bs=128):
     r._max_prefill_tokens = rows
     r._engine_vocab_size = 1000
     r._graph_host = None            # set by __init__ before the probe runs
+    r._prefill_graph_runner = None  # set by __init__ before the probe runs
     r.config = types.SimpleNamespace(vocab_size=1000)
     r.model = types.SimpleNamespace(handles_context_prefill=True)
     r._kvb = types.SimpleNamespace(block_size=bs, arena_bytes_per_block=gpu.per_block,

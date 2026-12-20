@@ -204,17 +204,22 @@ queued.
 
 ### How the cap is derived
 
-At start-up, and again each time the KV pool grows, the rank computes
-(`csrc/server/serve_loop.cpp:1275-1280`):
+The rank computes (`queue_cap_sessions` in `csrc/server/serve_loop.cpp`):
 
 ```
-queue cap = max(max_num_seqs, (GPU KV blocks + host-tier block slots) / max_blocks_per_seq)
+queue cap = max(max_num_seqs, (GPU KV blocks + host-tier block slots) / blocks per session)
 ```
 
-The second term is the number of sessions the KV pool holds when each one is at the per-sequence
-cap. Every input comes from auto-config. There is no setting for the cap. The rank logs the cap and
-each input on a line that starts with `[tnd] auto-config: queue cap =`
-(`csrc/server/serve_loop.cpp:1289`).
+The second term is the number of sessions the KV pool and the host tier hold. The blocks per session
+are the mean length of the conversations that came back for another turn. Before one has, they are the
+GPU pool's share per running row. The cap is also at most what the HTTP worker pool can hold beside the
+running requests (and never below the full-length cap). That many requests may always wait. Past it, a
+request still waits while the blocks every waiting request needs (its prompt plus `max_tokens`) fit the
+KV pool and the host tier; a request that does not fit is refused. So both a burst of short requests and
+long chats without `max_tokens` wait while they fit. The rank computes the cap at start-up, when the KV
+pool grows, and when the mean length changes. Every input comes from auto-config. There is no setting for
+the cap. The rank logs the cap and each input on a line that starts with `[tnd] auto-config: queue cap =`,
+at start-up and each time the cap has doubled or halved.
 
 ### What a refused request gets
 
@@ -223,6 +228,7 @@ HTTP `503` with a `Retry-After` header and a JSON error (`csrc/server/http_serve
 ```json
 {"error": {"message": "...", "type": "service_unavailable", "code": "queue_full",
            "requests_ahead": 512, "queue_cap": 512, "retry_after_ms": 4200,
+           "kv_blocks_waiting": 131072, "kv_blocks_needed": 256, "kv_blocks_held": 131072,
            "deadline_ms": 0, "waited_ms": 0}}
 ```
 

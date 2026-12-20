@@ -382,6 +382,70 @@ TEST(TpBatchChannel, BarrierHoldsUntilAllRanksArrive) {
   }
 }
 
+// The startup meeting before graph capture.
+// On 8xH200 GLM-5.2-FP8 (2026-09-28) the ranks finished loading 2.5-3.3 minutes
+// apart and rank 0 came last: a follower's capture barrier retried the connect
+// for timeout_ms (30 s), gave up, and every rank's graph warmup failed. Here the
+// round timeout is 200 ms and rank 0 opens its listener 600 ms late.
+namespace {
+
+struct LateRankZeroResult {
+  std::vector<std::string> failures;
+};
+
+LateRankZeroResult barrier_with_late_rank_zero(int32_t deadline_ms) {
+  constexpr int kWorld = 3;
+  constexpr int32_t kTimeout = 200;
+  constexpr int kRankZeroLateMs = 600;
+  const int32_t port = free_port();
+  LateRankZeroResult out;
+  out.failures.assign(kWorld, "");
+
+  auto follower = [&](int rank) {
+    try {
+      tnd::TpBatchChannel ch(make_cfg(kWorld, rank, port, kTimeout));
+      ch.barrier(/*tag=*/-5, deadline_ms);
+    } catch (const std::exception &ex) {
+      out.failures[rank] = ex.what();
+    }
+  };
+  std::vector<std::thread> threads;
+  threads.emplace_back(follower, 1);
+  threads.emplace_back(follower, 2);
+  try {
+    std::this_thread::sleep_for(std::chrono::milliseconds(kRankZeroLateMs));
+    tnd::TpBatchChannel rank0(make_cfg(kWorld, 0, port, kTimeout));
+    rank0.barrier(/*tag=*/-5, deadline_ms);
+  } catch (const std::exception &ex) {
+    out.failures[0] = ex.what();
+  }
+  for (auto &t : threads) t.join();
+  return out;
+}
+
+}  // namespace
+
+TEST(TpBatchChannel, DefaultBarrierGivesUpOnALateRankZero) {
+  const LateRankZeroResult r = barrier_with_late_rank_zero(/*deadline_ms=*/0);
+  EXPECT_NE(r.failures[1].find("could not reach rank 0"), std::string::npos)
+      << "rank 1: '" << r.failures[1] << "'";
+  EXPECT_NE(r.failures[1].find("within 200ms"), std::string::npos)
+      << "rank 1: '" << r.failures[1] << "'";
+}
+
+TEST(TpBatchChannel, StartupDeadlineWaitsForALateRankZero) {
+  const LateRankZeroResult r = barrier_with_late_rank_zero(/*deadline_ms=*/5000);
+  for (int rank = 0; rank < 3; ++rank) {
+    EXPECT_TRUE(r.failures[rank].empty())
+        << "rank " << rank << ": " << r.failures[rank];
+  }
+}
+
+TEST(TpBatchChannel, NegativeBarrierDeadlineIsRefused) {
+  tnd::TpBatchChannel ch(make_cfg(2, 1, free_port(), 200));
+  EXPECT_THROW(ch.barrier(/*tag=*/1, /*deadline_ms=*/-1), std::runtime_error);
+}
+
 namespace {
 
 // One serving step as rank 0 publishes it: make_frame's CSR values plus the

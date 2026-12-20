@@ -28,7 +28,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      {{- with .Values.runtimeClassName }}
+      {{- with include "qix.runtimeClassName" . }}
       runtimeClassName: {{ . | quote }}
       {{- end }}
       {{- with .Values.imagePullSecrets }}

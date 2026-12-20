@@ -50,14 +50,26 @@ def test_no_flag_v4_tier_is_gated_and_publishes_its_start_costs(monkeypatch):
     recompute floor from the decode prices. A tier that is turned off clears
     every name, so no stale cost reaches a later server."""
     serve = pytest.importorskip("tnd.serve")
+    torch = pytest.importorskip("torch")
     from tnd.kv_cache import V4PagedKVCache
+    from tnd.kv_host_tier import HostTierSpec, PoolTensor
     for name in ("TND_EP_WORLD_SIZE", "TND_TP_WORLD_SIZE"):
         monkeypatch.delenv(name, raising=False)
     v4 = object.__new__(V4PagedKVCache)
     v4.block_size = 128
+    v4_buf = torch.empty((1, 4, 8), dtype=torch.bfloat16)
+
+    class _V4Model:
+        def host_tier_spec(self, kv_cache=None):
+            return HostTierSpec(
+                family="v4",
+                spaces={"blocks": [PoolTensor("entries", lambda: v4_buf, axis=1)]},
+                logical_gpu_blocks=4,
+            )
 
     class Runner:
         kv_cache = v4
+        model = _V4Model()
         device = "cpu"
         # decode-graph prices: 5 ms at 1 row, 15 ms at 101 rows -> 100 us per row
         _graph_runner = types.SimpleNamespace(_replay_cost={1: 5.0, 101: 15.0})

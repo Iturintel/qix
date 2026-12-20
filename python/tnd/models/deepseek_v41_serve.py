@@ -251,6 +251,63 @@ class V41ServeModel(nn.Module):
         """Bytes ``V41PagedRunner`` allocates per block (all arenas): the spec's."""
         return self.kv_cache_spec(block_size).bytes_per_block(block_size)
 
+    def host_tier_spec(self, kv_cache=None):
+        """Declarative `tnd.kv_host_tier.HostTierSpec` for DeepSeek-V4.1's arenas.
+
+        Covers every per-block arena of ``V41PagedRunner`` (compressed entries,
+        pending group accumulators, index keys, Engram look-back token ids, plus
+        the FP8 ``V41WindowStore`` vals/scales in ``"blocks"`` when
+        ``window_planes == 0`` or in ``"planes"`` under ``WindowPlanePolicy``
+        when ``window_planes > 0``). Requires ``self._runner`` to be bound
+        (via ``prepare_kv_cache(kv_cache)`` or the first forward)."""
+        if self._runner is None:
+            raise RuntimeError(
+                "DeepSeek-V4.1 host tier: the model has no arenas yet; bind them "
+                "via V41ServeModel.prepare_kv_cache(kv_cache) or the first forward"
+            )
+        from tnd.kv_host_tier import HostTierSpec, PoolTensor, WindowPlanePolicy
+        r = self._runner
+        bs = int(r.block_size)
+        blocks: list[PoolTensor] = []
+        for li in sorted(r.comp):
+            blocks.append(PoolTensor(f"comp[{li}]", (lambda li=li: self._runner.comp[li]), axis=0))
+        for li in sorted(r.pend):
+            blocks.append(
+                PoolTensor(f"pend[{li}].kv", (lambda li=li: self._runner.pend[li][0]), axis=0)
+            )
+            blocks.append(
+                PoolTensor(f"pend[{li}].score", (lambda li=li: self._runner.pend[li][1]), axis=0)
+            )
+        for li in sorted(r.keys):
+            blocks.append(PoolTensor(f"keys[{li}]", (lambda li=li: self._runner.keys[li]), axis=0))
+        blocks.append(PoolTensor("tokens", (lambda: self._runner.tokens), axis=0, unit=bs))
+        spaces: dict[str, list[PoolTensor]] = {"blocks": blocks}
+        plane_policy = None
+        if r.window_planes:
+            spaces["planes"] = [
+                PoolTensor("window.vals (plane)", (lambda: self._runner.window.vals),
+                           axis=1, unit=bs),
+                PoolTensor("window.scales (plane)", (lambda: self._runner.window.scales),
+                           axis=1, unit=bs),
+            ]
+            plane_policy = WindowPlanePolicy(gpu_planes=int(r.window_planes))
+        else:
+            blocks.append(
+                PoolTensor("window.vals", (lambda: self._runner.window.vals), axis=1, unit=bs)
+            )
+            blocks.append(
+                PoolTensor("window.scales", (lambda: self._runner.window.scales), axis=1, unit=bs)
+            )
+        space = getattr(kv_cache, "space", None)
+        mapped = (lambda: space.blocks) if getattr(space, "blocks", None) is not None else None
+        return HostTierSpec(
+            family="v41",
+            spaces=spaces,
+            logical_gpu_blocks=int(r.num_blocks),
+            mapped_blocks=mapped,
+            plane_policy=plane_policy,
+        )
+
     def prefill_reserve_bytes(self, max_num_batched_tokens: int) -> int:
         """The plane pool, held back before the block pool is sized (the runner
         base's model-owned reserve). 0 without planes."""
@@ -306,6 +363,20 @@ class V41ServeModel(nn.Module):
             LEDGER.refuse("the V4.1 paged runner is not bound to a KV pool yet")
             return None
         return self._runner.ep_exchange_plan(plan, batch)
+
+    def prepare_kv_cache(self, kv_cache) -> None:
+        """Bind ``V41PagedRunner`` arenas to ``kv_cache`` eagerly when it is an
+        ``ArenaOwnedKVCache``.
+
+        Called by `BaseModelRunner.__init__`, `GenerationModelRunner._measure_memory`,
+        `GenerationModelRunner.rebuild_kv_after_sleep`, and host-tier attachment so
+        `host_tier_spec` works before the first forward even when CUDA graphs are
+        disabled (``window_planes > 0``, ``--no-cuda-graph``, explicit
+        ``--num-gpu-blocks``, or ``tnd.LLM``). Idempotent when already bound to the
+        same pool."""
+        from tnd.kv_cache import ArenaOwnedKVCache
+        if isinstance(kv_cache, ArenaOwnedKVCache):
+            self._runner_for(kv_cache)
 
     def unbind_kv_cache(self) -> None:
         """Drop the paged runner bound to the current KV pool (its decode graphs

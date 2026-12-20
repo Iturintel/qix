@@ -341,11 +341,13 @@ def test_an_eager_price_is_the_median_and_is_kept(tmp_path):
     assert (entry["evidence"]["eager"], entry["evidence"]["gpu"]) == (1, 0)
 
 
-def test_a_throttle_delta_forces_a_new_measurement(tmp_path, monkeypatch):
-    """The cgroup throttled the process during the first measurement (``nr_throttled`` rose): it
-    is measured again; the clean one is written with its evidence."""
+def test_a_throttle_delta_alone_keeps_the_measurement(tmp_path, monkeypatch):
+    """The cgroup throttled the process during the measurement (``nr_throttled`` rose) but every
+    GPU timing is proven GPU-bound: the quota is a property of the node, so the first try is kept
+    and written with the throttled periods as its evidence ( walked three times
+    and wrote nothing). A try that is not GPU-bound is still measured again (`test_a_host_bound_timer_is_retried_flagged_and_never_cached`)."""
     from tnd import gpu_timing
-    counts = iter([100, 104, 104, 104])             # before/after the first, then the second
+    counts = iter([100, 104, 200, 204, 300, 304, 400, 404])
     monkeypatch.setattr(gpu_timing, "throttled_count", lambda: next(counts))
     calls = []
 
@@ -353,12 +355,18 @@ def test_a_throttle_delta_forces_a_new_measurement(tmp_path, monkeypatch):
         calls.append(1)
         gpu_timing.note(gpu_timing.Timing(0.05, True, enqueue_ms=0.2, preroll_ms=1.0))
         return 7
+    # No cgroup quota: the throttling is contention, not a property of the node; measured again.
+    monkeypatch.setattr(sc, "_fixed_cpu_quota", lambda: False)
+    assert sc.measured("m", {"N": 2}, measure, facts=FACTS) == 7
+    assert len(calls) == sc.MEASURE_TRIES
+    calls.clear()
+    monkeypatch.setattr(sc, "_fixed_cpu_quota", lambda: True)
     assert sc.measured("m", {"N": 1}, measure, facts=FACTS) == 7
-    assert len(calls) == 2
-    ok, _, _ = sc.load_entry(sc.entry_path("m", sc.make_key("m", {"N": 1}, facts=FACTS)),
-                             sc.make_key("m", {"N": 1}, facts=FACTS))
-    entry = json.load(open(sc.entry_path("m", sc.make_key("m", {"N": 1}, facts=FACTS))))
-    assert ok and entry["evidence"]["throttled_periods"] == 0
+    assert len(calls) == 1
+    key = sc.make_key("m", {"N": 1}, facts=FACTS)
+    ok, _, _ = sc.load_entry(sc.entry_path("m", key), key)
+    entry = json.load(open(sc.entry_path("m", key)))
+    assert ok and entry["evidence"]["throttled_periods"] == 4
     assert entry["evidence"]["gpu"] == entry["evidence"]["gpu_bound"] == 1
 
 

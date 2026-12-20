@@ -107,7 +107,7 @@ def _run(env: dict, pf_graph: bool = False, decode_first: bool = True,
             log.append(("pf_graph", stack[-1] if stack else main))
             return _Fake(), _Fake()
         self._prefill_graph_runner = types.SimpleNamespace(
-            buckets=(128, 256, 512, 1024, 2048), run=pf_run)
+            buckets=(128, 256, 512, 1024, 2048), run=pf_run, refusal=lambda n, t: None)
         # four decode rows and ONE fresh prompt of 10 tokens: the prefill graph's gate
         nd, npf, nt = 4, 1, 14
         seq_lens = np.array([10, 10, 10, 10, 10], np.int32)

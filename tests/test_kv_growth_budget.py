@@ -50,8 +50,9 @@ class _BudgetRig(unittest.TestCase):
 
     U = MIB      # as MeasuredMarginTest: 1 U buys 512 blocks of 2 KiB
 
-    def make(self, free, env=None, keep=False, cached=0):
-        """``cached``: allocator cache a release does not return (graph pools)."""
+    def make(self, free, env=None, keep=False, cached=0, no_price_floor="half"):
+        """``cached``: allocator cache a release does not return (graph pools).
+        ``no_price_floor``: the floor while no step price exists (`Grower.attach`)."""
         lib = FakeLib()
         sp = kg.KvSpace(capacity=16384, blocks=1024, device="cpu", lib=lib)
         sp.tensor((2, 16384, 1024), 1, torch.uint8)
@@ -74,7 +75,8 @@ class _BudgetRig(unittest.TestCase):
                       block_size=128)
         b = FakeBudget()
         with mock.patch.dict(os.environ, env or {}, clear=False):
-            g.attach(grow, st.caps.append, keep_util_share=keep, why="test", budget=b)
+            g.attach(grow, st.caps.append, keep_util_share=keep, why="test", budget=b,
+                     no_price_floor=no_price_floor)
         return g, sp, st, b
 
 
@@ -270,6 +272,95 @@ class KeptShareBudgetTest(_BudgetRig):
         g.check(force=True)
         self.assertGreater(len(b.rooms), before, "the room was not republished")
         self.assertEqual(b.rooms[-1][0], 6 * U, "the 4,096-row rung (6 U) still fits")
+
+
+class PricedFloorTest(_BudgetRig):
+    """The floor rung comes from the start-up step price when a table exists. 1x H200,
+    Qwen3.6, the half-budget floor let growth cut the chunk from 8,192 to
+    4,096 rows for +1.5 % of the pool's KV, while the price table had 8,192 rows 10-14 % cheaper
+    per prompt token. The ladder here is the real one (rungs of 2,048 rows up to 8,192), a
+    rung is 3 U of KV, and the pool is 400 U, so cutting 8,192 to 4,096 frees 6 U = 1.5 %."""
+
+    LADDER = [(r, 3 * (r // 2048) * MIB) for r in (2048, 4096, 6144, 8192)]
+    # extra time per prompt token against 8,192 rows: 4,096 costs 12 %
+    COST = {2048: 1.25, 4096: 1.12, 6144: 1.06, 8192: 1.0}
+
+    @classmethod
+    def step_ms(cls, p):
+        return p * cls.COST[p] * 0.001
+
+    def test_growth_keeps_a_chunk_that_is_cheaper_per_token_than_the_kv_it_gains(self):
+        pool = 400 * MIB
+        floor, why = kg.priced_floor_rows(self.LADDER, 8192, self.step_ms, pool)
+        self.assertEqual(floor, 8192, "12 % per token at 4,096 against 1.5 % of the pool")
+        self.assertIn("6144-row rung", why)
+        self.assertIn("6.0 %", why, "the loss at the rung that stopped the walk")
+        # the same prices with a pool 10x smaller: the KV a cut frees is 10x larger, so the
+        # walk goes down to 4,096 (15 % against 12 %) and stops at 2,048 (22.5 % against 25 %)
+        floor, why = kg.priced_floor_rows(self.LADDER, 8192, self.step_ms, 40 * MIB)
+        self.assertEqual(floor, 4096)
+        self.assertIn("2048-row rung", why)
+        # no usable price at the top rung: today's half
+        floor, why = kg.priced_floor_rows(self.LADDER, 8192, lambda p: None, pool)
+        self.assertEqual(floor, 4096)
+        self.assertIn("no step price", why)
+        # the table arrives after `attach_budget` (`price_mixed_routes` runs once the pool has
+        # settled): the grower re-hands the engine the ladder with the new floor rung. The rig's
+        # ladder is [2048, 4096]; 2,048 rows cost 60 % more per token, far above the KV a cut frees
+        g, sp, st, b = self.make(free=20 * self.U)
+        self.assertEqual((b.floor, g.floor_rows), (2048, 2048), "half of 4,096 until the price")
+        ladder = list(b.ladder)
+        self.assertEqual(g.set_step_price(lambda p: p * (1.6 if p == 2048 else 1.0) * 0.001), 4096)
+        self.assertEqual((b.floor, g.floor_rows), (4096, 4096))
+        self.assertEqual(b.ladder, ladder, "the ladder itself is unchanged")
+        self.assertEqual(g.floor_bytes, 6 * self.U, "growth now leaves the 4,096-row step's room")
+
+    def test_a_flat_price_walks_to_the_lowest_rung_and_an_explicit_floor_wins(self):
+        floor, why = kg.priced_floor_rows(self.LADDER, 8192, lambda p: p * 0.001, 400 * MIB)
+        self.assertEqual(floor, 2048, "no loss per token: growth may cut the chunk to the lowest rung")
+        self.assertIn("every rung down to 2048 rows", why)
+        # without a price the floor is what it was: half the budget, the env value, one rung at least
+        self.assertEqual(kg.budget_floor_rows(16384, env={}), 8192)
+        self.assertEqual(kg.budget_floor_rows(16384, env={"TND_PROMPT_BUDGET_FLOOR": "4096"}), 4096)
+        self.assertEqual(kg.budget_floor_rows(3000, env={}), kg.BUDGET_RUNG_ROWS)
+        # `TND_PROMPT_BUDGET_FLOOR` beats the price: the 60 % loss would raise the floor to 4,096
+        with mock.patch.dict(os.environ, {"TND_PROMPT_BUDGET_FLOOR": "2048"}, clear=False):
+            g, sp, st, b = self.make(free=20 * self.U)
+            self.assertEqual(g.set_step_price(lambda p: p * (1.6 if p == 2048 else 1.0) * 0.001), 2048)
+        self.assertEqual((b.floor, g.floor_rows, g.floor_bytes), (2048, 2048, 3 * self.U))
+        # a grower with no budget attached (a fixed budget) has no floor to move
+        g2, *_ = self.make(free=20 * self.U, env={"TND_PROMPT_BUDGET_DYNAMIC": "0"})
+        self.assertIsNone(g2.set_step_price(lambda p: p * 0.001))
+
+    def test_a_hybrid_model_keeps_its_top_rung_where_the_top_rung_has_no_price(self):
+        """ (1x H200, Qwen3.6): the table had no price at 8,192 rows, so the
+        floor fell to half and growth cut every later chunk to 4,096. ``no_price_floor="top"``
+        (a hybrid linear-attention model) keeps the top rung; ``"half"`` keeps today's floor."""
+        pool = 400 * MIB
+        floor, why = kg.priced_floor_rows(self.LADDER, 8192, lambda p: None, pool,
+                                          no_price_floor="top")
+        self.assertEqual(floor, 8192)
+        self.assertIn("no step price at the 8192-row top rung", why)
+        self.assertIn("the 2026-12-16 run", why)
+        self.assertIn("the 2026-12-15 run", why)
+        # a price at the top rung still decides: the 40 MiB pool walks down to 4,096, as above
+        floor, _ = kg.priced_floor_rows(self.LADDER, 8192, self.step_ms, 40 * MIB,
+                                        no_price_floor="top")
+        self.assertEqual(floor, 4096, "the price walks down; only a missing price keeps the top")
+        # the grower: the rig's ladder is [2048, 4096], half is 2,048, the top 4,096; the top holds
+        # before the table (an EP or TP start never gets one) and where the table lacks the top
+        g, sp, st, b = self.make(free=20 * self.U, no_price_floor="top")
+        self.assertEqual((b.floor, g.floor_rows, g.floor_bytes), (4096, 4096, 6 * self.U))
+        self.assertEqual(g.set_step_price(lambda p: None), 4096)
+        self.assertEqual((b.floor, g.floor_rows), (4096, 4096))
+        g, sp, st, b = self.make(free=20 * self.U)
+        self.assertEqual(g.set_step_price(lambda p: None), 2048, "half is the default")
+        # `TND_PROMPT_BUDGET_FLOOR` still wins, and a mode that is neither is refused
+        with mock.patch.dict(os.environ, {"TND_PROMPT_BUDGET_FLOOR": "2048"}, clear=False):
+            g, sp, st, b = self.make(free=20 * self.U, no_price_floor="top")
+            self.assertEqual((b.floor, g.floor_rows), (2048, 2048))
+        with self.assertRaises(ValueError):
+            self.make(free=20 * self.U, no_price_floor="quarter")
 
 
 if __name__ == "__main__":

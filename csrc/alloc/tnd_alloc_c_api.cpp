@@ -169,6 +169,27 @@ int tnd_alloc_host(void** out_ptr, size_t size, unsigned /*flags*/) {
     // status via /proc/tnd/status.
     void* p = nullptr;
     CUresult rc = cuMemHostAlloc(&p, size, /*flags=*/0);
+    // Pinned host memory belongs to a context. cuMemHostAlloc fails with
+    // CUDA_ERROR_INVALID_CONTEXT (201) when none is current (cuInit(0) alone,
+    // as in a bare test binary), and with CUDA_ERROR_CONTEXT_IS_DESTROYED (709)
+    // when the current one is a primary context whose last user released it
+    //. Then make device 0's primary
+    // context current, the one the CUDA runtime would pick, and try once more.
+    // The retain is kept: the memory must outlive this call. Inside torch a
+    // live context is current and the first call succeeds.
+    if (rc == CUDA_ERROR_INVALID_CONTEXT || rc == CUDA_ERROR_CONTEXT_IS_DESTROYED) {
+        CUdevice dev = 0;
+        CUcontext primary = nullptr;
+        if (cuDeviceGet(&dev, 0) != CUDA_SUCCESS ||
+            cuDevicePrimaryCtxRetain(&primary, dev) != CUDA_SUCCESS) {
+            return EIO;
+        }
+        if (cuCtxSetCurrent(primary) != CUDA_SUCCESS) {
+            cuDevicePrimaryCtxRelease(dev);
+            return EIO;
+        }
+        rc = cuMemHostAlloc(&p, size, /*flags=*/0);
+    }
     if (rc != CUDA_SUCCESS) {
         return rc == CUDA_ERROR_OUT_OF_MEMORY ? ENOMEM : EIO;
     }

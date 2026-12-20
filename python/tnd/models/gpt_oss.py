@@ -70,7 +70,7 @@ import contextlib
 import logging
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -341,6 +341,61 @@ def load_expert_stack(blocks: torch.Tensor, scales: torch.Tensor, bias: torch.Te
     return packed, folded, bias.contiguous()
 
 
+def load_expert_stack_on(device: torch.device | str, blocks: torch.Tensor, scales: torch.Tensor,
+                         bias: torch.Tensor, *, interleaved_gate_up: bool
+                         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`load_expert_stack` run on `device`, one expert at a time. Same bytes, other place.
+
+    Every step of the repack (de-interleave, pad, scale fold, word interleave) acts inside one
+    expert, so expert `e` of the result depends on expert `e` of the input only. This function
+    copies one expert's checkpoint bytes to `device`, repacks them there, and writes them into
+    the finished stacks. The results equal ``load_expert_stack(...)`` moved to `device`, byte for
+    byte: every step is an integer gather, copy or table lookup, and the bias is only reordered.
+
+    Why it exists: on the host the repack held gpt-oss-120b's weight load at 304-341 s on one
+    H100, against vLLM's 15 s on the same checkpoint (`server_tnd.log`
+    lines 106-121; GPU idle at 0.5 % through the load). vLLM repacks its MXFP4 experts on the
+    GPU after loading them there (`Mxfp4MoEMethod.process_weights_after_loading`).
+
+    Why one expert at a time, and the finished stacks allocated first: a whole-stack repack on
+    the GPU makes ~1 GB transients between persistent allocations, which fragmented the caching
+    allocator (12.29 GiB held;:meth:`GptOssMxFp4Residency.fill`). Here the
+    finished stacks are allocated before any transient, and each transient is one expert's size,
+    so the allocator reuses one small block for all of them.
+    """
+    device = torch.device(device)
+    e = blocks.shape[0]
+    if scales.shape[0] != e or bias.shape[0] != e:
+        raise ValueError(f"blocks, scales and bias disagree on E: {blocks.shape[0]}, "
+                         f"{scales.shape[0]}, {bias.shape[0]}")
+    if e == 0:
+        raise ValueError("an expert stack with no experts")
+    if blocks.dim() not in (3, 4):
+        raise ValueError(
+            f"expected [E, N, K/32, 16] or [E, N, K/2] mxfp4 blocks, got {tuple(blocks.shape)}")
+    n = blocks.shape[1]
+    k = 2 * (blocks.shape[2] * blocks.shape[3] if blocks.dim() == 4 else blocks.shape[2])
+    np_, kp = moe_gemm.pad128(n), moe_gemm.pad128(k)
+    # The finished stacks first, in the shapes `prepare_mxfp4_for_sm90` returns.
+    out_packed = torch.empty(e, np_, kp // 2, dtype=torch.uint8, device=device)
+    out_folded = torch.empty(e, np_ // moe_gemm.FOLD_ROWS, kp // moe_gemm.FOLD_K,
+                             moe_gemm.FOLD_ROWS * (moe_gemm.FOLD_K // SCALE_GROUP),
+                             dtype=torch.uint8, device=device)
+    out_bias = torch.empty(tuple(bias.shape), dtype=bias.dtype, device=device)
+    outs = (out_packed, out_folded, out_bias)
+    for i in range(e):
+        part = load_expert_stack(blocks[i:i + 1].to(device), scales[i:i + 1].to(device),
+                                 bias[i:i + 1].to(device), interleaved_gate_up=interleaved_gate_up)
+        for out, p in zip(outs, part):
+            if tuple(p.shape[1:]) != tuple(out.shape[1:]) or p.dtype != out.dtype:
+                raise RuntimeError(
+                    f"expert {i} repacked to {p.dtype} {tuple(p.shape)}; the stack was allocated "
+                    f"as {out.dtype} {tuple(out.shape)}")
+            out[i:i + 1].copy_(p)
+        del part
+    return outs
+
+
 def route_top_k(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """gpt-oss's router: top-k of the raw logits, then softmax over those k only.
 
@@ -445,12 +500,22 @@ class GptOssMxFp4Experts(nn.Module):
 
     def load(self, *, gate_up_blocks: torch.Tensor, gate_up_scales: torch.Tensor,
              gate_up_bias: torch.Tensor, down_blocks: torch.Tensor,
-             down_scales: torch.Tensor, down_bias: torch.Tensor) -> None:
-        """Install one checkpoint's expert stacks, de-interleaving gate/up and relaying the scales."""
-        self.gate_up_blocks, self.gate_up_scales, self.gate_up_bias = load_expert_stack(
-            gate_up_blocks, gate_up_scales, gate_up_bias, interleaved_gate_up=True)
-        self.down_blocks, self.down_scales, self.down_bias = load_expert_stack(
-            down_blocks, down_scales, down_bias, interleaved_gate_up=False)
+             down_scales: torch.Tensor, down_bias: torch.Tensor,
+             device: torch.device | str | None = None) -> None:
+        """Install one checkpoint's expert stacks, de-interleaving gate/up and relaying the scales.
+
+        `device` None: repack where the tensors are, whole stacks at once. A device: repack there,
+        one expert at a time (:func:`load_expert_stack_on`); the result is the same bytes."""
+        if device is None:
+            self.gate_up_blocks, self.gate_up_scales, self.gate_up_bias = load_expert_stack(
+                gate_up_blocks, gate_up_scales, gate_up_bias, interleaved_gate_up=True)
+            self.down_blocks, self.down_scales, self.down_bias = load_expert_stack(
+                down_blocks, down_scales, down_bias, interleaved_gate_up=False)
+        else:
+            self.gate_up_blocks, self.gate_up_scales, self.gate_up_bias = load_expert_stack_on(
+                device, gate_up_blocks, gate_up_scales, gate_up_bias, interleaved_gate_up=True)
+            self.down_blocks, self.down_scales, self.down_bias = load_expert_stack_on(
+                device, down_blocks, down_scales, down_bias, interleaved_gate_up=False)
         # The stacks come back padded to the kernel's 128 granularity; the biases keep the real N.
         e, two_i = self.gate_up_bias.shape
         if e != self.num_experts or two_i != 2 * self.intermediate_size:
@@ -508,16 +573,24 @@ class GptOssMxFp4Experts(nn.Module):
 
         tokens, top_k = expert_ids.shape
         flat_expert = expert_ids.reshape(-1)
-        # Stable, so two rows of one expert keep their token order and the oracle can be compared
-        # row by row.
-        order = torch.argsort(flat_expert, stable=True)
-        token_of_row = torch.div(order, top_k, rounding_mode="floor")
-        offsets = self.row_offsets(flat_expert)
-
-        x_sorted = x.index_select(0, token_of_row)
+        fused = moe_fused.fused_ok(x)
+        if fused:
+            # The sort, the row-to-token map, the offsets and the gather of `x` in four Triton
+            # launches (tnd/kernels/gpt_oss_moe_fused.py `route_permute`), the same values as the
+            # torch ops below.
+            _engage_once("gpt_oss experts route_permute")
+            x_sorted, order, token_of_row, offsets = moe_fused.route_permute(
+                x, flat_expert, top_k, self.num_experts)
+        else:
+            # Stable, so two rows of one expert keep their token order and the oracle can be
+            # compared row by row.
+            order = torch.argsort(flat_expert, stable=True)
+            token_of_row = torch.div(order, top_k, rounding_mode="floor")
+            offsets = self.row_offsets(flat_expert)
+            x_sorted = x.index_select(0, token_of_row)
         gate_up = grouped_experts(x_sorted, self.gate_up_blocks, self.gate_up_scales,
                                   offsets, 2 * self.intermediate_size, allow_oracle=allow_oracle)
-        if moe_fused.fused_ok(x):
+        if fused:
             # One launch after each GEMM (tnd/kernels/gpt_oss_moe_fused.py): bias + clamped SwiGLU,
             # then bias + router weight + the per-token sum, gathered through the inverse of
             # `order`. They replace the torch ops below, which a CPU without Triton keeps.
@@ -668,23 +741,30 @@ class GptOssMxFp4Residency:
             raise RuntimeError(f"{prefix} was already loaded; {hf_key} arrived after its layer closed")
         if role in self._stash[prefix]:
             raise RuntimeError(f"{hf_key} was handed over twice")
-        # Held on the HOST until the layer is complete. The repack below (de-interleave, then pad to
-        # 128 and fold the scales) makes two full copies of every stack. On the GPU those copies were
-        # ~1 GB transients per layer, freed between persistent allocations, and 36 layers of that
-        # fragmented the caching allocator: a benchmark run on 2026-11-21 (1x H100, gpt-oss-120b)
-        # ended load with 63.31 GiB allocated and 75.60 GiB reserved. `empty_cache()` cannot return
-        # a segment that still holds one live tensor, so 12.29 GiB stayed unusable, the KV budget
-        # came out at -5.9 GiB and the pool fell to its 512-block floor. On the host the GPU sees
-        # each finished stack allocated once and never freed, so there is nothing to fragment.
+        # Held on the HOST until the layer is complete. The repack (de-interleave, then pad to 128
+        # and fold the scales) makes two full copies of every stack. Done on the GPU a whole stack
+        # at a time, those copies were ~1 GB transients per layer, freed between persistent
+        # allocations, and 36 layers of that fragmented the caching allocator: a benchmark run on
+        # 2026-11-21 (1x H100, gpt-oss-120b) ended load with 63.31 GiB allocated and 75.60 GiB
+        # reserved; 12.29 GiB stayed unusable and the KV pool fell to its 512-block floor.
+        # Done on the host, the repack held the weight load at 304-341 s.
+        # So on a GPU each layer now repacks there one expert at a time, into stacks allocated
+        # before any transient (`load_expert_stack_on`), and the layer's transients are released
+        # before the next layer allocates anything.
         self._stash[prefix][role] = tensor if tensor.device.type == "cpu" else tensor.cpu()
         if len(self._stash[prefix]) < len(EXPERT_SUFFIXES):
             return False
         stacks = self._stash.pop(prefix)
         self._stash[prefix] = {}
         experts = self.modules_by_prefix[prefix].experts
-        experts.load(**stacks)                 # every transient copy lives and dies on the host
+        on_gpu = self.device.type == "cuda"
+        experts.load(**stacks, device=self.device if on_gpu else None)
         del stacks
-        experts.move_to(self.device)           # the GPU allocates the six finished stacks only
+        if on_gpu:
+            # The per-expert transients are all free now; return their segments, so no later
+            # persistent tensor is placed inside one and pins it.
+            torch.cuda.empty_cache()
+        experts.move_to(self.device)           # a no-op for stacks already on the device
         self.loaded.add(prefix)
         return True
 
@@ -703,7 +783,7 @@ class GptOssMxFp4Residency:
             logger.info(  # the 12.29 GiB
                 "gpt-oss MXFP4 experts: %d layers resident; allocator holds %.2f GiB allocated, "
                 "%.2f GiB reserved (%.2f GiB freed but held; one run held 12.29 GiB "
-                "before the repack moved to the host)", len(self.loaded), allocated / 2**30,
+                "with a whole-stack GPU repack)", len(self.loaded), allocated / 2**30,
                 reserved / 2**30, (reserved - allocated) / 2**30)
         if missing:
             lines = "\n".join(f"  {p}: {len(k)} missing, first {k[0]}" for p, k in missing.items())
@@ -731,6 +811,104 @@ def window_left_of(config, layer_idx: int) -> int:
     raise ValueError(f"layer {layer_idx}: unknown gpt-oss layer type {kind!r}")
 
 
+def _validate_spec_verify_ring(
+    kv_cache,
+    query_start_loc: torch.Tensor,
+    spec_verify_mask: torch.Tensor | None,
+    num_verify: int,
+    num_decodes: int,
+    num_prefills: int,
+    *,
+    host_rows=None,
+    host_verify_mask=None,
+) -> None:
+    """Validate a speculative-verify step for gpt-oss.
+
+    Without a window ring, every layer writes to the full block pool and attends
+    the full causal prefix + sliding window directly. With a window ring, writing
+    a verify row of ``1 + k`` tokens advances the ring by up to ``1 + k``
+    positions; to guarantee rejected drafts never overwrite live sliding-window
+    KV needed on rollback, the ring must be sized with
+    ``max_step_tokens >= 1 + K_max`` (``R = ceil((W + S - 2) / B) + 1``).
+    """
+    if spec_verify_mask is None:
+        return
+    num_reqs = int(num_decodes) + int(num_prefills)
+    if host_verify_mask is not None:
+        if len(host_verify_mask) != int(spec_verify_mask.shape[0]):
+            raise ValueError(
+                f"gpt-oss: host verify mask has {len(host_verify_mask)} rows, "
+                f"forward got {int(spec_verify_mask.shape[0])}"
+            )
+        mask = [bool(v) for v in host_verify_mask]
+    else:
+        if spec_verify_mask.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "gpt-oss speculative verify cannot run inside CUDA graph capture "
+                "without host_verify_mask (refusing spec_verify_mask.tolist() sync)"
+            )
+        mask = [bool(v) for v in spec_verify_mask.tolist()]
+    n_verify_rows = sum(1 for v in mask[:num_reqs] if v)
+    eff_verify = int(num_verify) if int(num_verify) > 0 else n_verify_rows
+    if int(num_verify) > 0 and n_verify_rows != int(num_verify):
+        raise RuntimeError(
+            f"gpt-oss speculative verify row mismatch: spec_verify_mask marks "
+            f"{n_verify_rows} rows in [0:{num_reqs}] but num_verify={num_verify}"
+        )
+    if eff_verify == 0:
+        return
+    if int(num_prefills) <= 0:
+        raise RuntimeError(
+            "gpt-oss speculative verify requires verify rows in the prefill segment "
+            f"(num_verify={eff_verify}, num_prefills={num_prefills})"
+        )
+    if any(mask[i] for i in range(int(num_decodes))):
+        raise RuntimeError(
+            "gpt-oss speculative verify cannot place verify rows inside the 1-token "
+            "decode segment; move verify rows into the prefill segment"
+        )
+    ring = getattr(kv_cache, "window_ring", None)
+    if ring is None:
+        return
+    step = getattr(kv_cache, "_gpt_oss_ring_step", None)
+    qsl = None
+    if step is not None and isinstance(step.host, dict) and step.host.get("qsl") is not None:
+        cand = step.host["qsl"]
+        if len(cand) == num_reqs + 1:
+            qsl = cand
+    if qsl is None and host_rows is not None:
+        cand = host_rows[0]
+        if len(cand) != num_reqs + 1:
+            raise ValueError(
+                f"gpt-oss: host rows have {len(cand) - 1} rows, forward got {num_reqs}"
+            )
+        qsl = cand
+    if qsl is None:
+        if query_start_loc.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "gpt-oss speculative verify cannot run inside CUDA graph capture "
+                "without host_rows (refusing query_start_loc.tolist() sync)"
+            )
+        qsl = query_start_loc.tolist()
+    max_verify_tokens = max(
+        int(qsl[i + 1]) - int(qsl[i])
+        for i in range(int(num_decodes), num_reqs)
+        if mask[i]
+    )
+    step_tokens = int(ring.layout.step_tokens)
+    required_blocks = (
+        -(-(int(ring.layout.window) + max_verify_tokens - 2) // int(ring.block_size)) + 1
+    )
+    if step_tokens < max_verify_tokens or int(ring.ring_blocks) < required_blocks:
+        raise RuntimeError(
+            f"gpt-oss speculative verify requires window ring "
+            f"max_step_tokens >= {max_verify_tokens} (1 + K_max) and "
+            f"ring_blocks >= {required_blocks}, got step_tokens={step_tokens}, "
+            f"ring_blocks={ring.ring_blocks} (W={ring.layout.window}, B={ring.block_size}). "
+            f"Call configure_spec_window_ring(K_max) before building WindowRingKV."
+        )
+
+
 class GptOssAttention(LlamaAttention):
     """Llama's q/k/v projection and RoPE, then sink + window attention over the paged cache.
 
@@ -752,10 +930,12 @@ class GptOssAttention(LlamaAttention):
 
     def forward(self, hidden_states, positions, kv_cache, slot_mapping, block_table, seq_lens,
                 query_start_loc, num_decodes, num_prefills, rotary, max_seq_len=0,
-                spec_verify_mask=None, num_verify=0):
-        if spec_verify_mask is not None:
-            raise RuntimeError("gpt-oss has no speculative-decoding verify path; serve it without "
-                               "a draft model")
+                spec_verify_mask=None, num_verify=0, verify_split_plan=None):
+        if spec_verify_mask is not None and not getattr(kv_cache, "_gpt_oss_verify_checked", False):
+            _validate_spec_verify_ring(
+                kv_cache, query_start_loc, spec_verify_mask, num_verify,
+                num_decodes, num_prefills,
+            )
         num_tokens = hidden_states.shape[0]
         q, k, v = self._project_qkv(hidden_states, positions, rotary)
         ring = getattr(kv_cache, "window_ring", None)
@@ -1072,7 +1252,10 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
     """gpt-oss-20b / gpt-oss-120b on one GPU.
 
     NOT built yet, and refused rather than run wrong: tensor parallelism (the sinks and the expert
-    stacks are not sharded) and speculative decoding.
+    stacks are not sharded). Speculative-decoding verify rows run in the prefill segment through
+    the sink paged-prefill / window-ring attention; with a window ring active, the ring must be
+    sized with ``max_step_tokens >= 1 + K_max`` (`configure_spec_window_ring`) so
+    rejected drafts never overwrite live sliding-window KV.
 
     Attention planning. The sink runners are planned once per step, before the first layer, by
     :meth:`prepare_step`. An eager step's `forward` calls it. A decode graph's runner
@@ -1118,6 +1301,9 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
         # config.json alone, so the runner's cache, the engine and every pool sizer agree.
         # The runner builds `tnd.kv_cache.WindowRingKV` beside the block pool when it is set.
         self.window_ring = window_ring_layout(config)
+        spec_k_cfg = int(getattr(config, "num_spec_tokens", 0) or 0)
+        if spec_k_cfg > 0:
+            self.configure_spec_window_ring(spec_k_cfg)
         by_config = window_ring_layout(config, switch=False)
         if by_config is not None:
             # One line at start that names the window layers' KV path (the A/B reads it).
@@ -1152,6 +1338,24 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
             f"{max(self.window_lefts) + 1 if n_window else 0}, {self.num_layers - n_window} full), "
             f"{moe.num_experts} experts top-{moe.top_k}, heads {self.num_heads}:{self.num_kv_heads} "
             f"x {self.head_dim}, window KV ring {'on' if self.window_ring else 'off'}")
+
+    def configure_spec_window_ring(self, max_spec_tokens: int):
+        """Size the window ring for speculative verify rows of up to ``1 + max_spec_tokens``
+        tokens, before ``WindowRingKV`` and the C++ engine ring are allocated.
+
+        Returns the updated ``WindowRingLayout`` (or ``None`` when the ring is off).
+        """
+        k_max = int(max_spec_tokens)
+        if k_max < 0:
+            raise ValueError(f"max_spec_tokens must be >= 0, got {max_spec_tokens!r}")
+        if self.window_ring is not None and k_max > 0:
+            step_tokens = max(int(self.window_ring.step_tokens), 1 + k_max)
+            self.window_ring = replace(self.window_ring, step_tokens=step_tokens)
+        return self.window_ring
+
+    def _resolve_verify_split_plan(self, *args, **kwargs):
+        """gpt-oss attends every row through its own sink runners or window ring."""
+        return None
 
     def kv_cache_spec(self, block_size: int, *, dtype, kv_dtype=None, num_kv_heads=None,
                       head_dim=None, num_layers=None, **_unused):
@@ -1677,6 +1881,25 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
                     "this batch (bind_window_ring runs once before each forward; "
                     f"bound {None if step is None else (step.num_reqs, step.num_tokens)}, "
                     f"batch {(int(block_table.shape[0]), int(token_ids.shape[0]))})")
+        spec_verify_mask = kwargs.get("spec_verify_mask")
+        num_verify = kwargs.get("num_verify", 0)
+        verify_checked = False
+        if spec_verify_mask is not None:
+            capturing = positions.is_cuda and torch.cuda.is_current_stream_capturing()
+            host_rows = None if capturing else self._host_rows
+            host_verify_mask = None if capturing else self._host_verify_mask
+            if capturing and host_verify_mask is None:
+                raise RuntimeError(
+                    "gpt-oss speculative verify cannot run inside CUDA graph capture "
+                    "without host_verify_mask (refusing spec_verify_mask.tolist() sync)"
+                )
+            _validate_spec_verify_ring(
+                kv_cache, query_start_loc, spec_verify_mask, num_verify,
+                num_decodes, num_prefills,
+                host_rows=host_rows,
+                host_verify_mask=host_verify_mask,
+            )
+            verify_checked = True
         if token_ids.is_cuda and not getattr(kv_cache, "_gpt_oss_step_planned", False):
             # `num_prefills` is the batch's host count; a tensor (no caller passes one) keeps the
             # prefill runner rather than read it back from the device.
@@ -1685,6 +1908,15 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
             nd = 0 if isinstance(num_decodes, torch.Tensor) else int(num_decodes)
             self.prepare_step(kv_cache, block_table, seq_lens, query_start_loc,
                               decode_only=decode_only, num_decodes=nd)
-        return super().forward(token_ids, positions, kv_cache, slot_mapping, block_table,
-                               seq_lens, query_start_loc, num_decodes, num_prefills, max_seq_len,
-                               **kwargs)
+        if not verify_checked:
+            return super().forward(token_ids, positions, kv_cache, slot_mapping, block_table,
+                                   seq_lens, query_start_loc, num_decodes, num_prefills,
+                                   max_seq_len, **kwargs)
+        prev_checked = getattr(kv_cache, "_gpt_oss_verify_checked", False)
+        kv_cache._gpt_oss_verify_checked = True
+        try:
+            return super().forward(token_ids, positions, kv_cache, slot_mapping, block_table,
+                                   seq_lens, query_start_loc, num_decodes, num_prefills,
+                                   max_seq_len, **kwargs)
+        finally:
+            kv_cache._gpt_oss_verify_checked = prev_checked

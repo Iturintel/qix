@@ -94,14 +94,20 @@ public:
   HttpServer &operator=(const HttpServer &) = delete;
 
   // Registers routes and blocks in the accept loop until stop() is called.
+  // Throws std::runtime_error(bind_error()) when the port does not bind.
   void listen();
   void stop();
 
   // Bind without serving, so a test can learn the port before traffic starts.
   // Routes are registered exactly once however often this is called; a second
-  // call is a no-op returning the already-bound port. Returns -1 on failure.
-  // port_ == 0 binds an ephemeral port.
+  // call is a no-op returning the already-bound port. Returns -1 on failure,
+  // and bind_error() then says why. port_ == 0 binds an ephemeral port. The
+  // socket takes SO_REUSEADDR only (tnd::http::bind_server), so a port another
+  // process listens on fails here instead of sharing its connections.
   int prepare_and_bind();
+  // "cannot bind <host>:<port>: <reason>" after a failed prepare_and_bind();
+  // empty otherwise.
+  const std::string &bind_error() const { return bind_error_; }
   // Serve on the socket prepare_and_bind() opened. Blocks until stop().
   void listen_after_bind();
   int bound_port() const { return bound_port_; }
@@ -238,6 +244,7 @@ private:
   std::atomic<bool> sleep_remote_{false};
   std::function<void()> reopen_window_for_test_; // set_reopen_window_hook_for_test
   int bound_port_ = -1;
+  std::string bind_error_;
   // Gateway routing seam (Part B step 4). UNCONDITIONAL — see the
   // forward-declaration comment above: this member exists in EVERY build, so
   // all translation units share one layout. Non-owning; nullptr unless Server

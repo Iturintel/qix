@@ -23,6 +23,7 @@
 
 #include "csrc/core/cuda_graph_buffers.h"
 #include "csrc/norm/rmsnorm.h" // tnd::norm::launch_rmsnorm, launch_fused_add_rmsnorm
+#include "csrc/sampling/spec_verify.cuh" // tnd::launch_spec_verify_T
 #ifdef TND_ENABLE_FLASHINFER
 #include "csrc/attention/flashinfer_decode.h" // tnd::flashinfer_paged_decode (torch-free kernel)
 #endif
@@ -447,6 +448,118 @@ void fused_sample_torch(torch::Tensor logits, torch::Tensor bitmasks,
     break;
   default:
     TORCH_CHECK(false, "fused_sample: unsupported logits dtype ",
+                logits.scalar_type(),
+                " — expected float32, float16, or bfloat16");
+  }
+}
+
+// Lossless GPU speculative verification (greedy + exact one-hot rejection
+// sampling + GPU EOS cut) in a single kernel launch. Writes packed
+// [batch, k_max + 3] int32: [accepted_count, tokens[0..k_max], hit_eos].
+// See csrc/sampling/spec_verify.cu and csrc/sampling/spec_verify.cuh.
+void spec_verify_torch(torch::Tensor logits, torch::Tensor logit_offsets,
+                       torch::Tensor draft_tokens, torch::Tensor spec_k,
+                       torch::Tensor temperatures, torch::Tensor top_ks,
+                       torch::Tensor top_ps, torch::Tensor min_ps,
+                       torch::Tensor seeds, torch::Tensor offsets,
+                       torch::Tensor ignore_eos, torch::Tensor eos_ids,
+                       torch::Tensor packed_out) {
+  TORCH_CHECK(logits.is_cuda() && logits.is_contiguous() && logits.dim() == 2,
+              "spec_verify: logits must be a 2D contiguous CUDA tensor");
+  TORCH_CHECK(draft_tokens.is_cuda() && draft_tokens.is_contiguous() &&
+                  draft_tokens.dim() == 2 &&
+                  draft_tokens.dtype() == torch::kInt32,
+              "spec_verify: draft_tokens must be [B, K_max] contiguous int32 CUDA");
+  TORCH_CHECK(packed_out.is_cuda() && packed_out.is_contiguous() &&
+                  packed_out.dim() == 2 &&
+                  packed_out.dtype() == torch::kInt32,
+              "spec_verify: packed_out must be [B, K_max + 3] contiguous int32 CUDA");
+  const int batch_size = static_cast<int>(draft_tokens.size(0));
+  const int k_max = static_cast<int>(draft_tokens.size(1));
+  const int total_rows = static_cast<int>(logits.size(0));
+  const int vocab_size = static_cast<int>(logits.size(1));
+  TORCH_CHECK(packed_out.size(0) == batch_size &&
+                  packed_out.size(1) == spec_verify_packed_cols(k_max),
+              "spec_verify: packed_out shape mismatch; expected [", batch_size,
+              ", ", spec_verify_packed_cols(k_max), "]");
+  auto check_row_1d = [&](const torch::Tensor &t, const char *name,
+                          c10::ScalarType expected_dtype) {
+    TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.dim() == 1 &&
+                    t.size(0) == batch_size && t.scalar_type() == expected_dtype,
+                "spec_verify: ", name, " must be a 1D contiguous CUDA tensor "
+                "of length ", batch_size, " with dtype ", expected_dtype);
+  };
+  check_row_1d(logit_offsets, "logit_offsets", at::kInt);
+  check_row_1d(spec_k, "spec_k", at::kInt);
+  check_row_1d(temperatures, "temperatures", at::kFloat);
+  check_row_1d(top_ks, "top_ks", at::kInt);
+  check_row_1d(top_ps, "top_ps", at::kFloat);
+  check_row_1d(min_ps, "min_ps", at::kFloat);
+  auto check_u64_row_1d = [&](const torch::Tensor &t, const char *name) {
+    TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.dim() == 1 &&
+                    t.size(0) == batch_size && t.element_size() == 8 &&
+                    !t.is_floating_point() && !t.is_complex(),
+                "spec_verify: ", name,
+                " must be a 1D contiguous 64-bit integer CUDA tensor of length ",
+                batch_size);
+  };
+  check_u64_row_1d(seeds, "seeds");
+  check_u64_row_1d(offsets, "offsets");
+  if (ignore_eos.numel() > 0) {
+    check_row_1d(ignore_eos, "ignore_eos", at::kInt);
+  }
+  if (eos_ids.numel() > 0) {
+    TORCH_CHECK(eos_ids.is_cuda() && eos_ids.is_contiguous() &&
+                    eos_ids.dim() == 1 && eos_ids.scalar_type() == at::kInt,
+                "spec_verify: eos_ids must be a 1D contiguous int32 CUDA tensor");
+  }
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(logits));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  const int32_t *lo_ptr = logit_offsets.data_ptr<int32_t>();
+  const int32_t *draft_ptr =
+      k_max > 0 ? draft_tokens.data_ptr<int32_t>() : nullptr;
+  const int32_t *sk_ptr = spec_k.data_ptr<int32_t>();
+  const float *temp_ptr = temperatures.data_ptr<float>();
+  const int32_t *topk_ptr = top_ks.data_ptr<int32_t>();
+  const float *topp_ptr = top_ps.data_ptr<float>();
+  const float *minp_ptr = min_ps.data_ptr<float>();
+  const uint64_t *seed_ptr =
+      reinterpret_cast<const uint64_t *>(seeds.data_ptr());
+  const uint64_t *off_ptr =
+      reinterpret_cast<const uint64_t *>(offsets.data_ptr());
+  const int32_t *ign_ptr =
+      ignore_eos.numel() > 0 ? ignore_eos.data_ptr<int32_t>() : nullptr;
+  const int num_eos = static_cast<int>(eos_ids.numel());
+  const int32_t *eos_ptr =
+      num_eos > 0 ? eos_ids.data_ptr<int32_t>() : nullptr;
+  int32_t *out_ptr = packed_out.data_ptr<int32_t>();
+
+  switch (logits.scalar_type()) {
+  case at::kFloat:
+    launch_spec_verify_T<float>(
+        logits.data_ptr<float>(), lo_ptr, draft_ptr, sk_ptr, temp_ptr, topk_ptr,
+        topp_ptr, minp_ptr, seed_ptr, off_ptr, ign_ptr, eos_ptr, out_ptr,
+        batch_size, total_rows, vocab_size, k_max, num_eos, stream);
+    break;
+  case at::kHalf:
+    launch_spec_verify_T<__half>(
+        reinterpret_cast<const __half *>(logits.data_ptr<at::Half>()), lo_ptr,
+        draft_ptr, sk_ptr, temp_ptr, topk_ptr, topp_ptr, minp_ptr, seed_ptr,
+        off_ptr, ign_ptr, eos_ptr, out_ptr, batch_size, total_rows, vocab_size,
+        k_max, num_eos, stream);
+    break;
+  case at::kBFloat16:
+    launch_spec_verify_T<__nv_bfloat16>(
+        reinterpret_cast<const __nv_bfloat16 *>(
+            logits.data_ptr<at::BFloat16>()),
+        lo_ptr, draft_ptr, sk_ptr, temp_ptr, topk_ptr, topp_ptr, minp_ptr,
+        seed_ptr, off_ptr, ign_ptr, eos_ptr, out_ptr, batch_size, total_rows,
+        vocab_size, k_max, num_eos, stream);
+    break;
+  default:
+    TORCH_CHECK(false, "spec_verify: unsupported logits dtype ",
                 logits.scalar_type(),
                 " — expected float32, float16, or bfloat16");
   }
@@ -2339,6 +2452,10 @@ TORCH_LIBRARY(tnd_paged, m) {
         "Tensor top_ks, Tensor top_ps, Tensor min_ps, Tensor seeds, "
         "Tensor offsets, Tensor eos_ids, Tensor(a!) next_tokens, "
         "Tensor(b!) finished) -> ()");
+  m.def("spec_verify(Tensor logits, Tensor logit_offsets, Tensor draft_tokens, "
+        "Tensor spec_k, Tensor temperatures, Tensor top_ks, Tensor top_ps, "
+        "Tensor min_ps, Tensor seeds, Tensor offsets, Tensor ignore_eos, "
+        "Tensor eos_ids, Tensor(a!) packed_out) -> ()");
 #ifdef TND_ENABLE_FP8_GEMM
   // FP8 W8A8: row-wise e4m3 quant (weight load-time + activation runtime) and
   // the cuBLASLt FP8 GEMM (+ dequant fallback below SM89). See
@@ -2407,6 +2524,7 @@ TORCH_LIBRARY_IMPL(tnd_paged, CUDA, m) {
   m.impl("apply_grammar_penalty", &apply_grammar_penalty_torch);
   m.impl("fused_greedy_sample", &fused_greedy_sample_torch);
   m.impl("fused_sample", &fused_sample_torch);
+  m.impl("spec_verify", &spec_verify_torch);
 #ifdef TND_ENABLE_FP8_GEMM
   m.impl("fp8_quantize_rows", &fp8_quantize_rows_torch);
   m.impl("fp8_w8a8_linear", &fp8_w8a8_linear_torch);

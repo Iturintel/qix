@@ -63,30 +63,61 @@ inline GilClock::time_point gil_request_time() {
     return kStepProfile ? GilClock::now() : GilClock::time_point{};
 }
 
+// Milliseconds inside the open GilHoldMarks of this thread that belong to no
+// open mark's own hold: a nested mark's whole span (it records its own hold),
+// plus the waits a callback reported with the GIL released. A mark subtracts
+// what this counter grew by while it was open. Thread-local: the serve loop's
+// driver thread is the only caller of a bridge site, and a nested site (the
+// early collect inside a launch, `tnd.step_hooks`) runs on that same thread.
+thread_local double tls_gil_excluded_ms = 0.0;
+
 // Declared right AFTER `py::gil_scoped_acquire`, so its destructor runs while
 // the GIL is still held. It hands STEP_PROFILE.record_gil(site, rows, wait_ms,
-// hold_ms) one acquisition: wait = request to acquired, hold = acquired to
-// this destructor. A failure inside the instrument is swallowed: it never
-// breaks or masks a step.
+// hold_ms) one acquisition: wait = request to acquired; hold = acquired to
+// this destructor, minus the time the GIL was not held by this site:
+// - `add_released_ms`: a wait the Python callback reported doing with the GIL
+//   released (`forward_collect`'s `ev.synchronize()`, key `gil_released_ms`).
+// Before 2026-12-17 that wait was counted as hold: had
+//   gil_hold_collect p90 = 25.60 ms, the same as bridge_collect p90 = 25.60 ms.
+// - a nested GilHoldMark's span (the early collect inside a launch), which that
+//   mark records itself.
+// The GPU wait itself stays visible as `bridge_collect` (model_runner.py).
+// A failure inside the instrument is swallowed: it never breaks or masks a step.
 class GilHoldMark {
   public:
     GilHoldMark(const char* site, GilClock::time_point requested, int32_t rows)
         : site_(site), requested_(requested), rows_(rows) {
-        if (kStepProfile) acquired_ = GilClock::now();
+        if (kStepProfile) {
+            acquired_ = GilClock::now();
+            excluded_at_open_ = tls_gil_excluded_ms;
+        }
     }
     GilHoldMark(const GilHoldMark&) = delete;
     GilHoldMark& operator=(const GilHoldMark&) = delete;
 
     void set_rows(int32_t rows) { rows_ = rows; }
 
+    // Time the callback spent with the GIL released (it reports it; a C++ timer
+    // cannot see a release inside Python). Ignored when negative or not finite.
+    void add_released_ms(double ms) {
+        if (kStepProfile && ms > 0.0 && ms < 1e12) released_ms_ += ms;
+    }
+
     ~GilHoldMark() {
         if (!kStepProfile) return;
         const auto released = GilClock::now();
+        using Ms = std::chrono::duration<double, std::milli>;
+        const double span_ms = Ms(released - requested_).count();
+        const double nested_ms = tls_gil_excluded_ms - excluded_at_open_;
+        // To the enclosing mark, if any, this whole span is excluded: this mark
+        // files its own hold. Set before any early return, so an error path
+        // still keeps the enclosing mark's count right.
+        tls_gil_excluded_ms = excluded_at_open_ + span_ms;
         // A pending Python error belongs to the step; do not clobber it.
         if (PyErr_Occurred() != nullptr) return;
-        using Ms = std::chrono::duration<double, std::milli>;
         const double wait_ms = Ms(acquired_ - requested_).count();
-        const double hold_ms = Ms(released - acquired_).count();
+        double hold_ms = Ms(released - acquired_).count() - nested_ms - released_ms_;
+        if (hold_ms < 0.0) hold_ms = 0.0;
         try {
             // Leaked on purpose: a py::object destroyed at process exit would
             // need the GIL after the interpreter is gone.
@@ -108,6 +139,8 @@ class GilHoldMark {
     GilClock::time_point requested_;
     GilClock::time_point acquired_{};
     int32_t rows_;
+    double excluded_at_open_ = 0.0;
+    double released_ms_ = 0.0;
 };
 
 // Wrap a raw pinned pointer as a numpy array WITHOUT copying or owning the
@@ -190,6 +223,9 @@ struct BatchDictCache {
     CachedArray row_token_in_flight;
     CachedArray spec_k, spec_slots, row_shift_from_carry;
     CachedArray req_slot;
+    CachedArray slot_owner;
+    CachedArray ckpt_restore_plane;
+    CachedArray ckpt_save_plane;
     CachedArray graph_plan, row_plans;
     bool host_keys = false;  // the dict holds the host tier's copy lists
     bool initialized = false;
@@ -287,6 +323,29 @@ void fill_batch_dict(BatchDictCache& c,
         d["req_slots"] = c.req_slot.view_1d<int32_t>(b.req_slot, b.num_reqs);
     } else if (d.contains("req_slots")) {
         PyDict_DelItemString(d.ptr(), "req_slots");
+    }
+    // The slot owner table (BatchAssembler::set_slot_owner_table), one entry
+    // per request slot; null unless enabled.
+    if (b.slot_owner != nullptr) {
+        d["slot_owner"] = c.slot_owner.view_1d<int32_t>(b.slot_owner, b.slot_owner_len);
+    } else if (d.contains("slot_owner")) {
+        PyDict_DelItemString(d.ptr(), "slot_owner");
+    }
+    // The checkpoint plane each row restores before the forward (state
+    // checkpoints on, SchedulerCore admission), -1 for none.
+    if (b.ckpt_restore_plane != nullptr) {
+        d["ckpt_restore_plane"] =
+            c.ckpt_restore_plane.view_1d<int32_t>(b.ckpt_restore_plane, b.num_reqs);
+    } else if (d.contains("ckpt_restore_plane")) {
+        PyDict_DelItemString(d.ptr(), "ckpt_restore_plane");
+    }
+    // The checkpoint plane each row's slot is copied into before the forward
+    // (SchedulerCore::hand_restore_planes_), -1 for none.
+    if (b.ckpt_save_plane != nullptr) {
+        d["ckpt_save_plane"] =
+            c.ckpt_save_plane.view_1d<int32_t>(b.ckpt_save_plane, b.num_reqs);
+    } else if (d.contains("ckpt_save_plane")) {
+        PyDict_DelItemString(d.ptr(), "ckpt_save_plane");
     }
 
     // The step's CUDA-graph plan (csrc/core/graph_planner.h), raw bytes for
@@ -558,6 +617,10 @@ int32_t collect_into(const py::object& collect_cb, int32_t slot, uint64_t* out_r
     GilHoldMark gil_mark("collect", gil_requested, 0);
     try {
         py::dict result = collect_cb(slot).cast<py::dict>();
+        // The callback's wait with the GIL released (`forward_collect`); sent
+        // only under TND_STEP_PROFILE, so the lookup runs only then.
+        if (kStepProfile && result.contains("gil_released_ms"))
+            gil_mark.add_released_ms(result["gil_released_ms"].cast<double>());
         auto req_ids_arr = result["req_ids"].cast<py::array_t<uint64_t>>();
         auto tokens_arr = result["tokens"].cast<py::array_t<int32_t>>();
         auto finished_arr = result["finished"].cast<py::array_t<bool>>();

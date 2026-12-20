@@ -240,6 +240,17 @@ class AutoConfigRespectsExplicitFlag(unittest.TestCase):
         from tnd.serve import _auto_chunk_budget
         self.assertEqual(_auto_chunk_budget(128, 3350.0), 512)
 
+    def test_a_model_split_over_gpus_takes_the_step_budget(self):
+        """TP/EP > 1: the one-GPU chunk table does not apply (8xH200 GLM-5.2-FP8,
+        2026-09-28: 512-token chunks at ~135 ms a step held output to 61 tok/s)."""
+        from tnd.serve import _auto_chunk_budget
+        self.assertEqual(_auto_chunk_budget(128, 4800.0, ranks=8, step_tokens=8192), 8192)
+        self.assertEqual(_auto_chunk_budget(16, 4800.0, ranks=2, step_tokens=4096), 4096)
+        # one GPU keeps the measured table, whatever the step budget
+        self.assertEqual(_auto_chunk_budget(128, 4800.0, ranks=1, step_tokens=8192), 512)
+        # no step budget known: the table again, never 0
+        self.assertEqual(_auto_chunk_budget(128, 4800.0, ranks=8, step_tokens=0), 512)
+
 
 class AutoConfigPublishesChunkBudget(unittest.TestCase):
     """A derived chunk budget must reach the engine, not just `args`.
@@ -275,6 +286,70 @@ class AutoConfigPublishesChunkBudget(unittest.TestCase):
             self.assertEqual(a.max_prefill_tokens, 512)
             self.assertEqual(os.environ.get("TND_MAX_PREFILL_TOKENS"), "512",
                              "derived chunk budget never reached the engine")
+
+    def _gpt_oss_chunk(self, cc="9.0", *, flag=None, env=None, ranks=1, cap=8192,
+                       hf_over=None):
+        """`_apply_auto_config` on a gpt-oss-120b config (1x GPU of compute capability ``cc``,
+        128 rows). Returns ``(args, TND_MAX_PREFILL_TOKENS after the call, the log text)``."""
+        from tnd import serve as S
+        hf = dict(model_type="gpt_oss", architectures=["GptOssForCausalLM"],
+                  num_hidden_layers=36, num_key_value_heads=8, num_attention_heads=64,
+                  head_dim=64, hidden_size=2880, intermediate_size=2880,
+                  vocab_size=201088, sliding_window=128,
+                  layer_types=["sliding_attention", "full_attention"] * 18)
+        hf.update(hf_over or {})
+        a = types.SimpleNamespace(
+            max_num_seqs=128, expected_seq_len=1_225, max_prefill_tokens=flag,
+            max_num_batched_tokens=cap, quantization="skip", model="unused",
+            model_revision=None, trust_remote_code=False, gpu_memory_utilization=0.85)
+        with _no_chunk_env(), self.assertLogs("tnd.serve", level="INFO") as logs, \
+             mock.patch.object(S, "_device_profile", return_value={
+                 "name": "NVIDIA H100 80GB HBM3", "vram_gb": 80.0,
+                 "bandwidth_gbs": 3350.0, "sms": 132, "cc": cc}), \
+             mock.patch.object(S, "_estimate_pool_tokens", return_value=213_504), \
+             mock.patch.object(S, "_serving_ranks", return_value=ranks), \
+             mock.patch.object(S, "_v41_hf_config", return_value=types.SimpleNamespace(**hf)):
+            os.environ.update(env or {})
+            S._apply_auto_config(a, explicit_max_num_seqs=True)
+            published = os.environ.get("TND_MAX_PREFILL_TOKENS")
+        return a, published, "\n".join(logs.output)
+
+    def test_gpt_oss_chunk_is_derived_with_its_measurement_and_others_keep_the_table(self):
+        """gpt-oss on one GPU gets the 8,192-token chunk (Jira +16 % requests on
+        1x H100), and the log line names that measurement. A card other than the H100 gets the
+        same value labelled UNMEASURED. A dense Qwen2.5 config keeps the dense table."""
+        a, published, log = self._gpt_oss_chunk()
+        self.assertEqual((a.max_prefill_tokens, published), (8192, "8192"))
+        self.assertIn("max_prefill_tokens=8192", log)
+        self.assertIn("8,192 gave +17% requests", log)
+        self.assertNotIn("UNMEASURED on cc", log)
+        a, _, log = self._gpt_oss_chunk("10.0")
+        self.assertEqual(a.max_prefill_tokens, 8192)
+        self.assertIn("UNMEASURED on cc 10.0", log)
+        # Qwen2.5-7B shapes: the table of `_auto_chunk_budget`, unchanged (512 at 128 rows
+        # on a >2,000 GB/s card, 1,024 from 256 rows)
+        a, _, log = self._gpt_oss_chunk(hf_over=dict(model_type="qwen2", architectures=[
+            "Qwen2ForCausalLM"], layer_types=None, sliding_window=None))
+        self.assertEqual(a.max_prefill_tokens, 512)
+        self.assertNotIn("8,192 gave +17% requests", log)
+        from tnd.serve import _auto_chunk_budget
+        self.assertEqual(_auto_chunk_budget(512, 3350.0), 1024)
+
+    def test_gpt_oss_chunk_yields_to_the_operator_the_step_cap_and_extra_gpus(self):
+        """The flag and a pre-set `TND_MAX_PREFILL_TOKENS` win over the derived chunk; a step
+        cap below the chunk holds it; a model on 2+ GPUs does not take the one-GPU value."""
+        a, published, log = self._gpt_oss_chunk(flag=2048)
+        self.assertEqual((a.max_prefill_tokens, published), (2048, None))
+        self.assertNotIn("8,192 gave +17% requests", log)
+        a, published, _ = self._gpt_oss_chunk(env={"TND_MAX_PREFILL_TOKENS": "3000"})
+        self.assertEqual((a.max_prefill_tokens, published), (None, "3000"))
+        a, published, log = self._gpt_oss_chunk(cap=4096)
+        self.assertEqual((a.max_prefill_tokens, published), (4096, "4096"))
+        self.assertIn("held to --max-num-batched-tokens 4096", log)
+        a, _, log = self._gpt_oss_chunk(ranks=2)
+        self.assertEqual(a.max_prefill_tokens, 8192)        # the step budget, by the generic rule
+        self.assertNotIn("8,192 gave +17% requests", log)
+        self.assertIn("the model spans 2 GPUs", log)
 
     def _v4(self, flag=None, **env):
         """`begin_auto_prefill_budget` then `_apply_auto_config` on a DeepSeek-V4

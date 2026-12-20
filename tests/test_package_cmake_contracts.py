@@ -43,10 +43,10 @@ class PackageCMakeContractsTest(unittest.TestCase):
             ("80;86;89;90", "13.0", "80;86;89;90"),
             ("80;86;89;90;100", "12.8", "80;86;89;90;100"),
             ("80;86;89;90;100;103", "12.9", "80;86;89;90;100;103"),
-            ("", "12.8", "70;75;80;86;89;90;100"),
-            ("", "12.9", "70;75;80;86;89;90;100;103"),
-            ("", "12.7", "70;75;80;86;89;90"),
-            ("", "13.0", "75;80;86;89;90;100;103"),
+            ("", "12.8", "80;89;90;100;120"),
+            ("", "12.9", "80;89;90;100;103;120"),
+            ("", "12.7", "80;89;90"),
+            ("", "13.0", "80;89;90;100;103;120"),
         )
         for requested, toolkit, expected in cases:
             with self.subTest(requested=requested, toolkit=toolkit):
@@ -183,7 +183,7 @@ class PackageCMakeContractsTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            expected = "70;75;80;86;89;90;100;103"
+            expected = "80;89;90;100;103;120"
             for configure_number in (1, 2):
                 with self.subTest(configure=configure_number):
                     result = subprocess.run(

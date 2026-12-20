@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import math
 import os
 import weakref
 from dataclasses import dataclass
@@ -453,14 +454,113 @@ def dynamic_budget_on(env=None) -> bool:
 
 
 def budget_floor_rows(top_rows: int, env=None) -> int:
-    """The prompt rows per step the KV growth must always leave room for:
-    ``TND_PROMPT_BUDGET_FLOOR`` when set, else half the startup budget, at least one
-    rung. 1x B200, V4-Flash: 8,192 of 16,384 (16,384 against 8,192 measured +5 % on
-    the no-cache cell at c32 and +7.5 % at c128, 2026-11-22)."""
+    """The prompt rows per step the KV growth must always leave room for when no step
+    price exists: ``TND_PROMPT_BUDGET_FLOOR`` when set, else half the startup budget, at
+    least one rung. 1x B200, V4-Flash: 8,192 of 16,384 (16,384 against 8,192 measured
+    +5 % on the no-cache cell at c32 and +7.5 % at c128, 2026-11-22). A server that has
+    the start-up step-price table takes `priced_floor_rows` instead
+    (`Grower.set_step_price`); this half is the floor until the table arrives and the
+    floor of a model that has none."""
     env = os.environ if env is None else env
     raw = env.get("TND_PROMPT_BUDGET_FLOOR")
     floor = int(raw) if raw else int(top_rows) // 2
     return max(BUDGET_RUNG_ROWS, min(int(top_rows), floor))
+
+
+#: The floor rung when no step price exists (`Grower.attach`'s ``no_price_floor``):
+#: half the startup budget (`budget_floor_rows`; measured on V4-Flash), or the top rung.
+NO_PRICE_FLOOR_HALF = "half"
+NO_PRICE_FLOOR_TOP = "top"
+NO_PRICE_FLOORS = (NO_PRICE_FLOOR_HALF, NO_PRICE_FLOOR_TOP)
+
+_TOP_WHY = ("the top rung, a hybrid linear-attention model's chunk is not halved without a price "
+            "(1x H200, Qwen3.6-35B-A3B: the 2026-12-15 run had 8,192 rows 10-14 % cheaper per "
+            "prompt token than 4,096; the 2026-12-16 run ran 4,096 rows for want of an 8,192 "
+            "price: 21.9k fresh prompt tok/s at c128, vLLM 47.2k with 8,192-row chunks)")
+
+
+def no_price_floor_rows(top_rows: int, mode: str = NO_PRICE_FLOOR_HALF) -> tuple[int, str]:
+    """``(floor rows, why)``: the floor when no step price exists to choose it.
+
+    ``"half"``: `budget_floor_rows` (the env value is not read: `Grower._choose_floor` has
+    taken it already), the floor measured on DeepSeek-V4-Flash, 1x B200. ``"top"``: the top
+    rung, for a hybrid linear-attention model (Qwen3.6): its 8,192-row chunk is the faster one
+    where a price exists, so KV growth does not cut it for want of one. A mode other than
+    these raises ``ValueError``. Neither is above ``top_rows``: `budget_floor_rows` never goes
+    below one rung (2,048), so a ladder topped under it takes its top."""
+    if mode == NO_PRICE_FLOOR_HALF:
+        return min(int(top_rows), budget_floor_rows(top_rows, env={})), "half the startup budget"
+    if mode == NO_PRICE_FLOOR_TOP:
+        return int(top_rows), _TOP_WHY
+    raise ValueError(f"no_price_floor must be one of {NO_PRICE_FLOORS}, not {mode!r}")
+
+
+def _usable_ms(ms) -> float | None:
+    """``ms`` as a float when it is a finite positive step time, else None."""
+    try:
+        v = float(ms)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def priced_floor_rows(ladder, top_rows: int, step_ms, pool_bytes: int,
+                      no_price_floor: str = NO_PRICE_FLOOR_HALF) -> tuple[int, str]:
+    """``(floor rows, reason)``: the smallest prompt chunk the KV growth may cut the step to,
+    from the measured price of a step, so growth never trades a chunk that is measurably
+    faster for a small gain in KV.
+
+    ``ladder``: ``[(rows, bytes)]`` as `budget_ladder` returns it, ``top_rows`` its top rung.
+    ``step_ms(rows)``: the measured ms of a step with that many prompt tokens (None where
+    unpriced). ``pool_bytes``: the mapped KV pool.
+
+    For each rung ``r`` below the top, walking down from it:
+
+    * ``loss(r) = (step_ms(r) / r) / (step_ms(top) / top) - 1``: the extra time each prompt
+      token takes at ``r`` rows;
+    * ``gain(r) = (bytes(top) - bytes(r)) / pool_bytes``: the KV that cutting the step to ``r``
+      frees, as a share of the pool.
+
+    The floor is the lowest rung reached while ``loss <= gain``; the walk stops at the first
+    rung where the loss is larger, or where the rung has no price. No rung passes: the top.
+    1x H200, Qwen3.6-35B-A3B (2026-12-15, build d9cf641): the half-budget
+    floor cut the chunk from 8,192 to 4,096 rows for 0.37 GiB (+1.5 % of the pool) while the
+    start-up price table had 8,192 rows 10-14 % cheaper per prompt token than 4,096. With
+    that loss against that gain the walk stops at once and keeps 8,192.
+
+    No ladder, no pool size or no price at the top rung: `no_price_floor_rows` for
+    ``no_price_floor`` (``"half"``, half the budget, by default; ``"top"``, the top rung, for a
+    hybrid linear-attention model), and a reason that says why. The floor is a rung, never
+    below `BUDGET_RUNG_ROWS` and never above ``top_rows``."""
+    top = int(top_rows)
+    rungs = sorted((int(r), int(b)) for r, b in ladder if 0 < int(r) <= top)
+    fallback, fallback_why = no_price_floor_rows(top, no_price_floor)
+    if not rungs or int(pool_bytes) <= 0:
+        return fallback, f"no ladder or pool size to price a floor: {fallback_why}"
+    top_rung, top_bytes = rungs[-1]
+    top_ms = _usable_ms(step_ms(top_rung))
+    if top_ms is None:
+        return fallback, f"no step price at the {top_rung}-row top rung: {fallback_why}"
+    top_cost = top_ms / top_rung
+    floor = top_rung
+    reason = f"{top_rung} rows is the only rung"
+    for rows, nbytes in reversed(rungs[:-1]):
+        ms = _usable_ms(step_ms(rows))
+        if ms is None:
+            reason = f"stopped at the {rows}-row rung: no step price there"
+            break
+        loss = (ms / rows) / top_cost - 1.0
+        gain = (top_bytes - nbytes) / float(pool_bytes)
+        if loss > gain:
+            reason = (f"stopped at the {rows}-row rung: each prompt token takes {100 * loss:.1f} % "
+                      f"more time than at {top_rung} rows, and the {rows}-row step frees "
+                      f"{100 * gain:.1f} % of the KV pool")
+            break
+        floor = rows
+        reason = (f"every rung down to {rows} rows: at {rows} rows each prompt token takes "
+                  f"{100 * loss:.1f} % more time than at {top_rung} rows, and the step frees "
+                  f"{100 * gain:.1f} % of the KV pool")
+    return min(top, max(BUDGET_RUNG_ROWS, floor)), reason
 
 
 def budget_ladder(top_rows: int, extra_rows: int, margin) -> list[tuple[int, int]]:
@@ -516,10 +616,16 @@ class Grower:
         self.refused = None     # estimate of the last release that bought nothing
         # the engine's prompt budget per step (`attach_budget`); None: fixed budget
         self.budget = None
+        self.ladder: list = []  # [(rows, bytes)] handed to the engine (`attach_budget`)
+        # the floor when no step price exists (`attach`, `no_price_floor_rows`)
+        self.no_price_floor = NO_PRICE_FLOOR_HALF
+        self.floor_rows = 0     # the floor rung's rows, and what it needs free (`_choose_floor`)
         self.floor_bytes = 0
         self.block_bytes = 0
         self.chunk_blocks = 1
         self.demand_grows = 0
+        # bytes ``keep`` holds above the probe's top rung, added to every rung (`attach_budget`)
+        self.serve_extra = 0
         self.share = 0          # bytes outside `util` the budget's room leaves (`_kept_share`)
         # What serving takes outside the pool after
         # the settle, and the room it is owed (`_grow_for_demand`, `note_capture`)
@@ -543,12 +649,18 @@ class Grower:
         return self.keep
 
     def attach(self, grow, cap=None, keep_util_share: bool | None = None, why: str = "",
-               budget=None) -> None:
+               budget=None, no_price_floor: str = NO_PRICE_FLOOR_HALF) -> None:
         """Hand over the engine. With the util share dropped the pool grows here,
         before the first request (`settle`), and with ``budget`` (the engine's
         ``set_prompt_memory_ladder`` / ``set_prompt_memory_room`` /
         ``prompt_memory_decision``) the engine then picks each step's prompt rows
-        (`attach_budget`)."""
+        (`attach_budget`).
+
+        ``no_price_floor``: the budget's floor rung while no step price exists
+        (`no_price_floor_rows`): ``"half"`` the startup budget, or ``"top"`` for a hybrid
+        linear-attention model, whose full chunk the growth then never cuts for want of a price."""
+        no_price_floor_rows(self.rows, no_price_floor)      # a bad mode raises before any growth
+        self.no_price_floor = no_price_floor
         self.grow_engine, self.cap_engine = grow, cap
         if keep_util_share is not None:
             self.keep_util_share = bool(keep_util_share)
@@ -588,21 +700,42 @@ class Grower:
         free device bytes beyond the mapped pool. When the KV the engine needs
         outgrows the pool, it sizes the step for the room left after the growth
         and asks for the growth; `tick` maps it at the next forward. The pool never
-        takes the room below the floor rung (`budget_floor_rows`).
+        takes the room below the floor rung (`_choose_floor`: ``TND_PROMPT_BUDGET_FLOOR``,
+        else the start-up step price (`set_step_price`), and until it comes, or where it has
+        none at the top rung, the no-price floor: half the budget, or the top rung for a hybrid
+        model (`no_price_floor_rows`)).
 
         When the pool keeps the GPU share outside ``util`` (`kv_growth_keeps_util_share`:
         expert or tensor parallelism, or an operator's ``--gpu-memory-utilization``), the
         room is the free memory less that share (`_kept_share`), so neither a step nor a
         growth takes it. Before 2026-11-23 the budget was attached only without the
         share, so an EP rank kept its startup budget; under EP the ranks also take the smallest rows over the group (convoy
-        wire v6, `SchedulerCore::set_group_prompt_cap`)."""
+        wire v6, `SchedulerCore::set_group_prompt_cap`).
+
+        Every rung also pays ``serve_extra``: what ``keep`` holds above the probe's top rung.
+        ``keep`` is what the settle leaves free (`measured_serve_step`, `_settle_probe_cache`):
+        the measured serving steps, whose decode rows each take logits and sampling buffers,
+        and the state a start from the probe cache has not made yet. The probe's rungs price
+        prompt rows only. That part does not shrink with the prompt rows, so it is the same
+        on every rung, and the floor's price (`priced_floor_rows`) reads only differences
+        between rungs, so the floor does not move. Before 2026-12-16 the rungs left it out, so
+        a demand growth took the room down to the probe's floor rung. 1x H200, Qwen3-30B-A3B,
+        the settle kept 1.47 GiB (664 decode rows beside a 1,024-token
+        prompt), the floor rung was 0.14 GiB, and the growth took 1.34 GiB. Then 21 steps
+        ran out of memory in 88 s (2 MiB asked, 1.69 MiB free), and the next GEMM failed
+        with ``CUBLAS_STATUS_EXECUTION_FAILED``, so the server exited."""
         from tnd.memory_probe import step_margin
         extra = max(0, self.step_rows - self.rows)
         ladder = budget_ladder(self.rows, extra,
                                lambda r, sr: step_margin(r, self.probe, sr))
-        floor = budget_floor_rows(self.rows)
+        self.serve_extra = max(0, int(self.keep) - int(ladder[-1][1])) if ladder else 0
+        if self.serve_extra:
+            ladder = [(r, b + self.serve_extra) for r, b in ladder]
+        self.ladder = ladder
+        floor, rule = self._choose_floor(None)
         budget.set_prompt_memory_ladder(ladder, floor)
-        self.floor_bytes = next((b for r, b in ladder if r >= floor), ladder[-1][1])
+        self.floor_rows = floor
+        self.floor_bytes = self._floor_bytes(floor)
         sp = self.space
         k = min(1024, sp.capacity - sp.blocks)
         if k > 0:       # what the next blocks cost, granule rounding included
@@ -618,15 +751,66 @@ class Grower:
         room = max(0, free - self.share)
         logger.info("prompt budget per step: the engine picks %d-%d rows from the memory the "
                     "KV pool leaves (room %.2f GiB%s; a %d-row step needs %.2f GiB, the %d-row "
-                    "floor %.2f GiB); the pool may grow into that margin by %.2f GiB when the "
-                    "KV it needs outgrows %d blocks, %.2f GiB at a time "
+                    "floor %.2f GiB: %s%s); the pool may grow into that margin by %.2f GiB when "
+                    "the KV it needs outgrows %d blocks, %.2f GiB at a time "
                     "(TND_PROMPT_BUDGET_DYNAMIC=0 keeps %d fixed)",
                     ladder[0][0], self.rows, room / GIB,
                     (f", the {self.share / GIB:.2f} GiB outside util {self.util:g} kept"
                      if self.share else ""),
                     self.rows, ladder[-1][1] / GIB,
-                    floor, self.floor_bytes / GIB, max(0, room - self.floor_bytes) / GIB,
+                    floor, self.floor_bytes / GIB, rule,
+                    (f"; every rung counts {self.serve_extra / GIB:.2f} GiB the serving steps "
+                     "measured beyond the probe (decode rows, state not made yet)"
+                     if self.serve_extra else ""),
+                    max(0, room - self.floor_bytes) / GIB,
                     sp.blocks, self.chunk_blocks * self.block_bytes / GIB, self.rows)
+
+    def _floor_bytes(self, floor: int) -> int:
+        """What a step of the ``floor`` rung needs free: the bytes of the smallest rung at or
+        above it, the top rung's when it is above them all (as the engine reads the ladder)."""
+        return next((b for r, b in self.ladder if r >= floor), self.ladder[-1][1])
+
+    def _choose_floor(self, step_ms) -> tuple[int, str]:
+        """``(floor rows, rule)``: the rung the pool's growth must leave room for, and what
+        chose it, in this order: ``TND_PROMPT_BUDGET_FLOOR`` when set, else the start-up step
+        price (`priced_floor_rows`, when ``step_ms`` is given), else the no-price floor
+        (`no_price_floor_rows`: half the budget, or the top rung for a hybrid model)."""
+        raw = os.environ.get("TND_PROMPT_BUDGET_FLOOR")
+        if raw:
+            return budget_floor_rows(self.rows), f"TND_PROMPT_BUDGET_FLOOR={raw}"
+        if step_ms is not None:
+            rows, why = priced_floor_rows(self.ladder, self.rows, step_ms,
+                                          self.space.mapped_bytes(), self.no_price_floor)
+            return rows, f"start-up step price, {why}"
+        rows, why = no_price_floor_rows(self.rows, self.no_price_floor)
+        return rows, f"{why}, no step price yet"
+
+    def set_step_price(self, step_ms) -> int | None:
+        """Re-derive the floor rung from the start-up step-price table, which comes after
+        `attach_budget`: `GenerationModelRunner.price_mixed_routes` times dummy steps on the
+        settled pool, so the first floor is the no-price one (`no_price_floor_rows`).
+        ``step_ms(rows)``: the measured ms of a step with that many prompt tokens (None where
+        unpriced). When the floor moves, the engine gets the ladder again with the new floor
+        rung and `floor_bytes` follows, so `_grow_for_demand` and `capture_room` leave the new
+        floor's room. ``TND_PROMPT_BUDGET_FLOOR`` still wins. Returns the floor in rows; None
+        when no budget is attached (a fixed budget has no floor).
+
+        1x H200, Qwen3.6 (2026-12-15): the half-budget floor let the
+        growth cut the chunk from 8,192 to 4,096 rows for +1.5 % of the pool's KV, while the
+        price table had 8,192 rows 10-14 % cheaper per prompt token."""
+        if self.budget is None:
+            return None
+        floor, rule = self._choose_floor(step_ms)
+        before = self.floor_rows
+        if floor != before:
+            self.budget.set_prompt_memory_ladder(self.ladder, floor)
+            self.floor_rows = floor
+            self.floor_bytes = self._floor_bytes(floor)
+        logger.info("prompt budget floor: %d rows%s (%s); the pool's growth leaves room for a "
+                    "%d-row step, %.2f GiB",
+                    floor, "" if floor == before else f", was {before}", rule, floor,
+                    self.floor_bytes / GIB)
+        return floor
 
     def _kept_share(self, total: int) -> int:
         """Bytes of a ``total``-byte GPU outside ``util`` that the budget's room leaves
@@ -854,8 +1038,10 @@ class Grower:
         return cost
 
     def _rows_that_fit(self, avail: int) -> int:
+        """The prompt rows whose probe price fits ``avail`` after ``serve_extra``, the part
+        of a serving step that does not shrink with its prompt rows (`attach_budget`)."""
         from tnd.memory_probe import prefill_rows_within
-        return prefill_rows_within(avail, self.rows, self.probe)
+        return prefill_rows_within(max(0, int(avail) - self.serve_extra), self.rows, self.probe)
 
     def _set_cap(self, rows: int) -> None:
         """Cap prompt steps at ``rows`` when that is below the probe's rows (memory

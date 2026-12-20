@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -44,6 +45,42 @@ TEST(ServeLoop, BatchesConcurrentRequestsIntoOneStep) {
   loop.run_until_drained_for_test(/*max_steps=*/12);
   EXPECT_GE(max_num_reqs.load(), 3);          // THE batching invariant
   for (auto& s : sinks) EXPECT_GT(s->deltas.size(), 0u);
+}
+// A model runner that cannot restore a request's state calls undo_failed_rows from
+// the forward and drops the row from its output. The loop applies the rewind after
+// the forward returns: the request recomputes from token 0 and still finishes.
+TEST(ServeLoop, ARowRewoundFromTheForwardRecomputesAndFinishes) {
+  ServeLoop *lp = nullptr;
+  int calls = 0, recomputes = 0;
+  ForwardSampleFn stub = [&](const tnd::BatchAssembler::AssembledBatch& b,
+      const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*, const RowSampling*,
+      uint64_t* rid, int32_t* tok, bool* fin,
+      int32_t*, int32_t*, int32_t*) -> int32_t {
+    const int call = calls++;
+    if (call == 0) {
+      const uint64_t id = b.req_ids[0];
+      const int32_t n = b.query_start_loc[1] - b.query_start_loc[0];
+      const uint8_t requeue = 1;
+      lp->undo_failed_rows(&id, &n, &requeue, 1);
+      return 0;                               // the runner dropped the row
+    }
+    if (call == 1 && b.seq_lens[0] == 3) ++recomputes;
+    for (int i = 0; i < b.num_reqs; ++i) { rid[i] = b.req_ids[i]; tok[i] = 5; fin[i] = false; }
+    return b.num_reqs;
+  };
+  DecodeFn decode = [](const std::vector<int32_t>& ids) {
+    std::string s; for (size_t i = 0; i < ids.size(); ++i) s += 'x'; return s; };
+  ServeConfig cfg; cfg.num_blocks = 256; cfg.max_num_seqs = 8; cfg.max_num_tokens = 4096;
+  ServeLoop loop(cfg, stub, decode);
+  lp = &loop;
+  loop.open_for_test();
+  auto sink = std::make_shared<CollectingSink>();
+  ServerSamplingParams sp; sp.max_new_tokens = 3;
+  loop.submit({1, 2, 3}, sp, sink);
+  loop.run_until_drained_for_test(/*max_steps=*/12);
+  EXPECT_EQ(recomputes, 1);                   // the retried step prefills all 3 prompt tokens
+  EXPECT_GT(sink->deltas.size(), 0u);
+  EXPECT_TRUE(loop.idle_for_test());
 }
 // Per-row seeds. Two requests with IDENTICAL sampling params -- so they share a
 // cohort and are co-batched, which is the whole point -- but DIFFERENT seeds.
@@ -357,6 +394,44 @@ TEST(ServeLoop, SkipSpecialTokensPicksTheDecodePerRequest) {
   ASSERT_TRUE(plain->done); ASSERT_TRUE(raw->done);
   EXPECT_EQ(plain->wait_text(), "xxx");
   EXPECT_EQ(raw->wait_text(), "SSS");
+}
+
+// With a decode-stream factory set, every request gets its own stream, made
+// with its skip_special_tokens; the window decode is not called. A factory
+// that returns no stream leaves the request on the window decode
+// (step H3).
+TEST(ServeLoop, ADecodeStreamFactoryServesEachRequestItsOwnStream) {
+  ForwardSampleFn stub = [](const tnd::BatchAssembler::AssembledBatch& b,
+      const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*, const RowSampling*,
+      uint64_t* rid, int32_t* tok, bool* fin,
+      int32_t*, int32_t*, int32_t*) -> int32_t {
+    for (int i = 0; i < b.num_reqs; ++i) { rid[i] = b.req_ids[i]; tok[i] = 5; fin[i] = false; }
+    return b.num_reqs;
+  };
+  DecodeFn window = [](const std::vector<int32_t>& ids){ return std::string(ids.size(), 'w'); };
+  ServeConfig cfg; ServeLoop loop(cfg, stub, window);
+  std::vector<bool> made;  // skip flag of every stream made
+  loop.set_decode_stream_factory([&made](bool skip) {
+    DecodeStreamFns f;
+    if (!skip) return f;  // no stream: this request stays on the window decode
+    made.push_back(skip);
+    auto steps = std::make_shared<int>(0);
+    f.step = [steps](int32_t, std::string* out) { out->append(1, char('a' + (*steps)++)); return true; };
+    f.flush = [](std::string* out) { out->append("!"); return true; };
+    return f;
+  });
+  loop.open_for_test();
+  auto streamed = std::make_shared<CollectingSink>();
+  auto windowed = std::make_shared<CollectingSink>();
+  ServerSamplingParams sp; sp.max_new_tokens = 3;
+  loop.submit({1,2,3}, sp, streamed);
+  sp.skip_special_tokens = false;
+  loop.submit({1,2,3}, sp, windowed);
+  loop.run_until_drained_for_test(20);
+  ASSERT_TRUE(streamed->done); ASSERT_TRUE(windowed->done);
+  EXPECT_EQ(streamed->wait_text(), "abc!");  // own counter, flush at the end
+  EXPECT_EQ(windowed->wait_text(), "www");
+  EXPECT_EQ(made, std::vector<bool>({true}));
 }
 
 // More requests than max_num_seqs: the queue gives some of them a request
@@ -879,6 +954,68 @@ TEST(ServeLoop, OverlongRequestIsRejectedAndNeverReachesTheForward) {
   EXPECT_EQ(forwarded.count(id_over), 0u) << "rejected request reached the forward";
   EXPECT_EQ(forwarded.count(id_edge), 0u) << "rejected request reached the forward";
   EXPECT_GT(forwarded.count(id_ok), 0u) << "a request that fits must still run";
+}
+
+// A REQUEST PAST THE KV POOL IS REFUSED, EVEN UNDER THE PER-SEQUENCE CAP.
+//
+// The derived cap follows the auto-config's pool estimate, which can be above
+// the pool the runner built (cap 71,360, pool 63,744 tokens, a 70k
+// prompt got 200 with no text) or absent (TP: cap 131,072, pool
+// 50,928 tokens, a 60k prompt waited forever). A sequence needs all its blocks
+// in the pool, so past the pool's ceiling it is refused like one past the cap.
+// While KV growth may still map blocks, the ceiling counts them.
+TEST(ServeLoop, RequestPastTheKvPoolIsRefusedUnderTheCap) {
+  std::mutex seen_mu;
+  std::set<uint64_t> forwarded;
+  ForwardSampleFn stub = [&](const tnd::BatchAssembler::AssembledBatch& b,
+      const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*, const RowSampling*,
+      uint64_t* rid, int32_t* tok, bool* fin, int32_t*, int32_t*, int32_t*) -> int32_t {
+    {
+      std::lock_guard<std::mutex> lk(seen_mu);
+      for (int i = 0; i < b.num_reqs; ++i) forwarded.insert(b.req_ids[i]);
+    }
+    for (int i = 0; i < b.num_reqs; ++i) { rid[i] = b.req_ids[i]; tok[i] = 5; fin[i] = false; }
+    return b.num_reqs;
+  };
+  DecodeFn decode = [](const std::vector<int32_t>& ids) { return std::string(ids.size(), 'x'); };
+
+  // Pool 16 blocks x 16 = 256 tokens; derived per-sequence cap 32 blocks = 512.
+  ServeConfig cfg;
+  cfg.num_blocks = 16; cfg.block_size = 16; cfg.max_num_seqs = 4; cfg.max_num_tokens = 1024;
+  cfg.max_blocks_per_seq = 32;
+  ServeLoop loop(cfg, stub, decode);
+  loop.open_for_test();
+
+  // 300 + 4 tokens: under the cap (512), past the pool (256).
+  const std::string why = loop.length_refusal(300, 4);
+  EXPECT_NE(why.find("KV pool of 256 tokens"), std::string::npos) << why;
+  EXPECT_EQ(loop.length_refusal(250, 6), "");   // 256 tokens: exactly the pool
+  EXPECT_NE(loop.length_refusal(250, 7), "");   // 257 tokens: one block more
+
+  // KV growth may still map 16 blocks: (headroom 260 - floor 100) / 10 bytes,
+  // at most grow_room 16. The ceiling is 32 blocks, so 304 tokens may wait.
+  loop.set_prompt_memory_ladder({{64, 100}}, 64);
+  loop.set_prompt_memory_room(/*headroom=*/260, /*block_bytes=*/10, /*grow_room=*/16,
+                              /*grow_chunk=*/1);
+  EXPECT_EQ(loop.length_refusal(300, 4), "");
+  // Growth stopped (grow_room 0): the ceiling is the pool again.
+  loop.set_prompt_memory_room(260, 10, 0, 1);
+  EXPECT_NE(loop.length_refusal(300, 4), "");
+
+  auto over = std::make_shared<CollectingSink>();
+  ServerSamplingParams sp_over; sp_over.max_new_tokens = 4;
+  const uint64_t id_over = loop.submit(std::vector<int32_t>(300, 7), sp_over, over).id;
+  auto ok = std::make_shared<CollectingSink>();
+  ServerSamplingParams sp_ok; sp_ok.max_new_tokens = 4;
+  const uint64_t id_ok = loop.submit(std::vector<int32_t>(200, 7), sp_ok, ok).id;
+  loop.run_until_drained_for_test(/*max_steps=*/64);
+
+  EXPECT_TRUE(over->done);
+  EXPECT_EQ(over->finish_reason, "prompt_too_long");
+  EXPECT_TRUE(ok->done);
+  std::lock_guard<std::mutex> lk(seen_mu);
+  EXPECT_EQ(forwarded.count(id_over), 0u) << "a request past the pool reached the forward";
+  EXPECT_GT(forwarded.count(id_ok), 0u) << "a request that fits the pool must still run";
 }
 
 // C1: AN EXPLICIT PER-SEQUENCE CAP ABOVE THE KV POOL IS REFUSED AT START.
@@ -2995,4 +3132,158 @@ TEST(ServeLoop, HostRestoreAheadRunsEndToEndWithCallbacksAndOffModeStaysSync) {
   ::unsetenv("TND_KV_STAY_SET");
   ::unsetenv("TND_KV_FIT_CAP");
   ::unsetenv("TND_LPM_SCHEDULING");
+}
+
+// ---- State checkpoint calls from forward_cb ----
+// The model saves and restores its linear-attention state from forward_cb. The
+// step holds no engine lock while forward_ runs, so ServeLoop's checkpoint calls
+// (engine_mu_ inside EngineCore) must not deadlock there. The loop runs on its
+// own thread so a deadlock fails the test after 20 s instead of hanging it. The
+// shared state outlives that thread, which a deadlock would leave behind.
+namespace {
+struct CheckpointProbe {
+  std::unique_ptr<ServeLoop> loop;
+  std::atomic<int> forwards{0};
+  std::atomic<int> saved{0};     // checkpoint_block returned a plane
+  std::atomic<int> bad_ids{0};   // a plane id outside [-1, num_planes)
+  std::atomic<int> restored{0};  // restore_checkpoint returned a plane
+  std::atomic<int> miss_ok{0};   // restore at a block with no checkpoint returned -1
+  std::atomic<int> released{0};
+  int32_t num_planes = 0;
+};
+// A 32-token prompt is two blocks of 16. The probe saves the checkpoint at
+// token 32 from every step, restores it, releases it, and asks for the one at
+// token 16, which no step saves.
+std::shared_ptr<CheckpointProbe> make_checkpoint_probe(int32_t num_planes) {
+  auto probe = std::make_shared<CheckpointProbe>();
+  probe->num_planes = num_planes;
+  CheckpointProbe *raw = probe.get();
+  ForwardSampleFn stub = [raw](const tnd::BatchAssembler::AssembledBatch &b,
+      const ServerSamplingParams &, const std::vector<std::vector<int32_t>> *,
+      const RowSampling *, uint64_t *rid, int32_t *tok, bool *fin,
+      int32_t *, int32_t *, int32_t *) -> int32_t {
+    raw->forwards.fetch_add(1);
+    for (int i = 0; i < b.num_reqs; ++i) {
+      const int32_t idx = b.req_indices[i];
+      const int32_t p = raw->loop->checkpoint_block(idx, 32, /*turn_end=*/false);
+      if (p >= 0) raw->saved.fetch_add(1);
+      if (p < -1 || p >= raw->num_planes) raw->bad_ids.fetch_add(1);
+      if (raw->loop->restore_checkpoint(idx, 32) >= 0) raw->restored.fetch_add(1);
+      if (raw->loop->release_checkpoint(idx, 32)) raw->released.fetch_add(1);
+      if (raw->loop->restore_checkpoint(idx, 16) == -1) raw->miss_ok.fetch_add(1);
+      rid[i] = b.req_ids[i]; tok[i] = 5; fin[i] = false;
+    }
+    return b.num_reqs;
+  };
+  DecodeFn decode = [](const std::vector<int32_t> &ids) { return std::string(ids.size(), 'x'); };
+  ServeConfig cfg; cfg.num_blocks = 256; cfg.max_num_seqs = 8; cfg.max_num_tokens = 4096;
+  probe->loop = std::make_unique<ServeLoop>(cfg, stub, decode);
+  return probe;
+}
+// Runs the request to completion on a worker thread. False: no finish in 20 s.
+bool drive_checkpoint_probe(const std::shared_ptr<CheckpointProbe> &probe) {
+  probe->loop->open_for_test();
+  auto sink = std::make_shared<CollectingSink>();
+  ServerSamplingParams sp; sp.max_new_tokens = 4;
+  std::vector<int32_t> prompt(32);
+  for (int i = 0; i < 32; ++i) prompt[i] = 100 + i;
+  probe->loop->submit(prompt, sp, sink);
+  auto done = std::make_shared<std::promise<void>>();
+  auto fut = done->get_future();
+  std::thread([probe, done] {
+    probe->loop->run_until_drained_for_test(/*max_steps=*/16);
+    done->set_value();
+  }).detach();
+  return fut.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+}
+}  // namespace
+
+TEST(ServeLoop, StateCheckpointCallsFromForwardCbDoNotDeadlock) {
+  auto probe = make_checkpoint_probe(4);
+  probe->loop->set_state_checkpoints(4);
+  ASSERT_TRUE(probe->loop->state_checkpoints_enabled());
+  ASSERT_TRUE(drive_checkpoint_probe(probe)) << "a checkpoint call from forward_cb deadlocked";
+  EXPECT_GE(probe->forwards.load(), 2);
+  EXPECT_EQ(probe->bad_ids.load(), 0);
+  // The prompt's two blocks are hashed after the prefill step, so the decode
+  // steps save a plane, restore it (same block, same plane) and release it.
+  EXPECT_GE(probe->saved.load(), 1);
+  EXPECT_GE(probe->restored.load(), 1);
+  EXPECT_GE(probe->released.load(), 1);
+}
+
+TEST(ServeLoop, RestoreOfABlockWithNoCheckpointIsMinusOne) {
+  auto probe = make_checkpoint_probe(4);
+  probe->loop->set_state_checkpoints(4);
+  // No request yet: a request index and a position nothing saved are both -1.
+  EXPECT_EQ(probe->loop->restore_checkpoint(0, 16), -1);
+  EXPECT_EQ(probe->loop->restore_checkpoint(99, 32), -1);
+  EXPECT_FALSE(probe->loop->release_checkpoint(0, 16));
+  ASSERT_TRUE(drive_checkpoint_probe(probe));
+  // Inside forward_cb: token 16 had no checkpoint on every step that asked.
+  EXPECT_EQ(probe->miss_ok.load(), probe->forwards.load());
+}
+
+TEST(ServeLoop, ZeroStateCheckpointPlanesLeaveCheckpointsOff) {
+  auto probe = make_checkpoint_probe(0);
+  probe->loop->set_state_checkpoints(0);
+  EXPECT_FALSE(probe->loop->state_checkpoints_enabled());
+  ASSERT_TRUE(drive_checkpoint_probe(probe));
+  EXPECT_GE(probe->forwards.load(), 2);
+  EXPECT_EQ(probe->saved.load(), 0);
+  EXPECT_EQ(probe->restored.load(), 0);
+  EXPECT_EQ(probe->released.load(), 0);
+  EXPECT_FALSE(probe->loop->state_checkpoints_enabled());
+}
+
+// A burst of short requests waits past queue_cap() while their blocks fit the
+// pool; a request that does not fit is refused, with the block counts. On 1x
+// RTX 5090 (Qwen3-8B, develop 141c840) the cap was 84 and 44 of 128 concurrent
+// 640-token requests got 503, though the pool held them all.
+TEST(ServeLoop, ShortRequestsWaitPastTheQueueCapWhileTheyFitThePool) {
+  ForwardSampleFn stub = [](const tnd::BatchAssembler::AssembledBatch& b,
+      const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*, const RowSampling*,
+      uint64_t* rid, int32_t* tok, bool* fin,
+      int32_t*, int32_t*, int32_t*) -> int32_t {
+    for (int i = 0; i < b.num_reqs; ++i) { rid[i] = b.req_ids[i]; tok[i] = 5; fin[i] = false; }
+    return b.num_reqs;
+  };
+  DecodeFn decode = [](const std::vector<int32_t>& ids) { return std::string(ids.size(), 'x'); };
+  ServeConfig cfg;
+  cfg.max_num_seqs = 2; cfg.max_num_tokens = 4096;
+  cfg.block_size = 16; cfg.max_blocks_per_seq = 64; cfg.num_blocks = 128;
+  ServeLoop loop(cfg, stub, decode);
+  loop.open_for_test();
+  ASSERT_EQ(loop.queue_cap(), 2) << "max(2 seats, 128 / 64 = 2 full-length sessions)";
+
+  // 120 requests of one block each (3 + 4 tokens), all before the first step.
+  std::vector<std::shared_ptr<CollectingSink>> sinks;
+  for (int i = 0; i < 120; ++i) {
+    auto s = std::make_shared<CollectingSink>();
+    ServerSamplingParams sp; sp.max_new_tokens = 4;
+    ASSERT_TRUE(loop.submit({1, 2, 3}, sp, s).accepted) << "short request " << i << " was refused";
+    sinks.push_back(s);
+  }
+  EXPECT_EQ(loop.num_never_placed(), 120);
+
+  // 3 + 200 tokens = 13 blocks; 120 + 13 > 128, so it is refused.
+  ServerSamplingParams longer; longer.max_new_tokens = 200;
+  auto over = std::make_shared<CollectingSink>();
+  const SubmitResult r = loop.submit({1, 2, 3}, longer, over);
+  ASSERT_TRUE(r.refused);
+  EXPECT_EQ(r.refusal.queue_cap, 120u) << "the requests waiting at the refusal";
+  EXPECT_EQ(r.refusal.requests_ahead, 120u);
+  EXPECT_EQ(r.refusal.blocks_waiting, 120u);
+  EXPECT_EQ(r.refusal.blocks_needed, 13u);
+  EXPECT_EQ(r.refusal.blocks_held, 128u);
+  EXPECT_EQ(loop.num_never_placed(), 120) << "a refusal queues nothing";
+
+  // Placing the burst gives its blocks back: the same request is accepted.
+  loop.run_until_drained_for_test(/*max_steps=*/2000);
+  for (auto& s : sinks) EXPECT_TRUE(s->done);
+  EXPECT_EQ(loop.num_never_placed(), 0);
+  auto again = std::make_shared<CollectingSink>();
+  EXPECT_TRUE(loop.submit({1, 2, 3}, longer, again).accepted);
+  loop.run_until_drained_for_test(/*max_steps=*/2000);
+  EXPECT_TRUE(again->done);
 }

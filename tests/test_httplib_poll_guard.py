@@ -17,13 +17,23 @@ two files of one binary also leaves the linker to keep either build of
 httplib's inline functions: before the fix the test binary listened with a
 backlog of 5 although tnd_node_router was built with 4,096.
 
-The three cases:
+The same v0.18.3 sets SO_REUSEPORT on every listening socket by default. On
+2x RTX 5070 Ti (2026-12-18) a stale tnd-node-router and a new
+tnd-serve both listened on 127.0.0.1:8000, the kernel split the connections,
+and about half the requests got 502. tnd_httplib.h now holds the one bind,
+tnd::http::bind_server, which sets SO_REUSEADDR only.
+
+The four cases:
   1. The change made true: `tnd_httplib` defines CPPHTTPLIB_USE_POLL, and
      tnd_httplib.h is an #error without it.
   2. Every tracked C/C++/CUDA source that includes httplib.h is tnd_httplib.h.
   3. Every CMake command that names `httplib_SOURCE_DIR` or a CPPHTTPLIB_*
      definition belongs to `tnd_httplib`, and no Python package build file
      compiles httplib.
+  4. No engine source outside tnd_httplib.h binds an httplib server itself
+     (bind_to_port, bind_to_any_port, listen(host, port)) or sets its socket
+     options, and bind_server sets SO_REUSEADDR and never SO_REUSEPORT. Test
+     sources under tests/ are left out: their stand-in servers never ship.
 
 CPU only, no skip (tests/CORE_TESTS.txt treats a skip as a failure).
 """
@@ -43,6 +53,13 @@ PY_BUILD_NAMES = {"setup.py", "pyproject.toml", "setup.cfg"}
 _SKIP_DIRS = {".git", "_deps", "node_modules", "old_docs", "results", ".claude"}
 
 _INCLUDE_HTTPLIB = re.compile(r'^\s*#\s*include\s*[<"](?:[\w./-]*/)?httplib\.h[>"]', re.M)
+# An httplib server bound or given socket options outside bind_server:
+# srv.bind_to_port(...), p->bind_to_any_port(...), srv.set_socket_options(...),
+# or srv.listen(host, port). HttpServer::listen() takes no argument and a
+# ::listen(fd, n) system call has no `.` or `->`, so neither matches.
+_SERVER_BIND = re.compile(
+    r"(?:\.|->)\s*(?:bind_to_port|bind_to_any_port|set_socket_options)\s*\("
+    r"|(?:\.|->)\s*listen\s*\(\s*[^)\s]")
 # A CMake command with its arguments. Arguments hold no parentheses here
 # (`${...}` and `$<...>` have none), so one level is enough.
 _CMAKE_COMMAND = re.compile(r"\b([A-Za-z_]\w*)\s*\(([^()]*)\)", re.S)
@@ -159,6 +176,39 @@ class HttplibPollGuard(unittest.TestCase):
                "# target_include_directories(x PRIVATE ${httplib_SOURCE_DIR}) is a comment\n")
         found = [b for n, a in cmake_commands(old) for b in httplib_violations(n, a)]
         self.assertEqual(len(found), 2, found)
+
+    def test_only_bind_server_binds_an_httplib_server(self):
+        binders = []
+        for rel in tracked_files():
+            if Path(rel).suffix not in SOURCE_SUFFIXES or rel == WRAPPER:
+                continue
+            if rel.startswith("tests/"):
+                continue
+            try:
+                text = (REPO / rel).read_text(errors="replace")
+            except OSError:
+                continue
+            if _SERVER_BIND.search(text):
+                binders.append(rel)
+        self.assertEqual(binders, [], "bind through tnd::http::bind_server (tnd_httplib.h), "
+                         "which sets SO_REUSEADDR and never SO_REUSEPORT")
+
+        wrapper = (REPO / WRAPPER).read_text()
+        body = wrapper[wrapper.index("inline void listen_socket_options"):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn("SO_REUSEADDR", body)
+        self.assertNotIn("SO_REUSEPORT", body)
+        self.assertIn("srv.set_socket_options(listen_socket_options);", wrapper)
+
+        # The scanner sees the calls the router and the server made before the fix,
+        # and not the calls that stay allowed.
+        for bad in ('impl_->srv.bind_to_port(cfg_.host, cfg_.port)',
+                    'srv_->bind_to_any_port(host_)',
+                    'svr.listen("0.0.0.0", 8080)',
+                    'srv.set_socket_options(nullptr)'):
+            self.assertTrue(_SERVER_BIND.search(bad), bad)
+        for ok in ('http_->listen();', '::listen(lfd, 64)', 'srv.listen_after_bind();'):
+            self.assertIsNone(_SERVER_BIND.search(ok), ok)
 
 
 if __name__ == "__main__":

@@ -204,6 +204,16 @@ std::optional<NodeProbe> assumed_node(const std::string &spec, std::string *erro
       {"b200", {"NVIDIA B200", 179ull << 30, 10, 0}},
       {"h200", {"NVIDIA H200", 141ull << 30, 9, 0}},
       {"h100", {"NVIDIA H100 80GB HBM3", 80ull << 30, 9, 0}},
+      // The small-GPU nodes (audit 2026-12-16). Memory is the total nvidia-smi lists for the
+      // card, in MiB; no probe of ours has recorded these, so a real node may differ by a few MiB.
+      // The tests build the same GPUs by hand (tests/test_serve_auto.cpp, kRtx5090 ...).
+      {"rtx5090", {"NVIDIA GeForce RTX 5090", 32607ull << 20, 12, 0}},
+      {"rtx5080", {"NVIDIA GeForce RTX 5080", 16303ull << 20, 12, 0}},
+      {"rtx5060ti8", {"NVIDIA GeForce RTX 5060 Ti", 8151ull << 20, 12, 0}},
+      {"rtx4090", {"NVIDIA GeForce RTX 4090", 24564ull << 20, 8, 9}},
+      {"l4", {"NVIDIA L4", 23034ull << 20, 8, 9}},
+      {"a100-40", {"NVIDIA A100-SXM4-40GB", 40960ull << 20, 8, 0}},
+      {"a100-80", {"NVIDIA A100-SXM4-80GB", 81920ull << 20, 8, 0}},
   };
   auto fail = [&](const std::string &why) -> std::optional<NodeProbe> {
     if (error) {
@@ -214,7 +224,8 @@ std::optional<NodeProbe> assumed_node(const std::string &spec, std::string *erro
     }
     return std::nullopt;
   };
-  const auto x = spec.find('x');
+  // The last 'x': a family name may hold one (rtx5090x2).
+  const auto x = spec.rfind('x');
   if (x == std::string::npos || x == 0 || x + 1 >= spec.size()) return fail("no <family>x<count>");
   const std::string family = spec.substr(0, x), count_text = spec.substr(x + 1);
   if (count_text.find_first_not_of("0123456789") != std::string::npos || count_text.size() > 2) {

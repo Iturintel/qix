@@ -107,6 +107,26 @@ TEST(Schema, CompletionRequestParsesPrompt) {
     EXPECT_FALSE(keep.to_sampling_params().skip_special_tokens);
 }
 
+// A token-id prompt (OpenAI and vLLM accept both forms) reaches the engine as
+// ids. Before this, it parsed to an empty prompt that was never answered.
+TEST(Schema, CompletionRequestParsesTokenIdPrompt) {
+    auto flat = CompletionRequest::from_json(R"({"prompt":[1000,1001,7]})");
+    ASSERT_TRUE(flat.has_prompt_token_ids);
+    EXPECT_EQ(flat.prompt_token_ids, (std::vector<int32_t>{1000, 1001, 7}));
+    auto nested = CompletionRequest::from_json(R"({"prompt":[[5,6]]})");
+    ASSERT_TRUE(nested.has_prompt_token_ids);
+    EXPECT_EQ(nested.prompt_token_ids, (std::vector<int32_t>{5, 6}));
+    EXPECT_FALSE(CompletionRequest::from_json(R"({"prompt":"x"})").has_prompt_token_ids);
+}
+
+TEST(Schema, CompletionRequestRefusesAMalformedPrompt) {
+    for (const char* body : {R"({})", R"({"prompt":null})", R"({"prompt":[]})", R"({"prompt":5})",
+                             R"({"prompt":[1,-2]})", R"({"prompt":[1,2.5]})", R"({"prompt":[1,"a"]})",
+                             R"({"prompt":[1,4294967296]})", R"({"prompt":["a","b"]})",
+                             R"({"prompt":[[1],[2]]})"})
+        EXPECT_THROW(CompletionRequest::from_json(body), std::invalid_argument) << body;
+}
+
 // --- stream_options.include_usage -----------------------------------------
 // The versus harness needs an authoritative token count; without this the only
 // number available to a streaming client is the SSE chunk count, which

@@ -20,8 +20,12 @@ Also checked:
 - the accept loop and the `max_new_tokens` cut still work over several steps
   for a host-side proposer;
 - a prompt's final chunk of K + 1 tokens (spec_k = 0) is not a verify row;
-- a verify row must carry all K drafts: a partial row (0 < spec_k < K) is
-  refused instead of failing on a shape (the scheduler never makes one).
+- variable per-row `0 < spec_k[i] <= K` is accepted (Track C PR 1 adaptive
+  governor / tail truncation, with `spec_k[i] == 0` on miss), while negative or
+  `> K` values are refused;
+- `CppNgramProposer` reads C++-injected drafts from `batch["token_ids"]` with
+  no token copy and no Python `_ctx`, and `verify_rejection_one_hot` matches
+  `verify_greedy` at `temperature=0` and the target softmax at `T>0`.
 
 Stub runners, no GPU, no pytest:
 `PYTHONPATH=python python tests/test_spec_callbacks_need_context.py`.
@@ -41,7 +45,9 @@ if _PY not in sys.path:
 
 from tnd.serve import make_forward_cb  # noqa: E402
 from tnd.speculative import (  # noqa: E402
-    ModelDraftProposer, proposer_needs_context, verify_rows_from_spec_k,
+    CppNgramProposer, ModelDraftProposer, proposer_drafts_in_batch,
+    proposer_needs_context, verify_greedy, verify_rejection_one_hot,
+    verify_rows_from_spec_k,
 )
 
 
@@ -224,12 +230,127 @@ class ServeSelfDraftingTest(unittest.TestCase):
         self.assertEqual(calls[1][0][0], [11, 12, 13, 14, 50, 51])
         self._expect_accept_and_cut(outs)
 
-    def test_a_partial_verify_row_is_refused(self):
-        b = {"spec_k": np.asarray([4, 0, 2], dtype=np.int32)}
-        with self.assertRaises(ValueError):
-            verify_rows_from_spec_k(b, 3, 4)
-        self.assertEqual(verify_rows_from_spec_k(b, 2, 4), [0])
+    def test_variable_spec_k_accepted_and_overflow_refused(self):
+        # Track C PR 1: variable per-row 0 < spec_k[i] <= K is valid (miss -> 0,
+        # tail truncation or adaptive governor -> 1..K).
+        b_var = {"spec_k": np.asarray([4, 0, 2], dtype=np.int32)}
+        self.assertEqual(verify_rows_from_spec_k(b_var, 3, 4), [0, 2])
+        self.assertEqual(verify_rows_from_spec_k(b_var, 2, 4), [0])
         self.assertEqual(verify_rows_from_spec_k({}, 3, 4), [], "no spec_k: no verify row")
+        # Rows exceeding num_spec_tokens or negative spec_k are still refused.
+        b_over = {"spec_k": np.asarray([4, 0, 5], dtype=np.int32)}
+        with self.assertRaises(ValueError):
+            verify_rows_from_spec_k(b_over, 3, 4)
+        b_neg = {"spec_k": np.asarray([4, -1, 2], dtype=np.int32)}
+        with self.assertRaises(ValueError):
+            verify_rows_from_spec_k(b_neg, 3, 4)
+
+
+class CppNgramServeCallbackTest(unittest.TestCase):
+    def test_cpp_ngram_proposer_reads_variable_drafts_without_copy_or_ctx(self):
+        proposer = CppNgramProposer(num_spec_tokens=4, min_ngram=2, max_ngram=4)
+        self.assertFalse(proposer_needs_context(proposer))
+        self.assertTrue(proposer_drafts_in_batch(proposer))
+
+        # Row 0: spec_k=4 (accepts 2 drafts + recovered 99);
+        # Row 1: spec_k=0 (miss -> plain 1-token decode, emits 71);
+        # Row 2: spec_k=2 (tail truncation, accepts all 2 drafts + bonus 88).
+        runner = _ScriptedRunner(
+            [([(11, [11, 12, 99, 0, 0]), (71, None), (21, [21, 22, 88])], None)],
+            self_drafting=False,
+        )
+        cb = make_forward_cb(runner, proposer=proposer, num_spec_tokens=4, eos_token_ids=[])
+        batch = _batch([
+            (1, [10, 11, 12, 13, 14], 20, 4),
+            (2, [70], 30, 0),
+            (3, [20, 21, 22], 15, 2),
+        ])
+        orig_tokens = batch["token_ids"]
+        with mock.patch("tnd.serve.make_sampling_params", _no_sampling_params):
+            out = cb(batch, {"max_new_tokens": 100}, None)
+
+        # Zero copy of batch["token_ids"] and zero Python _ctx duplication.
+        self.assertIs(runner.seen[0], orig_tokens)
+        self.assertEqual(_closure_var(cb, "_ctx"), {})
+        self.assertEqual(out["emitted_token_ids"], [[11, 12, 99], [71], [21, 22, 88]])
+        self.assertEqual(out["accepted_counts"].tolist(), [3, 1, 3])
+
+
+class VerifyRejectionOneHotTest(unittest.TestCase):
+    def test_temp_zero_matches_verify_greedy_and_eos(self):
+        logits_row0 = np.zeros((4, 8), dtype=np.float64)
+        logits_row0[0, 2] = 5.0
+        logits_row0[1, 3] = 5.0
+        logits_row0[2, 7] = 5.0  # mismatch vs draft 4
+        logits_row0[3, 1] = 5.0
+
+        logits_row1 = np.zeros((3, 8), dtype=np.float64)
+        logits_row1[0, 5] = 5.0
+        logits_row1[1, 6] = 5.0  # EOS
+        logits_row1[2, 1] = 5.0
+
+        acc, emitted, fin = verify_rejection_one_hot(
+            [logits_row0, logits_row1],
+            [np.array([2, 3, 4]), np.array([5, 6])],
+            temperatures=0.0,
+            eos_ids=[6],
+        )
+        self.assertEqual(emitted, [[2, 3, 7], [5, 6]])
+        self.assertEqual(acc.tolist(), [3, 2])
+        self.assertEqual(fin.tolist(), [False, True])
+
+        # Exact parity with verify_greedy on row 0.
+        g_acc, g_emitted, g_fin = verify_greedy(
+            [np.argmax(logits_row0, axis=-1)], np.array([[2, 3, 4]]), eos_ids=[6],
+        )
+        self.assertEqual(g_emitted[0], emitted[0])
+        self.assertEqual(int(g_acc[0]), int(acc[0]))
+        self.assertEqual(bool(g_fin[0]), bool(fin[0]))
+
+    def test_deterministic_uniforms_and_residual_never_resamples_rejected(self):
+        # Single draft d=0 with p(0)=0.25, p(1)=0.50, p(2)=0.25.
+        probs = np.array([0.25, 0.50, 0.25], dtype=np.float64)
+        logits_pos0 = np.log(probs)
+        logits_bonus = np.log(np.array([0.1, 0.2, 0.7], dtype=np.float64))
+        logits = np.stack([logits_pos0, logits_bonus], axis=0)
+
+        # Reject (u_acc = 0.30 >= 0.25): residual puts 0 mass on token 0,
+        # 2/3 on token 1, 1/3 on token 2.
+        acc_r, em_r, _ = verify_rejection_one_hot(
+            [logits], [np.array([0])], temperatures=1.0,
+            uniforms_accept=[np.array([0.30])], uniforms_sample=np.array([0.01]),
+        )
+        self.assertEqual(em_r, [[1]])
+        self.assertEqual(acc_r.tolist(), [1])
+
+        acc_r2, em_r2, _ = verify_rejection_one_hot(
+            [logits], [np.array([0])], temperatures=1.0,
+            uniforms_accept=[np.array([0.30])], uniforms_sample=np.array([0.90]),
+        )
+        self.assertEqual(em_r2, [[2]])
+        self.assertEqual(acc_r2.tolist(), [1])
+
+        # Accept (u_acc = 0.10 < 0.25): emits draft 0 + bonus sampled from logits_bonus.
+        acc_a, em_a, _ = verify_rejection_one_hot(
+            [logits], [np.array([0])], temperatures=1.0,
+            uniforms_accept=[np.array([0.10])], uniforms_sample=np.array([0.50]),
+        )
+        self.assertEqual(em_a, [[0, 2]])
+        self.assertEqual(acc_a.tolist(), [2])
+
+    def test_lossless_marginal_distribution_matches_target_softmax(self):
+        rng = np.random.default_rng(20261218)
+        target_p = np.array([0.15, 0.35, 0.30, 0.20], dtype=np.float64)
+        logits = np.stack([np.log(target_p), np.log(target_p)], axis=0)
+        n_trials = 20000
+        counts = np.zeros(4, dtype=np.int64)
+        for _ in range(n_trials):
+            _, em, _ = verify_rejection_one_hot(
+                [logits], [np.array([1])], temperatures=1.0, rng=rng,
+            )
+            counts[em[0][0]] += 1
+        empirical = counts / float(n_trials)
+        np.testing.assert_allclose(empirical, target_p, atol=0.015)
 
 
 class ServeKFourTest(unittest.TestCase):

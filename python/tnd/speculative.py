@@ -157,6 +157,511 @@ def verify_greedy(
     return accepted_counts, emitted_token_ids, finished
 
 
+SPEC_VERIFY_COL_ACCEPTED = 0
+SPEC_VERIFY_COL_TOKENS_START = 1
+
+_PHILOX_MUL0 = 0xD2511F53
+_PHILOX_MUL1 = 0xCD9E8D57
+_PHILOX_WEYL0 = 0x9E3779B9
+_PHILOX_WEYL1 = 0xBB67AE85
+_U32_MASK = 0xFFFFFFFF
+
+
+def spec_verify_packed_cols(k_max: int) -> int:
+    """Packed int32 row width of ``spec_verify``: ``[accepted_count, tokens[0..k_max], hit_eos]``."""
+    return int(k_max) + 3
+
+
+def philox_uniform_f32(
+    seed: int, offset: int, subseq: int, ctr: int = 0
+) -> float:
+    """Exact CPU mirror of ``tnd::sampling_rng::philox_uniform_f32`` in
+    ``csrc/sampling/spec_verify.cuh`` (Philox-4x32-10, strictly in ``[0.0, 1.0)``).
+    """
+    s = int(seed) & 0xFFFFFFFFFFFFFFFF
+    o = int(offset) & 0xFFFFFFFFFFFFFFFF
+    c0 = o & _U32_MASK
+    c1 = (o >> 32) & _U32_MASK
+    c2 = int(subseq) & _U32_MASK
+    c3 = int(ctr) & _U32_MASK
+    k0 = s & _U32_MASK
+    k1 = (s >> 32) & _U32_MASK
+    for _ in range(10):
+        p0 = _PHILOX_MUL0 * c0
+        p1 = _PHILOX_MUL1 * c2
+        hi0 = (p0 >> 32) & _U32_MASK
+        lo0 = p0 & _U32_MASK
+        hi1 = (p1 >> 32) & _U32_MASK
+        lo1 = p1 & _U32_MASK
+        c0 = (hi1 ^ c1 ^ k0) & _U32_MASK
+        c1 = lo1
+        c2 = (hi0 ^ c3 ^ k1) & _U32_MASK
+        c3 = lo0
+        k0 = (k0 + _PHILOX_WEYL0) & _U32_MASK
+        k1 = (k1 + _PHILOX_WEYL1) & _U32_MASK
+    return float(c0 >> 8) * (1.0 / 16777216.0)
+
+
+def _expand_per_row(val, num_reqs: int, dtype, name: str) -> np.ndarray:
+    if isinstance(val, (list, tuple, np.ndarray, torch.Tensor)):
+        arr = (
+            val.detach().cpu().numpy()
+            if isinstance(val, torch.Tensor)
+            else np.asarray(val)
+        )
+        arr = arr.astype(dtype, copy=False).reshape(-1)
+        if arr.shape[0] != num_reqs:
+            raise ValueError(
+                f"{name} has {arr.shape[0]} entries, expected {num_reqs}"
+            )
+        return arr
+    return np.full(num_reqs, val, dtype=dtype)
+
+
+def verify_rejection_one_hot(
+    target_logits: list[np.ndarray],
+    draft_tokens: list[np.ndarray] | np.ndarray,
+    temperatures: float | list[float] | np.ndarray = 1.0,
+    eos_ids: int | list[int] | None = None,
+    rng: np.random.Generator | None = None,
+    uniforms_accept: list[np.ndarray] | None = None,
+    uniforms_sample: np.ndarray | None = None,
+    top_ks: int | list[int] | np.ndarray = -1,
+    top_ps: float | list[float] | np.ndarray = 1.0,
+    min_ps: float | list[float] | np.ndarray = 0.0,
+    ignore_eos: bool | list[bool] | np.ndarray = False,
+) -> tuple[np.ndarray, list[list[int]], np.ndarray]:
+    """Exact CPU reference for one-hot speculative rejection sampling (Track C).
+
+    Deterministic proposers (n-gram suffix matching, greedy draft heads) emit a
+    one-hot draft distribution ``q_j(x) = 1[x == d_j]`` at each draft position
+    ``j in [0, k_i)``. For target distribution ``p_j`` obtained by applying
+    temperature scaling plus optional ``top_k``, ``top_p``, and ``min_p``
+    filters to sanitized logits:
+
+      * Accept draft ``d_j`` iff ``u_j < p_j(d_j)`` (for ``u_j ~ Uniform[0, 1)``).
+      * On first rejection at ``j``: sample recovery token from the exact
+        residual distribution ``p'_j(x) = max(0, p_j(x) - q_j(x)) / Z``, which
+        simplifies to ``p_j(x) / (1 - p_j(d_j))`` for ``x != d_j`` and ``0``
+        for ``x == d_j``.
+      * If all ``k_i`` drafts are accepted: sample bonus token from ``p_{k_i}``.
+      * When ``temperature == 0``, ``top_k == 1``, or ``top_p <= 0``: collapses
+        to exact greedy argmax (``verify_greedy`` semantics, supporting
+        variable ``k_i`` per row). Negative ``temperature`` samples unscaled
+        (``T = 1.0``), matching ``sampler.py`` and ``fused_sample.cu``.
+
+    Supports variable per-row draft length ``k_i >= 0``, per-row ``ignore_eos``,
+    and explicit uniform draws (``uniforms_accept``, ``uniforms_sample``) so
+    the CUDA ``spec_verify`` kernel (``csrc/sampling/spec_verify.cu``) shares
+    exact semantics with this CPU reference.
+    """
+    num_reqs = len(target_logits)
+    if isinstance(draft_tokens, np.ndarray) and draft_tokens.ndim == 2:
+        draft_rows = [draft_tokens[i] for i in range(num_reqs)]
+    else:
+        draft_rows = list(draft_tokens)
+    if len(draft_rows) != num_reqs:
+        raise ValueError(
+            f"target_logits has {num_reqs} entries but draft_tokens has "
+            f"{len(draft_rows)} rows"
+        )
+
+    temps = _expand_per_row(temperatures, num_reqs, np.float64, "temperatures")
+    tks = _expand_per_row(top_ks, num_reqs, np.int64, "top_ks")
+    tps = _expand_per_row(top_ps, num_reqs, np.float64, "top_ps")
+    mps = _expand_per_row(min_ps, num_reqs, np.float64, "min_ps")
+    ign = _expand_per_row(ignore_eos, num_reqs, bool, "ignore_eos")
+
+    if eos_ids is None:
+        eos_set: set[int] = set()
+    elif isinstance(eos_ids, (list, tuple, set, np.ndarray, torch.Tensor)):
+        eos_arr = (
+            eos_ids.detach().cpu().numpy()
+            if isinstance(eos_ids, torch.Tensor)
+            else eos_ids
+        )
+        eos_set = {int(e) for e in eos_arr}
+    else:
+        eos_set = {int(eos_ids)}
+
+    if rng is None and (uniforms_accept is None or uniforms_sample is None):
+        rng = np.random.default_rng()
+
+    def _sanitize(logits_1d: np.ndarray) -> np.ndarray:
+        return np.nan_to_num(
+            np.asarray(logits_1d, dtype=np.float64),
+            nan=0.0, posinf=1e4, neginf=-1e4,
+        )
+
+    def _filtered_probs(
+        logits_1d: np.ndarray, temp: float, tk: int, tp: float, mp: float
+    ) -> np.ndarray:
+        san = _sanitize(logits_1d)
+        eff_temp = max(temp, 1e-6) if temp > 0.0 else 1.0
+        x = (san - float(np.max(san))) / eff_temp
+        ex = np.exp(x)
+        total = float(np.sum(ex))
+        if not np.isfinite(total) or total <= 0.0:
+            out_p = np.zeros_like(ex)
+            out_p[int(np.argmax(san))] = 1.0
+            return out_p
+        probs = ex / total
+        v = int(probs.shape[0])
+        if 0 < tk < v:
+            kth = float(np.partition(probs, v - tk)[v - tk])
+            probs = np.where(probs >= kth, probs, 0.0)
+        if 0.0 < tp < 1.0:
+            order = np.argsort(-probs, kind="mergesort")
+            sp = probs[order]
+            cs = np.cumsum(sp)
+            keep_sorted = (cs - sp) < tp
+            keep_sorted[0] = True
+            filtered = np.zeros_like(probs)
+            filtered[order[keep_sorted]] = sp[keep_sorted]
+            probs = filtered
+        if mp > 0.0:
+            pmax = float(np.max(probs))
+            if pmax > 0.0:
+                probs = np.where(probs >= pmax * mp, probs, 0.0)
+        psum = float(np.sum(probs))
+        if not np.isfinite(psum) or psum <= 0.0:
+            out_p = np.zeros_like(probs)
+            out_p[int(np.argmax(san))] = 1.0
+            return out_p
+        return probs / psum
+
+    def _sample_categorical(probs: np.ndarray, u: float) -> int:
+        cdf = np.cumsum(probs)
+        total = float(cdf[-1]) if cdf.size else 0.0
+        if total <= 0.0:
+            return int(np.argmax(probs)) if probs.size else 0
+        target = float(u) * total
+        idx = int(np.searchsorted(cdf, target, side="right"))
+        return min(idx, int(probs.shape[0]) - 1)
+
+    accepted_counts = np.zeros(num_reqs, dtype=np.int32)
+    emitted_token_ids: list[list[int]] = []
+    finished = np.zeros(num_reqs, dtype=bool)
+
+    for i in range(num_reqs):
+        logits_i = np.asarray(target_logits[i], dtype=np.float64)
+        d_i = np.asarray(draft_rows[i], dtype=np.int64).reshape(-1)
+        k_i = int(d_i.shape[0])
+        if logits_i.ndim != 2 or logits_i.shape[0] != k_i + 1:
+            raise ValueError(
+                f"request {i}: target_logits has shape {logits_i.shape}, "
+                f"expected ({k_i + 1}, vocab_size)"
+            )
+        vocab = int(logits_i.shape[1])
+        temp = float(temps[i])
+        tk = int(tks[i])
+        tp = float(tps[i])
+        mp = float(mps[i])
+        greedy_row = (temp == 0.0) or (tk == 1) or (tp <= 0.0)
+
+        if greedy_row:
+            san_i = np.nan_to_num(logits_i, nan=0.0, posinf=1e4, neginf=-1e4)
+            t_argmax = np.argmax(san_i, axis=-1)
+            accepted = 0
+            for j in range(k_i):
+                if int(d_i[j]) == int(t_argmax[j]):
+                    accepted += 1
+                else:
+                    break
+            if accepted == k_i:
+                out = [int(x) for x in d_i[:k_i]] + [int(t_argmax[k_i])]
+            else:
+                out = [int(x) for x in d_i[:accepted]] + [int(t_argmax[accepted])]
+        else:
+            if uniforms_accept is not None:
+                u_acc = np.asarray(uniforms_accept[i], dtype=np.float64).reshape(-1)
+                if u_acc.shape[0] < k_i:
+                    raise ValueError(
+                        f"request {i}: uniforms_accept has {u_acc.shape[0]} entries, "
+                        f"need at least {k_i}"
+                    )
+            else:
+                u_acc = rng.random(k_i) if k_i > 0 else np.empty(0, dtype=np.float64)
+
+            if uniforms_sample is not None:
+                u_samp = float(uniforms_sample[i])
+            else:
+                u_samp = float(rng.random())
+
+            accepted = 0
+            rejected_at = -1
+            rejected_probs = None
+            for j in range(k_i):
+                p_j = _filtered_probs(logits_i[j], temp, tk, tp, mp)
+                dj = int(d_i[j])
+                p_draft = float(p_j[dj]) if 0 <= dj < vocab else 0.0
+                if float(u_acc[j]) < p_draft:
+                    accepted += 1
+                else:
+                    rejected_at = j
+                    rejected_probs = p_j
+                    break
+
+            if rejected_at >= 0:
+                dj = int(d_i[rejected_at])
+                res = rejected_probs.copy()
+                if 0 <= dj < vocab:
+                    res[dj] = 0.0
+                res_sum = float(np.sum(res))
+                if res_sum > 0.0:
+                    res /= res_sum
+                    rec_tok = _sample_categorical(res, u_samp)
+                elif vocab > 1:
+                    # Rejected draft dj: NEVER emit dj when V > 1; fall back to
+                    # highest-logit valid residual token != dj.
+                    san_rej = _sanitize(logits_i[rejected_at]).copy()
+                    if 0 <= dj < vocab:
+                        san_rej[dj] = -np.inf
+                    cand = int(np.argmax(san_rej))
+                    rec_tok = cand if cand != dj else (1 if dj == 0 else 0)
+                else:
+                    rec_tok = 0
+                out = [int(x) for x in d_i[:accepted]] + [int(rec_tok)]
+            else:
+                p_bonus = _filtered_probs(logits_i[k_i], temp, tk, tp, mp)
+                bonus_tok = _sample_categorical(p_bonus, u_samp)
+                out = [int(x) for x in d_i[:k_i]] + [int(bonus_tok)]
+
+        if eos_set and not bool(ign[i]):
+            for pos, tok in enumerate(out):
+                if tok in eos_set:
+                    out = out[: pos + 1]
+                    finished[i] = True
+                    break
+
+        emitted_token_ids.append(out)
+        accepted_counts[i] = len(out)
+
+    return accepted_counts, emitted_token_ids, finished
+
+
+def unpack_spec_verify(
+    packed: np.ndarray | torch.Tensor,
+) -> tuple[np.ndarray, list[list[int]], np.ndarray]:
+    """Unpack ``[B, K_max + 3]`` int32 output from ``spec_verify`` into
+    ``(accepted_counts, emitted_token_ids, finished)``.
+    """
+    arr = (
+        packed.detach().cpu().numpy()
+        if isinstance(packed, torch.Tensor)
+        else np.asarray(packed)
+    )
+    if arr.ndim != 2 or arr.shape[1] < 3:
+        raise ValueError(
+            f"packed spec_verify output must be [B, K_max + 3], got {arr.shape}"
+        )
+    batch_size = int(arr.shape[0])
+    accepted = arr[:, SPEC_VERIFY_COL_ACCEPTED].astype(np.int32, copy=True)
+    emitted: list[list[int]] = []
+    for i in range(batch_size):
+        cnt = int(accepted[i])
+        row_toks = arr[
+            i, SPEC_VERIFY_COL_TOKENS_START : SPEC_VERIFY_COL_TOKENS_START + cnt
+        ]
+        emitted.append([int(x) for x in row_toks])
+    finished = arr[:, -1].astype(bool, copy=True)
+    return accepted, emitted, finished
+
+
+def effective_argmax_from_verify(
+    emitted_token_ids: list[list[int]],
+    accepted_counts: np.ndarray,
+    spec_k: list[int] | np.ndarray,
+) -> list[np.ndarray]:
+    """Encode lossless verify outcomes as equivalent ``per_position_argmax``
+    arrays of length ``k_i + 1`` so callers running ``verify_greedy``
+    (such as ``serve.py._forward_cb_spec_impl``) reproduce the exact sampled
+    sequence and EOS cut without re-evaluating target logits.
+    """
+    out: list[np.ndarray] = []
+    for i, em in enumerate(emitted_token_ids):
+        k_i = int(spec_k[i])
+        cnt = min(int(accepted_counts[i]), k_i + 1)
+        arr = np.full(k_i + 1, -1, dtype=np.int32)
+        for j in range(cnt):
+            arr[j] = int(em[j])
+        out.append(arr)
+    return out
+
+
+def verify_gpu_or_cpu(
+    logits: torch.Tensor | np.ndarray,
+    logit_offsets: torch.Tensor | np.ndarray | list[int],
+    draft_tokens: torch.Tensor | np.ndarray,
+    spec_k: torch.Tensor | np.ndarray | list[int],
+    temperatures: torch.Tensor | np.ndarray | list[float] | float = 0.0,
+    top_ks: torch.Tensor | np.ndarray | list[int] | int = -1,
+    top_ps: torch.Tensor | np.ndarray | list[float] | float = 1.0,
+    min_ps: torch.Tensor | np.ndarray | list[float] | float = 0.0,
+    seeds: torch.Tensor | np.ndarray | list[int] | int = 0,
+    offsets: torch.Tensor | np.ndarray | list[int] | int = 0,
+    ignore_eos: torch.Tensor | np.ndarray | list[bool] | bool | None = None,
+    eos_ids: torch.Tensor | np.ndarray | list[int] | int | None = None,
+    *,
+    return_packed: bool = False,
+) -> torch.Tensor | tuple[np.ndarray, list[list[int]], np.ndarray]:
+    """Single-entry lossless speculative verifier dispatching to the CUDA
+    ``spec_verify`` kernel on GPU and falling back identically to
+    ``verify_rejection_one_hot`` (with matching Philox-4x32-10 uniforms) on CPU.
+    """
+    from tnd import _cuda_ops as _cops
+
+    if isinstance(draft_tokens, torch.Tensor):
+        if draft_tokens.ndim != 2:
+            raise ValueError(
+                f"draft_tokens must be [B, K_max], got {tuple(draft_tokens.shape)}"
+            )
+        batch_size, k_max = int(draft_tokens.shape[0]), int(draft_tokens.shape[1])
+    else:
+        dt_arr = np.asarray(draft_tokens, dtype=np.int32)
+        if dt_arr.ndim != 2:
+            raise ValueError(
+                f"draft_tokens must be [B, K_max], got {dt_arr.shape}"
+            )
+        batch_size, k_max = int(dt_arr.shape[0]), int(dt_arr.shape[1])
+
+    packed_cols = spec_verify_packed_cols(k_max)
+
+    if batch_size == 0:
+        if return_packed:
+            dev = logits.device if isinstance(logits, torch.Tensor) else torch.device("cpu")
+            return torch.empty((0, packed_cols), dtype=torch.int32, device=dev)
+        return np.zeros(0, dtype=np.int32), [], np.zeros(0, dtype=bool)
+
+    if (
+        isinstance(logits, torch.Tensor)
+        and logits.is_cuda
+        and _cops.available("spec_verify")
+    ):
+        dev = logits.device
+
+        def _to_dev(val, dtype, name: str) -> torch.Tensor:
+            if isinstance(val, torch.Tensor):
+                t = val.to(device=dev, dtype=dtype).reshape(-1)
+                if t.shape[0] != batch_size:
+                    raise ValueError(
+                        f"{name} has {t.shape[0]} entries, expected {batch_size}"
+                    )
+                return t.contiguous()
+            np_dtype = (
+                np.float32 if dtype == torch.float32
+                else np.int64 if dtype == torch.int64
+                else np.int32
+            )
+            arr = _expand_per_row(val, batch_size, np_dtype, name)
+            return torch.from_numpy(np.ascontiguousarray(arr)).to(
+                device=dev, dtype=dtype
+            )
+
+        dt_t = (
+            draft_tokens.to(device=dev, dtype=torch.int32).contiguous()
+            if isinstance(draft_tokens, torch.Tensor)
+            else torch.from_numpy(
+                np.ascontiguousarray(draft_tokens, dtype=np.int32)
+            ).to(device=dev)
+        )
+        lo_t = _to_dev(logit_offsets, torch.int32, "logit_offsets")
+        sk_t = _to_dev(spec_k, torch.int32, "spec_k")
+        temp_t = _to_dev(temperatures, torch.float32, "temperatures")
+        topk_t = _to_dev(top_ks, torch.int32, "top_ks")
+        topp_t = _to_dev(top_ps, torch.float32, "top_ps")
+        minp_t = _to_dev(min_ps, torch.float32, "min_ps")
+        seeds_t = _to_dev(seeds, torch.int64, "seeds")
+        offs_t = _to_dev(offsets, torch.int64, "offsets")
+        if ignore_eos is None:
+            ign_t = torch.empty(0, dtype=torch.int32, device=dev)
+        else:
+            ign_t = _to_dev(ignore_eos, torch.int32, "ignore_eos")
+        if eos_ids is None:
+            eos_t = torch.empty(0, dtype=torch.int32, device=dev)
+        elif isinstance(eos_ids, torch.Tensor):
+            eos_t = eos_ids.to(device=dev, dtype=torch.int32).reshape(-1).contiguous()
+        elif isinstance(eos_ids, (list, tuple, set, np.ndarray)):
+            eos_list = [int(e) for e in eos_ids]
+            eos_t = torch.tensor(eos_list, dtype=torch.int32, device=dev)
+        else:
+            eos_t = torch.tensor([int(eos_ids)], dtype=torch.int32, device=dev)
+
+        packed_out = torch.empty((batch_size, packed_cols), dtype=torch.int32, device=dev)
+        _cops.spec_verify(
+            logits.contiguous(), lo_t, dt_t, sk_t, temp_t, topk_t, topp_t,
+            minp_t, seeds_t, offs_t, ign_t, eos_t, packed_out,
+        )
+        if return_packed:
+            return packed_out
+        return unpack_spec_verify(packed_out)
+
+    # CPU reference fallback: exact parity with spec_verify.cu using the same
+    # Philox-4x32-10 counters (seed, offset, j, 0) and (seed, offset, 0, 1).
+    logits_np = (
+        logits.detach().to(torch.float32).cpu().numpy()
+        if isinstance(logits, torch.Tensor)
+        else np.asarray(logits, dtype=np.float32)
+    )
+    dt_np = (
+        draft_tokens.detach().cpu().numpy().astype(np.int32, copy=False)
+        if isinstance(draft_tokens, torch.Tensor)
+        else np.asarray(draft_tokens, dtype=np.int32)
+    )
+    lo_np = _expand_per_row(logit_offsets, batch_size, np.int64, "logit_offsets")
+    sk_np = _expand_per_row(spec_k, batch_size, np.int64, "spec_k")
+    seeds_np = _expand_per_row(seeds, batch_size, np.int64, "seeds")
+    offs_np = _expand_per_row(offsets, batch_size, np.int64, "offsets")
+    ign_np = (
+        np.zeros(batch_size, dtype=bool)
+        if ignore_eos is None
+        else _expand_per_row(ignore_eos, batch_size, bool, "ignore_eos")
+    )
+
+    target_slices: list[np.ndarray] = []
+    draft_slices: list[np.ndarray] = []
+    u_accept_rows: list[np.ndarray] = []
+    u_sample_arr = np.zeros(batch_size, dtype=np.float64)
+    for i in range(batch_size):
+        k_i = max(0, min(int(sk_np[i]), k_max))
+        lo_i = int(lo_np[i])
+        target_slices.append(logits_np[lo_i : lo_i + k_i + 1])
+        draft_slices.append(dt_np[i, :k_i])
+        s_i = int(seeds_np[i])
+        o_i = int(offs_np[i])
+        u_accept_rows.append(
+            np.array(
+                [philox_uniform_f32(s_i, o_i, j, 0) for j in range(k_i)],
+                dtype=np.float64,
+            )
+        )
+        u_sample_arr[i] = philox_uniform_f32(s_i, o_i, 0, 1)
+
+    acc, emitted, fin = verify_rejection_one_hot(
+        target_slices,
+        draft_slices,
+        temperatures=temperatures,
+        eos_ids=eos_ids,
+        uniforms_accept=u_accept_rows,
+        uniforms_sample=u_sample_arr,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        min_ps=min_ps,
+        ignore_eos=ign_np,
+    )
+    if return_packed:
+        packed_np = np.zeros((batch_size, packed_cols), dtype=np.int32)
+        for i in range(batch_size):
+            cnt = int(acc[i])
+            packed_np[i, SPEC_VERIFY_COL_ACCEPTED] = cnt
+            for j in range(cnt):
+                packed_np[i, SPEC_VERIFY_COL_TOKENS_START + j] = int(emitted[i][j])
+            packed_np[i, -1] = 1 if bool(fin[i]) else 0
+        dev = logits.device if isinstance(logits, torch.Tensor) else torch.device("cpu")
+        return torch.from_numpy(packed_np).to(device=dev)
+    return acc, emitted, fin
+
+
 # ---------------------------------------------------------------------------
 # Draft KV free-list (python-side; owns blocks drawn from draft_runner's KV).
 # ---------------------------------------------------------------------------
@@ -259,20 +764,28 @@ def verify_rows_from_spec_k(batch: dict, num_reqs: int, num_spec_tokens: int) ->
     the key (a dict built by hand) has no verify rows: ``spec_k`` defaults to
     all zero. A prompt chunk has ``spec_k == 0`` whatever its length.
 
-    A verify row carries all ``num_spec_tokens`` drafts: the scheduler never
-    cuts a row to fewer (`whole_verify_row`, scheduler_core.cpp), and the
-    draft write and the accept rule depend on it. A row that breaks this is a
-    scheduler defect, so it raises here instead of failing on a shape later.
+    A verify row carries ``0 < spec_k[i] <= num_spec_tokens`` drafts: external
+    proposers and MTP draft ``num_spec_tokens`` (fixed K), while the C++
+    ``NgramSuffixProposer`` + ``SpecBudgetGovernor`` (Track C PR 1) emit
+    variable per-row ``k_row in [0, num_spec_tokens]`` (0 on miss -> plain
+    1-token decode, or shorter when near history tail / governed below K).
+    Negative values or rows exceeding ``num_spec_tokens`` indicate a scheduler
+    defect and raise ``ValueError``.
     """
     spec_k = batch.get("spec_k")
     if spec_k is None or num_reqs <= 0:
         return []
     k = np.asarray(spec_k)[:num_reqs]
-    rows = np.flatnonzero(k > 0)
-    if rows.size and np.any(k[rows] != num_spec_tokens):
+    if np.any(k < 0):
         raise ValueError(
-            f"verify rows must carry {num_spec_tokens} drafts each; spec_k="
-            f"{k.tolist()} (a budget cut left a partial verify row)")
+            f"spec_k must be non-negative; spec_k={k.tolist()}"
+        )
+    rows = np.flatnonzero(k > 0)
+    if rows.size and np.any(k[rows] > num_spec_tokens):
+        raise ValueError(
+            f"verify rows must carry at most {num_spec_tokens} drafts each; "
+            f"spec_k={k.tolist()}"
+        )
     return [int(i) for i in rows]
 
 
@@ -320,8 +833,9 @@ def drafts_from_accept(emitted_row, accepted: int, num_spec_tokens: int) -> np.n
     token id) stands for that one. `verify_greedy(emitted_row, drafts)` then
     yields ``emitted_row[:accepted]`` again, with its own EOS rule on top."""
     t = np.asarray(emitted_row, dtype=np.int64)
-    d = t[:num_spec_tokens].copy()
-    if accepted - 1 < num_spec_tokens:
+    k_eff = min(int(num_spec_tokens), max(0, int(t.shape[0]) - 1))
+    d = t[:k_eff].copy()
+    if accepted - 1 < k_eff:
         d[accepted - 1] = -1
     return d
 
@@ -331,10 +845,53 @@ def proposer_needs_context(proposer) -> bool:
 
     A host-side proposer (n-gram, a draft model) does, so the callers keep
     each request's tokens and write its drafts into the batch. A model that
-    drafts for itself (`ModelDraftProposer`) sets ``needs_context = False``:
-    its drafts live on the device and the callers skip both. A proposer class
+    drafts for itself (`ModelDraftProposer`) or the C++ n-gram proposer
+    (`CppNgramProposer`) sets ``needs_context = False``: its drafts are
+    already supplied without Python-side history duplication. A proposer class
     without the attribute keeps the old behaviour (True)."""
     return bool(getattr(proposer, "needs_context", True))
+
+
+def proposer_drafts_in_batch(proposer) -> bool:
+    """Whether the C++ BatchAssembler already wrote draft tokens into
+    ``batch["token_ids"]`` (Track C PR 1: ``CppNgramProposer``)."""
+    return bool(getattr(proposer, "drafts_in_batch", False))
+
+
+class CppNgramProposer:
+    """Marker proposer for the zero-GIL C++ ``NgramSuffixProposer`` (Track C PR 1).
+
+    The C++ ``SchedulerCore`` proposes variable-length suffix continuations
+    ``k_row in [0, num_spec_tokens]`` (0 on miss -> plain 1-token decode) and
+    ``BatchAssembler::write_draft_slots`` writes them directly into pinned
+    ``batch["token_ids"]``.
+
+    ``needs_context = False`` skips Python ``_ctx`` token duplication and batch
+    mutation; ``drafts_in_batch = True`` directs ``make_forward_cb`` to slice
+    the C++-written draft tokens directly from ``batch["token_ids"]`` for
+    verification.
+    """
+
+    needs_context = False
+    drafts_in_batch = True
+
+    def __init__(
+        self,
+        num_spec_tokens: int,
+        min_ngram: int = 1,
+        max_ngram: int = 4,
+        eos_token_ids=None,
+    ):
+        self.num_spec_tokens = int(num_spec_tokens)
+        self.min_ngram = int(min_ngram)
+        self.max_ngram = int(max_ngram)
+        self.eos_token_ids = eos_token_ids
+
+    def free_request(self, req_id: int) -> None:
+        return None
+
+    def reset(self) -> None:
+        return None
 
 
 # ---------------------------------------------------------------------------

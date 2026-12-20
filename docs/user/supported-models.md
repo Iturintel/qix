@@ -24,6 +24,7 @@ Two lists decide what runs:
 | `Qwen3ForCausalLM` | `TndLlamaForCausalLM` | `dense-one-gpu` |
 | `GlmForCausalLM` (GLM-Edge) | `TndLlamaForCausalLM` | none (`default`) |
 | `Qwen3MoeForCausalLM` | `TndQwen3MoeForCausalLM` | `moe-hopper` |
+| `Qwen3_5MoeForCausalLM`, `Qwen3_5MoeForConditionalGeneration` (Qwen3.5 and Qwen3.6 hybrid MoE; text tower only) | `TndQwen3XMoeForCausalLM` | `qwen3_5-moe-hopper` |
 | `GptOssForCausalLM` (gpt-oss-20b, gpt-oss-120b) | `TndGptOssForCausalLM` | `moe-hopper` |
 | `DeepseekV2ForCausalLM`, `DeepseekV3ForCausalLM` | `TndDeepseekV2ForCausalLM` | none (`default`) |
 | `GlmMoeDsaForCausalLM` | `TndDeepseekV2ForCausalLM` | none (`default`) |
@@ -37,8 +38,7 @@ Notes:
   the model class refuses to load unless `TND_V41_SERVE=1` is set. Every rule of the
   `deepseek-v41-flash` profile sets it, so a launch through `qix-serve` gets it without a flag.
 - gpt-oss's MXFP4 expert GEMM is built for sm_90 only, so gpt-oss runs on H100 and H200.
-- `KimiK25ForConditionalGeneration` is a multimodal wrapper. qix loads its text tower and drops
-  the vision tower; the server reads only text parts of a message.
+- `Qwen3_5MoeForConditionalGeneration` and `KimiK25ForConditionalGeneration` are multimodal wrappers. qix loads only the text tower and drops the vision tower; the server reads only text parts of a message.
 - The qix entry proposed for Hugging Face model pages
   (`deploy/huggingface/` in the repository) shows its button on exactly the
   architectures in this table. A change to this table changes its `QIX_ARCHITECTURES` list too;
@@ -113,6 +113,15 @@ measure.
 | H100 or H200, 2 or more, weights larger or unknown | expert-parallel groups of at most 4 | unmeasured; needs the model's expert-parallel path |
 | B200 or B300, 2 or more, weights at most 90 % of one GPU | one copy per GPU | unmeasured for these models; Qwen3-MoE only in practice, because gpt-oss refuses to load off sm_90 (`python/tnd/models/gpt_oss.py:532-537`) |
 | any other node | one process | unmeasured |
+
+### `qwen3_5-moe-hopper` (`csrc/serve_auto/profiles/qwen3_5-moe-hopper.json`)
+
+| Node | Layout | Status |
+|---|---|---|
+| H100 or H200, 1 GPU | one process | unmeasured |
+| B200 or B300, 1 GPU | one process | unmeasured |
+| H100, H200, B200 or B300, 2 or more | one copy per GPU | unmeasured |
+| any other GPU, 2 or more | one process | unmeasured |
 
 ### `deepseek-v4-flash` (`csrc/serve_auto/profiles/deepseek-v4-flash.json`)
 

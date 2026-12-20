@@ -315,26 +315,89 @@ def dense_fp8_resident() -> bool:
     ) in ("1", "true", "True")
 
 
-_EXPERT_FP8_RESIDENT_DEFAULT = "0"
-"""Default value of ``TND_EXPERT_FP8_RESIDENT``. FP8-resident MoE experts are
-OFF by default: flag off ⇒ the load is byte-identical to today (native FP8
-checkpoints dequantize on load — the validation path; bf16 checkpoints load
-as-is). Set ``TND_EXPERT_FP8_RESIDENT=1`` to store routed-expert weights as
-e4m3 128x128-block payloads + fp32 scales and run the dequant-in-register
-fp8 arm of the fused MoE kernel (P0: DS-V2-Lite/GLM-4.5-Air quantize-at-load, GLM-5.2 native-resident)."""
+_EXPERT_FP8_BLOCK = 128
+"""Block edge of the FP8-resident expert format (``kernels/fp8_moe_quant.FP8_MOE_BLOCK``).
+Repeated here because ``config`` must not import a kernel module."""
+
+
+def expert_fp8_resident_env() -> bool | None:
+    """The explicit ``TND_EXPERT_FP8_RESIDENT`` setting, or None when unset.
+
+    ``1``/``true``/``True`` -> True. Any other non-empty value (``0``, ``false``)
+    -> False. Unset or empty -> None: auto-config decides (``expert_fp8_resident_for``).
+    The variable is the A/B override; it is not needed to get the fastest run."""
+    raw = os.environ.get("TND_EXPERT_FP8_RESIDENT")
+    if raw is None or raw == "":
+        return None
+    return raw in ("1", "true", "True")
+
+
+def expert_fp8_resident_for(fp8q) -> tuple[bool, str]:
+    """Decide whether routed-expert weights load FP8-resident, with the reason.
+
+    ``fp8q`` is the parsed block-FP8 ``quantization_config``
+    (``model_loader._Fp8BlockQuant``: ``block_rows``, ``block_cols``, ``fmt``),
+    or None for a checkpoint that is not block-FP8.
+
+    Order of rules:
+      1. ``TND_EXPERT_FP8_RESIDENT`` set to 0/1: that value wins (A/B override).
+      2. A native block-FP8 checkpoint with a 128x128 grid and ``fmt`` e4m3: True.
+         The expert payload then stays e4m3 plus fp32 block scales. Dequantizing
+         it to BF16 doubles the experts' memory: ``tnd_serve`` carried 176 GiB/GPU
+         on GLM-5.2-FP8 where vLLM carried 88 (model_loader.py, GLM-5.2 8xB300
+         diagnosis). Qwen3.6-35B-A3B is 71.9 GB in BF16 (35.95 B params x 2 B)
+         against 37.5 GB for the FP8 checkpoint (34.45 B e4m3 + 1.50 B bf16;
+         Hugging Face safetensors metadata, read 2026-12-15). The tokens/s effect
+         of the fp8 expert GEMM arm against BF16 is UNMEASURED.
+      3. Anything else (BF16 checkpoint, another block grid, another fmt): False.
+         A BF16 checkpoint quantizes at load only when the variable is ``1``.
+
+    The model-shape check (expert dims tile the grid, a routed MoE exists) is in
+    ``model_loader._expert_fp8_residency_decision``; it needs the built model.
+    """
+    explicit = expert_fp8_resident_env()
+    if explicit is not None:
+        return explicit, (
+            f"TND_EXPERT_FP8_RESIDENT={'1' if explicit else '0'} "
+            "(explicit A/B override)"
+        )
+    if fp8q is None:
+        return False, "not a block-FP8 checkpoint"
+    grid = (getattr(fp8q, "block_rows", None), getattr(fp8q, "block_cols", None))
+    if grid != (_EXPERT_FP8_BLOCK, _EXPERT_FP8_BLOCK):
+        return False, (
+            f"block grid {grid[0]}x{grid[1]} is not the "
+            f"{_EXPERT_FP8_BLOCK}x{_EXPERT_FP8_BLOCK} expert format"
+        )
+    if getattr(fp8q, "fmt", None) != "e4m3":
+        return False, (
+            f"fmt {getattr(fp8q, 'fmt', None)!r} is not e4m3 (expert format is e4m3)"
+        )
+    if getattr(fp8q, "scale_fmt", None) not in (None, "", "float32"):
+        # DeepSeek-V4: ue8m0 scales named `.scale`; the resident builder reads only
+        # fp32, bf16 or fp16 `weight_scale_inv` (cast to fp32 on load), so it would
+        # refuse the first expert fragment.
+        return False, (
+            f"scale_fmt {getattr(fp8q, 'scale_fmt', None)!r} is not the fp32, bf16 "
+            "or fp16 (cast to fp32 on load) weight_scale_inv the resident expert "
+            "format reads"
+        )
+    return True, (
+        "auto: native block-FP8 [128,128] e4m3 checkpoint; "
+        "FP8-resident experts hold ~half the BF16 bytes (GLM-5.2: 88 vs 176 GiB/GPU; "
+        "Qwen3.6-35B-A3B: 37.5 vs 71.9 GB); speed effect UNMEASURED"
+    )
 
 
 def expert_fp8_resident() -> bool:
-    """True when MoE routed-expert weights load FP8-resident (default OFF).
+    """True when the environment explicitly requests FP8-resident experts.
 
-    Single source of truth for reading ``TND_EXPERT_FP8_RESIDENT`` so the
-    loader's quantize-at-load seam and the ``DeepseekMoE`` forward's driver
-    pick agree. Independent of the row-scaled W8A8
-    ``quantization == "fp8_e4m3fn"`` contract — a sibling, never collapsed
-    (docs/quant/ARCHITECTURE.md §2's non-collapse clause)."""
-    return os.environ.get(
-        "TND_EXPERT_FP8_RESIDENT", _EXPERT_FP8_RESIDENT_DEFAULT
-    ) in ("1", "true", "True")
+    Env-only view of ``TND_EXPERT_FP8_RESIDENT`` (unset -> False). It does NOT
+    include the auto rule; the loader and every other reader that has the
+    checkpoint config MUST call ``expert_fp8_resident_for``. Independent of the
+    row-scaled W8A8 ``quantization == "fp8_e4m3fn"`` contract — a sibling, never
+    collapsed (docs/quant/ARCHITECTURE.md §2's non-collapse clause)."""
+    return bool(expert_fp8_resident_env())
 
 
 _TP_WORLD_SIZE_DEFAULT = "1"
@@ -412,7 +475,8 @@ class TpShard:
     num_heads: int
     """Rank-local query heads (``H / N``)."""
     num_kv_heads: int
-    """Rank-local KV heads (``H_kv / N``) — the KV cache shards with them."""
+    """Rank-local KV heads: ``H_kv / N``, or 1 when ``N > H_kv`` (KV-head replication, see
+    ``kv_head_lo``) — the KV cache shards with them."""
     intermediate_size: int
     """Rank-local DENSE MLP intermediate (``I / N``)."""
     vocab_size: int
@@ -466,6 +530,11 @@ class TpShard:
     the second term, so neither can be derived from the other. Carrying only
     ``qk_nope_head_dim``/``v_head_dim`` covered ``kv_b_proj`` and left
     ``q_b_proj`` with no rule at all."""
+    num_kv_heads_global: int | None = None
+    """The model's KV heads before the shard, or None where the geometry is not a dense
+    decoder's (DeepSeek-V4, whose latent KV has no head axis). ``shard_tensor`` reads it to
+    check a k/v tensor's full extent."""
+
     v_head_dim: int | None = None
     """MLA's value head width (``V``), or None on a non-MLA model.
 
@@ -475,6 +544,23 @@ class TpShard:
     documented as being for ``o_proj`` and runner geometry. A second consumer
     quietly depending on it would make the hack load-bearing in a way its own
     comment denies, so ``kv_b_proj`` reads the honest config value instead."""
+
+    @property
+    def kv_replicated(self) -> bool:
+        """``N > H_kv``: each rank holds one KV head and ``N / H_kv`` ranks share each one."""
+        return (self.num_kv_heads_global is not None
+                and self.world > self.num_kv_heads_global)
+
+    @property
+    def kv_head_lo(self) -> int:
+        """The first global KV head this rank holds. Split: ``rank * H_kv / N``. Replicated:
+        ``rank * H_kv // N``, vLLM's scheme (``num_kv_head_replicas = N / H_kv``, head
+        ``rank // replicas``), which is the head every one of this rank's query heads groups
+        with: rank ``r`` holds query heads ``[r * H / N, (r + 1) * H / N)``, and they fall in
+        GQA group ``r * H_kv // N`` because ``N`` divides ``H``."""
+        if self.kv_replicated:
+            return self.rank * self.num_kv_heads_global // self.world
+        return self.rank * self.num_kv_heads
 
     @property
     def q_size(self) -> int:
@@ -693,6 +779,41 @@ def v4_tp_shard(config) -> Optional[V4TpShard]:
     )
 
 
+def tp_width_blocker(num_heads: int, num_kv_heads: int, intermediate: int, world: int) -> str:
+    """Why ``world`` ranks cannot split a dense decoder, or ``""`` when they can.
+
+    The same rule as ``csrc/serve_auto/serving_profile.cpp:tp_width_blocker``, which picks the
+    width before a rank starts: the query heads and the MLP intermediate must divide by the
+    world, and the KV heads must divide by it or divide it (KV-head replication, vLLM's rule:
+    it refuses TP=3 for a 32-head model too). A 3-wide group therefore splits no Qwen3 or
+    Llama-3 (32 heads, 8 KV heads) and no Qwen2.5-7B (28 heads)."""
+    if world < 2:
+        return ""
+    if num_heads % world:
+        return (f"num_attention_heads ({num_heads}) is not divisible by {world}; "
+                f"{num_heads} % {world} = {num_heads % world}")
+    if num_kv_heads % world and world % num_kv_heads:
+        return (f"num_key_value_heads ({num_kv_heads}) neither divides by {world} nor divides "
+                f"it, so the KV heads can be neither split nor replicated whole")
+    if intermediate % world:
+        return (f"intermediate_size ({intermediate}) is not divisible by {world}; "
+                f"{intermediate} % {world} = {intermediate % world}")
+    return ""
+
+
+def largest_tensor_parallel_size(gpus: int, num_heads: int, num_kv_heads: int,
+                                 intermediate: int) -> int:
+    """The widest TP world ``<= gpus`` that splits the model (``tp_width_blocker``), else 1.
+
+    What ``--tensor-parallel-size auto`` resolves to (audit RT-5): it took every visible GPU,
+    so a 3-GPU node refused every supported dense model. ``csrc/serve_auto``'s
+    ``largest_tp_width`` is the launcher's copy."""
+    for world in range(int(gpus or 0), 1, -1):
+        if not tp_width_blocker(num_heads, num_kv_heads, intermediate, world):
+            return world
+    return 1
+
+
 def tp_shard_dims(config) -> TpShard:
     """Resolve this rank's dense-shard geometry for a decoder config.
 
@@ -749,11 +870,17 @@ def tp_shard_dims(config) -> TpShard:
             f"TND_TP_WORLD_SIZE ({world}); {num_heads} % {world} = "
             f"{num_heads % world}. Refusing to run a partial head shard."
         )
-    if num_kv_heads % world != 0:
+    # KV heads split when the world divides them. When the world is a multiple of them, each
+    # rank holds one whole KV head and world / kv ranks share it (KV-head replication, vLLM's
+    # scheme; audit MC-2 / RT-6: Qwen2.5-3B's 2 KV heads at TP 4). Anything else would cut a
+    # head, which never runs.
+    if num_kv_heads % world != 0 and world % num_kv_heads != 0:
         raise RuntimeError(
             f"TP shard requires num_key_value_heads ({num_kv_heads}) divisible "
-            f"by TND_TP_WORLD_SIZE ({world}); {num_kv_heads} % {world} = "
-            f"{num_kv_heads % world}. Refusing to replicate or split a KV head "
+            f"by TND_TP_WORLD_SIZE ({world}), or {world} divisible by it (each rank "
+            f"then holds one replicated KV head); {num_kv_heads} % {world} = "
+            f"{num_kv_heads % world} and {world} % {num_kv_heads} = "
+            f"{world % num_kv_heads}. Refusing to split a KV head "
             "— the KV cache shards by KV head."
         )
     if intermediate % world != 0:
@@ -797,7 +924,8 @@ def tp_shard_dims(config) -> TpShard:
         hidden_size=hidden_size,
         head_dim=head_dim,
         num_heads=num_heads // world,
-        num_kv_heads=num_kv_heads // world,
+        num_kv_heads=max(1, num_kv_heads // world),
+        num_kv_heads_global=num_kv_heads,
         intermediate_size=intermediate // world,
         moe_intermediate_size=(moe_intermediate // world) if moe_intermediate else None,
         shared_expert_intermediate_size=(
@@ -972,6 +1100,23 @@ def _validate_request_size(
         )
 
 
+def _declared_context_window(hf_config) -> int | None:
+    """The context window a checkpoint declares, in tokens, or None when it declares none.
+
+    A text-only config holds ``max_position_embeddings`` itself. A multimodal wrapper config
+    (Qwen3.6's ``Qwen3_5MoeForConditionalGeneration``) holds it only in ``text_config``, so
+    a read of the wrapper alone finds nothing: on 2026-12-14 that left the per-sequence cap
+    at the 128-block fallback (2,048 tokens) while the checkpoint declares 262,144."""
+    for cfg in (hf_config, getattr(hf_config, "text_config", None)):
+        if cfg is None:
+            continue
+        value = (cfg.get("max_position_embeddings") if isinstance(cfg, dict)
+                 else getattr(cfg, "max_position_embeddings", None))
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
 def _default_max_blocks_per_seq(
     hf_config,
     block_size: int,
@@ -1010,8 +1155,8 @@ def _default_max_blocks_per_seq(
     of the two serves more tokens per second has never been run. Until that A/B
     exists this function must not invent the threshold.
     """
-    max_pos = getattr(hf_config, "max_position_embeddings", None)
-    if not isinstance(max_pos, int) or max_pos <= 0:
+    max_pos = _declared_context_window(hf_config)
+    if max_pos is None:
         return _DEFAULT_MAX_BLOCKS_PER_SEQ_FALLBACK
     blocks = math.ceil(max_pos / block_size)
     if isinstance(pool_tokens, int) and pool_tokens > 0:
@@ -1058,6 +1203,46 @@ the server boots with a small pool. ``TND_REQUIRE_KV_POOL=1`` turns that into an
 error."""
 
 
+def start_pool_utilization(util: float, *, holds_request_state: bool,
+                           keeps_util_share: bool) -> float:
+    """The utilization the start-up pool is priced at (`compute_auto_num_gpu_blocks`).
+
+    ``util`` unchanged, except for a model that holds a fixed state per request slot
+    outside the KV blocks (Qwen3.5/3.6-MoE linear attention, ``holds_request_state``)
+    when the GPU share outside ``util`` is not kept (``keeps_util_share`` False,
+    `kv_growth.kv_growth_keeps_util_share`): then 1.0.
+
+    Why: the state is allocated before the pool is priced, so ``used_bytes`` holds
+    weights AND state, and ``default_gpu_memory_utilization`` never priced that state.
+    Qwen3.6-35B-A3B on one 80 GB H100 (build 48673281227, BF16): 65.39 GiB of weights
+    plus 6.47 GiB of state is 77.2e9 B against a budget of 0.89 x 85.0e9 = 75.7e9 B,
+    so the pool started at the floor of 512 blocks while 7.8e9 B were free, and
+    `Grower.settle` later grew it to 18,408 free blocks. With the share not kept,
+    `Grower` takes every free byte beyond one prompt step anyway
+    (`kv_growth.measured_growth_bytes`), so the cap only decides the first map. At 1.0
+    the budget is the card, and the pool is ``free - reserve``: never beyond free memory.
+    A kept share (an operator's util, EP, TP) is a cap and stays. A model with no
+    request state keeps ``util``: its start-up pool is unchanged."""
+    if holds_request_state and not keeps_util_share:
+        return 1.0
+    return util
+
+
+def first_map_keeps_captures(util: float, pool_util: float, keeps_util_share: bool) -> bool:
+    """Whether the first KV map leaves the graph captures' price unmapped
+    (`kv_growth.first_map_blocks`, its ``keep_util_share`` argument).
+
+    True under a kept GPU share, and True when `start_pool_utilization` lifted the pool
+    from ``util`` to 1.0. A lifted pool takes every free byte beyond the probe's reserve
+    (`setup` + prompt step). Qwen3.6-35B-A3B on one 80 GB H100 (2026-12-11, build commit
+    1abb5a0b2, BF16): the pool mapped 13,396 blocks (4.09 GiB) and left 1.43 GiB free. The
+    captures priced at 1.99 GiB and the FlashInfer prefill workspace then ran out of
+    memory, and start-up ended in `_measure_serve_step`. The captures took more than their
+    price, as they did on 4x B300 EP4 (`first_map_blocks`). Leaving the price unmapped
+    first lets `Grower.settle` map the rest after the last capture."""
+    return bool(keeps_util_share) or pool_util != util
+
+
 class KVPoolStarved(RuntimeError):
     """The KV pool is smaller than the operator required (``TND_REQUIRE_KV_POOL=1``
     or ``TND_MIN_KV_POOL_TOKENS``)."""
@@ -1082,23 +1267,24 @@ the term that, if under-budgeted, OOMs at c=64/in=500/out=500 once graphs are
 captured AND a coalesced prefill burst lands on top."""
 
 
-_AUTO_OVERLAP_PREFILL_GRAPH_POOL_BYTES = 768 * 1024 * 1024
-"""Extra headroom reserve when L1-C dual-stream overlap is ON
-(``TND_OVERLAP_MODE`` default). Two memory costs live simultaneously beyond the
-baseline (overlap-off) budget:
+def _prompt_graph_reserve_bytes(max_blocks_per_seq: int, max_num_batched_tokens: int) -> int:
+    """Bytes the prompt CUDA graph holds when L1-C dual-stream overlap is on
+    (``PrefillCUDAGraphRunner``, plan W2.5), predicted from the same inputs the runner sizes
+    itself from:
 
-  * the FlashInfer paged-prefill runner's OWN workspace (overlap-off shares the
-    decode runner's workspace; overlap-on gives it a separate one for
-    stream-safe concurrent use) — added separately as a second
-    ``_fi_workspace_bytes`` term below, and
-  * the prefill CUDA-graph pool: per-bucket captured prefill graphs
-    (``PrefillCUDAGraphRunner`` buckets [128,256,512,1024,2048]) plus the
-    shared 512 MB FI prefill workspace they plan against
-    (``prefill_cuda_graph._FI_PREFILL_WORKSPACE_MB``). 768 MB is a measured-safe
-    reserve on A100 for Qwen2.5-1.5B with all prefill buckets captured.
+      * its own FlashInfer workspace: `_fi_workspace_bytes` for ``PROMPT_GRAPH_ROWS + 1`` rows
+        and the top token bucket (the step's prompt budget, ``max_num_batched_tokens``);
+      * its graph pool, which keeps the transients of one forward at the top bucket: the same
+        bytes `_AUTO_ACTIVATION_HEADROOM_BYTES` reserves for a full prompt step.
 
-Folded into the safety headroom ONLY when overlap is on so flipping the default
-does not under-size the KV pool and OOM at c=64 / in=500 / out=500."""
+    It replaces a fixed 768 MB, measured on A100 for Qwen2.5-1.5B with the old single-row graph
+    (buckets up to 2,048 tokens, a fixed 512 MB workspace). The new graph's buckets reach the
+    whole prompt budget, so that figure no longer describes it. UNMEASURED: the memory probe
+    (`GenerationModelRunner._measure_memory`) measures the real pool on CUDA; this prediction
+    serves the analytic sizers only (`compute_auto_num_gpu_blocks`, `tnd.harness.sizing`)."""
+    from tnd.prefill_cuda_graph import PROMPT_GRAPH_ROWS
+    return (_fi_workspace_bytes(PROMPT_GRAPH_ROWS + 1, max_blocks_per_seq, max_num_batched_tokens)
+            + _AUTO_ACTIVATION_HEADROOM_BYTES)
 
 
 def _resolve_compute_dtype_size(dtype: "object") -> int:
@@ -1278,7 +1464,7 @@ def _auto_safety_headroom_bytes(
     # removes both terms, restoring the baseline (larger) KV pool.
     if overlap_enabled():
         total += fi_workspace  # prefill runner's own workspace
-        total += _AUTO_OVERLAP_PREFILL_GRAPH_POOL_BYTES
+        total += _prompt_graph_reserve_bytes(max_blocks_per_seq, max_num_batched_tokens)
     return total
 
 

@@ -522,6 +522,8 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
     out_finished_[i] = false;
   out_indices_.assign(n, 0);
   if (cfg_.num_spec_tokens > 0) {
+    spec_non_greedy_verify_.store(cfg_.spec_non_greedy_verify,
+                                  std::memory_order_relaxed);
     // A request that must not draft (admit_one) still holds its own draft slot.
     engine_.set_spec_slot_every_request(true);
     accepted_counts_.assign(n, 0);
@@ -1334,10 +1336,23 @@ SubmitResult ServeLoop::submit(std::vector<int32_t> prompt_tokens,
   // The queue cap, for every request. The increment below is under
   // the same lock, so never_placed_ cannot pass the cap between two submits.
   const int64_t cap = queue_cap_.load(std::memory_order_relaxed);
-  if (cap > 0 && ahead >= cap) {
+  // The pool check counts each waiting request's own prompt and max_tokens.
+  // Counting every request at the per-sequence cap refused a burst of 128
+  // short requests on 1x RTX 5090 (Qwen3-8B, 512 in + 128 out, develop
+  // 141c840): the cap was 84 and 44 of 128 got 503, though all 128 fit the
+  // pool many times over.
+  const int64_t need = queue_blocks_for(static_cast<int64_t>(prompt_tokens.size()),
+                                        sp.max_new_tokens, cfg_.block_size,
+                                        cfg_.max_blocks_per_seq);
+  const int64_t blocks_ahead = never_placed_blocks_.load(std::memory_order_relaxed);
+  const int64_t held = held_blocks_.load(std::memory_order_relaxed);
+  if (cap > 0 && ahead >= cap && blocks_ahead + need > held) {
     SubmitResult r;
     r.refused = true;
-    r.refusal.queue_cap = static_cast<uint64_t>(cap);
+    r.refusal.queue_cap = static_cast<uint64_t>(ahead);
+    r.refusal.blocks_waiting = static_cast<uint64_t>(blocks_ahead);
+    r.refusal.blocks_needed = static_cast<uint64_t>(need);
+    r.refusal.blocks_held = static_cast<uint64_t>(std::max<int64_t>(0, held));
     r.refusal.deadline_ms = deadline.budget_ms;
     const uint64_t start = deadline.stated() ? deadline.start_ns : handler_entry_ns;
     r.refusal.waited_ms = start != 0 && now > start ? (now - start) / 1000000ull : 0;
@@ -1375,7 +1390,7 @@ SubmitResult ServeLoop::submit(std::vector<int32_t> prompt_tokens,
   uint64_t id = (ctx != nullptr && ctx->req_id != 0) ? ctx->req_id : next_req_id_++;
   ttft_profiler().on_submit(id, now);
   Pending p{id, std::move(prompt_tokens), sp, std::move(stop_strings), std::move(sink),
-            handler_entry_ns, deadline, now, std::move(grammar)};
+            handler_entry_ns, deadline, now, need, std::move(grammar)};
   if (ctx) [[unlikely]] {
     p.ctx = std::make_unique<tnd_request_ctx>(*ctx);
     p.ctx->struct_size = sizeof(tnd_request_ctx);
@@ -1383,6 +1398,7 @@ SubmitResult ServeLoop::submit(std::vector<int32_t> prompt_tokens,
   }
   admit_queue_.push(std::move(p));
   never_placed_.fetch_add(1, std::memory_order_relaxed);
+  never_placed_blocks_.fetch_add(need, std::memory_order_relaxed);
   cv_.notify_one();
   SubmitResult ok;
   ok.id = id;
@@ -1396,29 +1412,90 @@ uint64_t ServeLoop::reserve_req_id() {
 }
 
 int64_t queue_cap_sessions(int max_num_seqs, int64_t num_total_blocks, int64_t host_block_slots,
-                           int max_blocks_per_seq) {
+                           int64_t blocks_per_session) {
   const int64_t held = std::max<int64_t>(0, num_total_blocks) + std::max<int64_t>(0, host_block_slots);
-  const int64_t sessions = max_blocks_per_seq > 0 ? held / max_blocks_per_seq : 0;
+  const int64_t sessions = blocks_per_session > 0 ? held / blocks_per_session : 0;
   return std::max<int64_t>(max_num_seqs, sessions);
+}
+
+int64_t queue_session_blocks(int max_num_seqs, int64_t num_total_blocks, int max_blocks_per_seq,
+                             int64_t observed_blocks) {
+  int64_t blocks = observed_blocks > 0
+                       ? observed_blocks
+                       : std::max<int64_t>(0, num_total_blocks) / std::max(1, max_num_seqs);
+  if (max_blocks_per_seq > 0)
+    blocks = std::min<int64_t>(blocks, max_blocks_per_seq);
+  return std::max<int64_t>(1, blocks);
+}
+
+int64_t http_worker_threads() {
+  if (const char *env = std::getenv("TND_SERVER_HTTP_THREADS")) {
+    char *end = nullptr;
+    const unsigned long v = std::strtoul(env, &end, 10);
+    if (end != env && v > 0)
+      return static_cast<int64_t>(v);
+  }
+  return 256;
+}
+
+int64_t queue_cap_within_http(int64_t cap, int64_t cap_at_longest, int64_t http_threads,
+                              int max_num_seqs) {
+  const int64_t room = http_threads - max_num_seqs - kHttpControlWorkers;
+  return std::max(std::min(cap, room), cap_at_longest);
+}
+
+int64_t queue_blocks_for(int64_t prompt_tokens, int64_t max_new_tokens, int block_size,
+                         int max_blocks_per_seq) {
+  const int64_t bs = std::max(1, block_size);
+  if (max_new_tokens <= 0 && max_blocks_per_seq > 0)
+    return max_blocks_per_seq;
+  const int64_t tokens = std::max<int64_t>(0, prompt_tokens) + std::max<int64_t>(0, max_new_tokens);
+  const int64_t blocks = std::max<int64_t>(1, (tokens + bs - 1) / bs);
+  return max_blocks_per_seq > 0 ? std::min<int64_t>(blocks, max_blocks_per_seq) : blocks;
 }
 
 void ServeLoop::refresh_queue_cap_(const char *why) {
   const int64_t blocks = engine_.num_total_blocks();
-  const int64_t cap =
-      queue_cap_sessions(cfg_.max_num_seqs, blocks, host_block_slots_, cfg_.max_blocks_per_seq);
+  const int64_t held = std::max<int64_t>(0, blocks) + std::max<int64_t>(0, host_block_slots_);
+  held_blocks_.store(held, std::memory_order_relaxed);
+  const int64_t observed = observed_session_blocks_.load(std::memory_order_relaxed);
+  const int64_t session =
+      queue_session_blocks(cfg_.max_num_seqs, blocks, cfg_.max_blocks_per_seq, observed);
+  const int64_t threads = http_worker_threads();
+  const int64_t cap = queue_cap_within_http(
+      queue_cap_sessions(cfg_.max_num_seqs, blocks, host_block_slots_, session),
+      queue_cap_sessions(cfg_.max_num_seqs, blocks, host_block_slots_, cfg_.max_blocks_per_seq),
+      threads, cfg_.max_num_seqs);
   if (queue_cap_.exchange(cap, std::memory_order_relaxed) == cap)
     return;
+  // The mean length moves a little with every turn: a line per change would
+  // print for the whole run.
+  const int64_t logged = queue_cap_logged_.load(std::memory_order_relaxed);
+  if (logged > 0 && cap < 2 * logged && 2 * cap > logged)
+    return;
+  queue_cap_logged_.store(cap, std::memory_order_relaxed);
   std::fprintf(stderr,
                TND_TAG_SERVE_REQUEST "[tnd] auto-config: queue cap = %lld waiting requests -- max(max_num_seqs %d, "
-               "(%lld GPU KV blocks + %lld host tier slots) / max_blocks_per_seq %d = %lld "
-               "sessions at the per-sequence cap); a request that arrives at the cap gets HTTP "
-               "503 with Retry-After (%s)\n",
+               "(%lld GPU KV blocks + %lld host tier slots) / %lld blocks a session (%s) = %lld "
+               "sessions), at most what %lld HTTP threads hold beside %d running requests and "
+               "%lld control threads; past it a request waits while the waiting requests' prompts "
+               "and max_tokens fit those blocks, else it gets HTTP 503 with Retry-After (%s)\n",
                static_cast<long long>(cap), cfg_.max_num_seqs, static_cast<long long>(blocks),
-               static_cast<long long>(host_block_slots_), cfg_.max_blocks_per_seq,
-               static_cast<long long>(cfg_.max_blocks_per_seq > 0
-                                          ? (blocks + host_block_slots_) / cfg_.max_blocks_per_seq
-                                          : 0),
-               why);
+               static_cast<long long>(host_block_slots_), static_cast<long long>(session),
+               observed > 0 ? "the mean of the conversations that came back"
+                            : "the GPU pool's share per row, UNMEASURED; no conversation came back yet",
+               static_cast<long long>(held / session),
+               static_cast<long long>(threads), cfg_.max_num_seqs,
+               static_cast<long long>(kHttpControlWorkers), why);
+}
+
+void ServeLoop::note_session_length_() {
+  const tnd::KvDemand::Stats d = engine_.kv_demand_stats();
+  const int64_t block = std::max<int64_t>(1, cfg_.block_size);
+  const int64_t seen =
+      d.conversations > 0 ? (d.tokens / d.conversations + block - 1) / block : 0;
+  if (observed_session_blocks_.exchange(seen, std::memory_order_relaxed) != seen)
+    refresh_queue_cap_("the conversations' mean length changed");
 }
 
 bool ServeLoop::grow_kv_blocks(int32_t new_num_blocks) {
@@ -1477,8 +1554,10 @@ void ServeLoop::admit_one(Pending &p) {
   int32_t spec_k = cfg_.num_spec_tokens;
   if (spec_k > 0) {
     ++spec_admitted_;
-    const char *why = p.grammar ? "a grammar (structured output) constrains its tokens"
-                                : p.sp.no_draft_reason();
+    const bool allow_non_greedy = spec_non_greedy_verify_enabled();
+    const char *why = p.grammar
+                          ? "a grammar (structured output) constrains its tokens"
+                          : p.sp.no_draft_reason(allow_non_greedy);
     if (why != nullptr) {
       spec_k = 0;
       ++spec_no_draft_;
@@ -1510,20 +1589,63 @@ void ServeLoop::admit_one(Pending &p) {
                           p.sp.ignore_eos ? 0 : p.sp.min_tokens, deadline_ms,
                           p.ctx ? p.ctx->priority : 0); // request priority; 0 = FCFS
   ReqState st;
-  const DecodeFn &decode =
-      (!p.sp.skip_special_tokens && decode_keep_special_) ? decode_keep_special_ : decode_;
-  st.detok.reset(
-      new IncrementalDetokenizer(decode, std::move(p.stop_strings)));
+  DecodeStreamFns stream;
+  if (decode_stream_factory_)
+    stream = decode_stream_factory_(p.sp.skip_special_tokens);
+  if (stream.step) {
+    st.detok.reset(
+        new IncrementalDetokenizer(std::move(stream), std::move(p.stop_strings)));
+  } else {
+    const DecodeFn &decode =
+        (!p.sp.skip_special_tokens && decode_keep_special_) ? decode_keep_special_ : decode_;
+    st.detok.reset(
+        new IncrementalDetokenizer(decode, std::move(p.stop_strings)));
+  }
   st.sink = std::move(p.sink);
   st.sp = p.sp;
   st.handler_entry_ns = p.handler_entry_ns;
   st.deadline = p.deadline;
   st.submit_ns = p.submit_ns;
+  st.queue_blocks = p.queue_blocks;
   if (ev_ops_ != nullptr)
     ev_admit_(p.req_id, p.ctx ? p.ctx->tenant_id : 0); // null ctx = the zero context: no tenant
   st.prompt_tokens = p.tokens.size();
   st.first_block_key = first_block_key(p.tokens.data(), p.tokens.size());
   states_.emplace(p.req_id, std::move(st));
+}
+
+std::string ServeLoop::length_refusal(int64_t prompt_tokens, int max_new_tokens) const {
+  const int64_t out = max_new_tokens > 0 ? max_new_tokens : 0;
+  const int64_t needed = prompt_tokens + out;
+  const int64_t seq_capacity =
+      static_cast<int64_t>(cfg_.max_blocks_per_seq) * cfg_.block_size;
+  if (seq_capacity > 0 && needed > seq_capacity)
+    return "prompt (" + std::to_string(prompt_tokens) + ") + max_new_tokens (" +
+           std::to_string(out) + ") = " + std::to_string(needed) +
+           " exceeds this engine's per-sequence capacity of " + std::to_string(seq_capacity) +
+           " tokens (max_blocks_per_seq=" + std::to_string(cfg_.max_blocks_per_seq) +
+           " x block_size=" + std::to_string(cfg_.block_size) + ")";
+  // The per-sequence cap follows the auto-config's pool estimate, which can be
+  // above the pool the runner measured (1x RTX 5070 Ti, Llama-3.2-3B: cap
+  // 71,360, pool 63,744 tokens: a 70,002-token prompt got 200 with no text) or
+  // missing (TP: cap 131,072, pool 50,928 tokens: 60k prompts waited forever).
+  // A sequence needs all its blocks in the pool, so past the ceiling it never
+  // runs.
+  const int64_t bs = std::max(1, cfg_.block_size);
+  const int64_t ceiling_blocks = engine_.kv_pool_ceiling_blocks();
+  if (ceiling_blocks > 0 && (needed + bs - 1) / bs > ceiling_blocks)
+    return "prompt (" + std::to_string(prompt_tokens) + ") + max_new_tokens (" +
+           std::to_string(out) + ") = " + std::to_string(needed) +
+           " exceeds this engine's KV pool of " + std::to_string(ceiling_blocks * bs) +
+           " tokens (" + std::to_string(ceiling_blocks) + " blocks x block_size=" +
+           std::to_string(cfg_.block_size) + ", with what KV growth may still map)";
+  if (atomic_prefill_ &&
+      needed + cfg_.max_num_seqs - 1 > static_cast<int64_t>(cfg_.max_num_tokens))
+    return "prompt (" + std::to_string(prompt_tokens) + ") + max_new_tokens (" +
+           std::to_string(out) + ") cannot fit one step (max_num_tokens=" +
+           std::to_string(cfg_.max_num_tokens) + ", max_num_seqs=" +
+           std::to_string(cfg_.max_num_seqs) + ") under atomic prefill";
+  return {};
 }
 
 void ServeLoop::admit_pending() {
@@ -1568,27 +1690,7 @@ void ServeLoop::admit_pending() {
     // applies on every path. Prompt + max_new_tokens, because the generated
     // tokens occupy the same per-sequence blocks — the same accounting vLLM
     // reports as "maximum context length ... however you requested".
-    const int64_t seq_capacity =
-        static_cast<int64_t>(cfg_.max_blocks_per_seq) * cfg_.block_size;
-    if (seq_capacity > 0) {
-      const int64_t needed =
-          static_cast<int64_t>(p.tokens.size()) +
-          static_cast<int64_t>(p.sp.max_new_tokens > 0 ? p.sp.max_new_tokens
-                                                       : 0);
-      if (needed > seq_capacity) {
-        std::fprintf(stderr,
-                     TND_TAG_SERVE_REQUEST "[tnd] REJECT req %llu: prompt (%zu) + max_new_tokens "
-                     "(%d) = %lld exceeds this engine's per-sequence capacity "
-                     "of %lld tokens (max_blocks_per_seq=%d x block_size=%d)\n",
-                     static_cast<unsigned long long>(p.req_id), p.tokens.size(),
-                     p.sp.max_new_tokens, static_cast<long long>(needed),
-                     static_cast<long long>(seq_capacity),
-                     cfg_.max_blocks_per_seq, cfg_.block_size);
-        finish_pending(p, TerminalSlot::kFailed400, "prompt_too_long");
-        continue;
-      }
-    }
-
+    //
     // Atomic prefill: reject what can never be scheduled. The scheduler defers
     // a partial row rather than chunking it, so a row whose worst case
     // (whole prompt at admission; prompt + generated output on a
@@ -1596,21 +1698,18 @@ void ServeLoop::admit_pending() {
     // full decode cohort of max_num_seqs-1 single-token rows — would sit at
     // the head of the queue forever and block everything behind it. Failing
     // it now, with a name, is the honest terminal.
-    if (atomic_prefill_) {
-      const int64_t worst_row = static_cast<int64_t>(p.tokens.size()) +
-                                static_cast<int64_t>(p.sp.max_new_tokens);
-      if (worst_row + cfg_.max_num_seqs - 1 >
-          static_cast<int64_t>(cfg_.max_num_tokens)) {
-        std::fprintf(stderr,
-                     TND_TAG_SERVE_REQUEST "[tnd] REJECT req %llu: prompt (%zu) + max_new_tokens "
-                     "(%d) cannot fit one step (max_num_tokens=%d, "
-                     "max_num_seqs=%d) under atomic prefill\n",
-                     static_cast<unsigned long long>(p.req_id), p.tokens.size(),
-                     p.sp.max_new_tokens, cfg_.max_num_tokens,
-                     cfg_.max_num_seqs);
-        finish_pending(p, TerminalSlot::kFailed400, "prompt_too_long");
-        continue;
-      }
+    //
+    // Both checks live in length_refusal, which the HTTP handlers also call
+    // before submit, so a client gets HTTP 400 and the request never queues
+    //. This copy stays for callers that submit without the HTTP
+    // layer.
+    const std::string why =
+        length_refusal(static_cast<int64_t>(p.tokens.size()), p.sp.max_new_tokens);
+    if (!why.empty()) {
+      std::fprintf(stderr, TND_TAG_SERVE_REQUEST "[tnd] REJECT req %llu: %s\n",
+                   static_cast<unsigned long long>(p.req_id), why.c_str());
+      finish_pending(p, TerminalSlot::kFailed400, "prompt_too_long");
+      continue;
     }
     admit_one(p);
   }
@@ -1724,6 +1823,7 @@ uint64_t ServeLoop::retry_after_ms_(uint64_t waited_ms) const {
 
 void ServeLoop::record_admission_(const ReqState &st, uint64_t now) {
   never_placed_.fetch_sub(1, std::memory_order_relaxed);
+  never_placed_blocks_.fetch_sub(st.queue_blocks, std::memory_order_relaxed);
   const uint64_t since = std::max(last_place_ns_, st.submit_ns);
   const uint64_t interval = now > since ? now - since : 0;
   last_place_ns_ = now;
@@ -2243,8 +2343,11 @@ int32_t ServeLoop::step_once() {
     // reaches std::terminate and the process dies without closing acceptance
     // or giving in-flight clients their engine_unavailable terminal.
     fill_row_sampling();
-    if (observe_prefill_steps_) {
-      if (convoy_ == nullptr)
+    const bool want_spec_time =
+        cpp_spec_proposer_.load(std::memory_order_acquire) &&
+        batch_.num_prefills == 0 && batch_.num_decodes > 0;
+    if (observe_prefill_steps_ || want_spec_time) {
+      if (observe_prefill_steps_ && convoy_ == nullptr)
         obs_depth_work = tnd::prefill_depth_work(*sched);
       t_observe0 = now_ns();
     }
@@ -2300,32 +2403,48 @@ int32_t ServeLoop::step_once() {
     engine_.set_oom_prefill_cap(0); // the steps after an out-of-memory are over
   oom_chain_step_();
   dispatch_pending_restores_();
+  // The step-time sample reads `sched` against the full batch_, so it is taken
+  // before the undo below compacts `sched`.
+  int32_t obs_prefill = -1;
+  if (observe_prefill_steps_)
+    obs_prefill = sample_prompt_tokens_(
+        *sched, convoy_ != nullptr && batch_.ep_group_has_prefill == 0);
+  // Rows the runner rewound during the forward: undone before the fold, which
+  // never sees them (the runner dropped them from the output).
+  apply_pending_undos_();
 
   // L2: report this forward to the scheduler's step-time model. The forward
   // returns sampled ids to the host, so its wall time covers the GPU work.
   // Prefill tokens = batch tokens minus the decode region's tokens.
-  if (observe_prefill_steps_) {
+  const bool want_spec_time =
+      cpp_spec_proposer_.load(std::memory_order_acquire) &&
+      batch_.num_prefills == 0 && batch_.num_decodes > 0;
+  if (observe_prefill_steps_ || want_spec_time) {
     t_fwd_done = now_ns();
     const double forward_ms =
         static_cast<double>(t_fwd_done - t_observe0) / 1.0e6;
-    // Under the convoy a group step with no prompt has pad rows of one token
-    // each; they are not prefill work (the async path's rule, at launch).
-    // Prompt tokens are the tokens past the decode region
-    // (prefill_query_tokens): a verify row's drafts are decode-region tokens.
-    // Under pad mode, see sample_prompt_tokens_: -1 = no sample this step.
-    const int32_t obs_prefill = sample_prompt_tokens_(
-        *sched, convoy_ != nullptr && batch_.ep_group_has_prefill == 0);
-    if (obs_prefill < 0) {
-      prefill_samples_skipped_.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      if (obs_depth_work >= 0.0)
-        engine_.observe_prefill_step_at_depth(obs_prefill, batch_.num_decodes,
-                                              obs_depth_work, forward_ms);
-      else
-        engine_.observe_prefill_step(obs_prefill, batch_.num_decodes, forward_ms);
-      sync_prefill_samples_.fetch_add(1, std::memory_order_relaxed);
-      sync_prefill_sample_tokens_.fetch_add(obs_prefill, std::memory_order_relaxed);
-      note_prefill_time_model_();
+    if (want_spec_time && t_observe0 != 0 && forward_ms > 0.0) {
+      engine_.observe_spec_step_time(batch_.num_decodes,
+                                     batch_.num_decode_tokens, forward_ms);
+    }
+    if (observe_prefill_steps_) {
+      // Under the convoy a group step with no prompt has pad rows of one token
+      // each; they are not prefill work (the async path's rule, at launch).
+      // Prompt tokens are the tokens past the decode region
+      // (prefill_query_tokens): a verify row's drafts are decode-region tokens.
+      // Under pad mode, see sample_prompt_tokens_: -1 = no sample this step.
+      if (obs_prefill < 0) {
+        prefill_samples_skipped_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        if (obs_depth_work >= 0.0)
+          engine_.observe_prefill_step_at_depth(obs_prefill, batch_.num_decodes,
+                                                obs_depth_work, forward_ms);
+        else
+          engine_.observe_prefill_step(obs_prefill, batch_.num_decodes, forward_ms);
+        sync_prefill_samples_.fetch_add(1, std::memory_order_relaxed);
+        sync_prefill_sample_tokens_.fetch_add(obs_prefill, std::memory_order_relaxed);
+        note_prefill_time_model_();
+      }
     }
   }
   // Convoy wire v7: the step's time prices its lockstep route on rank 0. The
@@ -2954,6 +3073,9 @@ void ServeLoop::size_async_buffers() {
 // (Server::set_pad_decode_rows), so the loop cannot read it here; Python ties
 // both to the same model predicate and the EP ranks agree the flag at load.
 const char *ServeLoop::spec_async_refusal() const {
+  if (cpp_spec_proposer_.load(std::memory_order_acquire))
+    return "the async loop under speculation is for device-side MTP only, not "
+           "the host-side C++ n-gram proposer";
   if (!cfg_.async_spec)
     return "speculative decoding is on and ServeConfig::async_spec is off "
            "(python/tnd/serve.py decides; see its log)";
@@ -3018,7 +3140,56 @@ int32_t depth_cap_rows(int64_t prompt_rows, double measured_fit, int32_t block_s
   return static_cast<int32_t>(std::min<int64_t>(rows, std::numeric_limits<int32_t>::max()));
 }
 
+void ServeLoop::undo_failed_rows(const uint64_t *req_ids, const int32_t *num_tokens,
+                                 const uint8_t *requeue, int32_t n) {
+  if (n < 0 || (n > 0 && (req_ids == nullptr || num_tokens == nullptr || requeue == nullptr)))
+    throw std::invalid_argument("undo_failed_rows: bad row count or null array");
+  if (n == 0)
+    return;
+  std::lock_guard<std::mutex> lk(undo_mu_);
+  for (int32_t k = 0; k < n; ++k)
+    pending_undos_.push_back({req_ids[k], num_tokens[k], requeue[k]});
+  has_pending_undos_.store(true, std::memory_order_release);
+}
+
+void ServeLoop::apply_pending_undos_() {
+  if (!has_pending_undos_.load(std::memory_order_acquire))
+    return;
+  std::vector<PendingUndo> rows;
+  {
+    std::lock_guard<std::mutex> lk(undo_mu_);
+    rows.swap(pending_undos_);
+    has_pending_undos_.store(false, std::memory_order_release);
+  }
+  if (rows.empty())
+    return;
+  std::vector<uint64_t> ids;
+  std::vector<int32_t> ntok;
+  std::vector<uint8_t> requeue;
+  ids.reserve(rows.size());
+  for (const PendingUndo &r : rows) {
+    ids.push_back(r.id);
+    ntok.push_back(r.ntok);
+    requeue.push_back(r.requeue);
+  }
+  engine_.undo_failed_rows(ids.data(), ntok.data(), requeue.data(),
+                           static_cast<int32_t>(ids.size()));
+}
+
 bool ServeLoop::recover_forward_oom_(const ScheduleResult &s, const ForwardOutOfMemory &e) {
+  // The whole step is undone below, rows the runner rewound included: drop its
+  // pending rewinds, or they would be undone twice.
+  // A row whose restore missed keeps that verdict: its plane was consumed, so a
+  // plain requeue would leave it on a slot that never got its state.
+  std::vector<uint64_t> missed_ids;
+  {
+    std::lock_guard<std::mutex> lk(undo_mu_);
+    for (const PendingUndo &u : pending_undos_)
+      if (u.requeue == SchedulerCore::kUndoRestoreMiss)
+        missed_ids.push_back(u.id);
+    pending_undos_.clear();
+    has_pending_undos_.store(false, std::memory_order_release);
+  }
   // Copy the failed step's rows: the collect below folds step k-1 through
   // the same scheduler.
   const int32_t n = s.num_scheduled;
@@ -3068,7 +3239,9 @@ bool ServeLoop::recover_forward_oom_(const ScheduleResult &s, const ForwardOutOf
     if (states_.find(ids[k]) == states_.end())
       continue;
     if (can_shrink || oom_retried_.insert(ids[k]).second) {
-      requeue[k] = 1;
+      requeue[k] = std::find(missed_ids.begin(), missed_ids.end(), ids[k]) != missed_ids.end()
+                       ? SchedulerCore::kUndoRestoreMiss
+                       : 1;
       ++n_requeue;
     } else {
       ++n_fail;
@@ -3335,6 +3508,7 @@ void ServeLoop::note_kv_pressure() {
   constexpr uint64_t kKvPressureEvery = 64;
   if (++kv_pressure_steps_ % kKvPressureEvery != 0)
     return;
+  note_session_length_();
   tnd::KvDemand::Stats d;
   if (engine_.take_kv_demand_warning(&d)) {
     const long long pool = static_cast<long long>(engine_.kv_pool_tokens());
@@ -3364,13 +3538,17 @@ void ServeLoop::note_kv_pressure() {
     if (st.bound_steps > 0) {
       // share_derived: the fair share bound the engine derived itself, B = K x S / sqrt(rho)
       // (plan section 14.8). K is fitted on the CPU replay only, so the line says UNMEASURED.
-      char basis[320] = "";
+      // N and W go beside K so a served log can check the bound against what misses
+      // waited: (gpt-oss, 1x H100) had misses wait about B
+      // (c128: B 6477 steps, miss TTFT p50 463.5 s), so the bound sets the miss wait.
+      char basis[400] = "";
       if (st.share_derived)
         std::snprintf(basis, sizeof(basis),
-                      ", derived: K = %.1f equal shares S over sqrt(demand / pool), %.0f conversations fit the "
-                      "pool; K is UNMEASURED on a GPU, fitted on the CPU replay of "
+                      ", derived: K = %.1f equal shares S over sqrt(demand / pool), %d conversations "
+                      "in play, %.0f fit the pool, misses waited %.0f steps (EMA; -1 = no sample); "
+                      "K is UNMEASURED on a GPU, fitted on the CPU replay of "
                       "the stay-set fair-share rule",
-                      st.share_turns, st.share_resident);
+                      st.share_turns, st.share_convs, st.share_resident, st.miss_wait_steps);
       std::snprintf(why, sizeof(why),
                     "a request waited %lld steps (the bound: turn %.0f steps x %.1f rounds%s%s)",
                     static_cast<long long>(st.bound_steps), st.turn_steps, st.rounds,
@@ -3703,6 +3881,7 @@ int32_t ServeLoop::step_once_async() {
     // pads prompt-shaped too, so a rank that cannot tell which round it is
     // gives no sample (-1, sample_prompt_tokens_).
     a.obs_decode_rows = batch_.num_decodes;
+    a.obs_decode_tokens = batch_.num_decode_tokens;
     a.obs_prefill_tokens = sample_prompt_tokens_(sched, convoy_step_has_no_prompt);
     // Depth work: this rank's rows; -1 (depth-free fit only) under the convoy,
     // as in step_once.
@@ -3768,6 +3947,9 @@ int32_t ServeLoop::step_once_async() {
   // 2. Collect step k-1 (the GPU is now busy with step k), fan it out, fold.
   if (inflight_ && !collect_inflight_async())
     return 0;
+  // Step k-1 is folded, step k+1 is not scheduled: the point where rows the
+  // runner rewound during step k's launch are undone.
+  apply_pending_undos_();
 
   if (launch_now) {
     inflight_ = true;
@@ -3872,6 +4054,17 @@ bool ServeLoop::collect_inflight_async() {
       prefill_samples_sent_.fetch_add(1, std::memory_order_relaxed);
       prefill_sample_tokens_sent_.fetch_add(p.obs_prefill_tokens, std::memory_order_relaxed);
       note_prefill_time_model_();
+    }
+  }
+  if (cpp_spec_proposer_.load(std::memory_order_acquire) && p.decode &&
+      p.obs_decode_rows > 0) {
+    const uint64_t t_start = (p.queued && async_collect_ns_ > p.launch_ns)
+                                 ? async_collect_ns_
+                                 : p.launch_ns;
+    if (t_start != 0 && t_collect > t_start) {
+      const double step_ms = static_cast<double>(t_collect - t_start) / 1.0e6;
+      engine_.observe_spec_step_time(p.obs_decode_rows, p.obs_decode_tokens,
+                                     step_ms);
     }
   }
   // Convoy wire v7: the step's time, by the L2 rule above, prices its lockstep
@@ -4214,6 +4407,10 @@ void ServeLoop::fold_spec_accepts_(int32_t n, const uint64_t *out_ids, const int
                                    int32_t n_rows, const uint64_t *row_ids,
                                    const int32_t *row_k) {
   const int32_t k_max = cfg_.num_spec_tokens;
+  const bool cpp_prop = cpp_spec_proposer_.load(std::memory_order_acquire);
+  const int32_t gov_k_cap = std::min(k_max, SpecBudgetGovernor::kMaxK);
+  int32_t pos_drafted[SpecBudgetGovernor::kMaxK] = {};
+  int32_t pos_accepted[SpecBudgetGovernor::kMaxK] = {};
   uint64_t drafts = 0, draft_tokens = 0, accepted = 0;
   const int32_t m = std::min(n, n_rows);
   for (int32_t i = 0; i < m; ++i) {
@@ -4226,12 +4423,22 @@ void ServeLoop::fold_spec_accepts_(int32_t n, const uint64_t *out_ids, const int
     accepted += static_cast<uint64_t>(a);
     for (int32_t p = 0; p < a; ++p)
       spec_accepted_per_pos_[p].fetch_add(1, std::memory_order_relaxed);
+    if (cpp_prop) {
+      const int32_t kc = std::min(k, gov_k_cap);
+      const int32_t ac = std::min(a, kc);
+      for (int32_t p = 0; p < kc; ++p)
+        ++pos_drafted[p];
+      for (int32_t p = 0; p < ac; ++p)
+        ++pos_accepted[p];
+    }
   }
   if (drafts == 0)
     return;
   spec_drafts_.fetch_add(drafts, std::memory_order_relaxed);
   spec_draft_tokens_.fetch_add(draft_tokens, std::memory_order_relaxed);
   spec_accepted_tokens_.fetch_add(accepted, std::memory_order_relaxed);
+  if (cpp_prop && gov_k_cap > 0)
+    engine_.observe_spec_accepts(pos_drafted, pos_accepted, gov_k_cap);
 }
 
 // vllm:generation_tokens_total and vllm:prompt_tokens_total with vLLM's
@@ -4288,8 +4495,10 @@ void ServeLoop::finish_request(uint64_t rid, ReqState &st, TerminalSlot slot,
   st.terminal_recorded = true;
   if (ev_ops_ != nullptr) // every terminal of an accepted request, placed or not
     ev_finish_(rid, st);
-  if (st.cached_tokens < 0) // finished without ever being placed
+  if (st.cached_tokens < 0) { // finished without ever being placed
     never_placed_.fetch_sub(1, std::memory_order_relaxed);
+    never_placed_blocks_.fetch_sub(st.queue_blocks, std::memory_order_relaxed);
+  }
   if (!oom_retried_.empty())
     oom_retried_.erase(rid);
 
@@ -4351,6 +4560,7 @@ void ServeLoop::finish_pending(Pending &p, TerminalSlot slot,
                                const char *sink_reason) {
   window_stats_.record_failure(); // never admitted: no tokens
   never_placed_.fetch_sub(1, std::memory_order_relaxed);
+  never_placed_blocks_.fetch_sub(p.queue_blocks, std::memory_order_relaxed);
   if (metrics_ != nullptr && metrics_->recording())
     metrics_->record_terminal(slot);
   if (p.sink) {
@@ -4728,6 +4938,7 @@ void ServeLoop::release_callbacks() {
   forward_ = nullptr;
   decode_ = nullptr;
   decode_keep_special_ = nullptr;
+  decode_stream_factory_ = nullptr;
   host_restore_ = HostRestoreFns{};
 }
 

@@ -602,7 +602,10 @@ class BundledRegistry(Bundled, unittest.TestCase):
         self.assertEqual(profile["approval"], "approved_to_ship")
         self.assertEqual(profile["approval_basis"], "owner_approval")
         self.assertEqual(profile["source"], "owner_prepared_config")
-        self.assertTrue(profile["source_ref"].endswith(".md"))
+        # The file ships in the public tree, so the reference stands alone: no private docs/ path.
+        self.assertIn("owner", profile["source_ref"])
+        self.assertIn("0.7 to 0.2", profile["source_ref"])
+        self.assertNotIn("docs/", profile["source_ref"])
         self.assertTrue(
             any("not a measurement" in text for text in entry["limitations"]),
             entry["limitations"],

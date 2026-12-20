@@ -4,9 +4,10 @@
 CPU only, no GPU, no DeepGEMM (a stand-in module gives Mega MoE's buffers their sizes):
 
 1. Bucket padding. The convoy rounds every rank's decode rows up to the bucket of the widest
-   rank. With power-of-two buckets one rank at 33 rows sent all four to 64. Under the convoy the
-   runner now captures 1, 2, 4, 8, 12, then every 8 rows to 128 (`decode_graph_buckets`), and the
-   convoy rounds to the buckets every family captured on every rank (`convoy_bucket_export`,
+   rank. With power-of-two buckets one rank at 33 rows sent all four to 64. The runner now
+   captures 1, 2, 4, 8, 12, then every 8 rows to 128 (`decode_graph_buckets`; on one GPU,
+   replicas and TP too, where a 33-row step no longer replays 64 rows), and the convoy rounds
+   to the buckets every family captured on every rank (`convoy_bucket_export`,
    `agree_buckets`).
 2. Mega MoE's size. Under EP a decode step ran the 17,280-token Mega MoE instance. A forward whose
    group-agreed rows fit the decode bound now runs a decode-sized buffer (`MegaFFNContext`), and
@@ -71,11 +72,19 @@ class BucketLadderTest(unittest.TestCase):
         self.assertNotIn(40, agreed)
         self.assertIn(48, agreed)
 
+    def test_one_gpu_top_48_holds_40_and_48(self):
+        buckets, why = cg.decode_graph_buckets(48, False, {})
+        self.assertEqual(buckets, (1, 2, 4, 8, 12, 16, 24, 32, 40, 48))
+        self.assertIn(40, buckets)
+        self.assertIn(48, buckets)
+        self.assertIn("UNMEASURED", why)
+
     def test_boundaries_one_gpu_top_and_the_operator_list(self):
-        # one GPU and a world of 1 keep the powers of two: no convoy pads a peer
+        # one GPU and a world of 1 get the same ladder as the convoy (every 8 rows): a 33-row
+        # step no longer replays the 64-row graph
         self.assertFalse(cg.convoy_attached({"TND_EP_WORLD_SIZE": "1"}))
         self.assertTrue(cg.convoy_attached({"TND_EP_WORLD_SIZE": "1", "TND_EP_WORLD1": "1"}))
-        self.assertEqual(cg.decode_graph_buckets(128, False, {})[0], cg._DEFAULT_BUCKETS)
+        self.assertEqual(cg.decode_graph_buckets(128, False, {})[0], SGLANG_128)
         # a top between rungs is its own rung; the rungs above it go
         b100 = cg.decode_graph_buckets(100, True, {})[0]
         self.assertEqual(b100[-2:], (96, 100))
@@ -87,7 +96,7 @@ class BucketLadderTest(unittest.TestCase):
         pow2, why = cg.decode_graph_buckets(128, True, env)
         self.assertEqual(pow2, cg._DEFAULT_BUCKETS)
         self.assertIn("operator-set", why)
-        self.assertEqual(cg.decode_graph_buckets(128, False, env)[0], cg._DEFAULT_BUCKETS)
+        self.assertEqual(cg.decode_graph_buckets(128, False, env)[0], SGLANG_128)
         with self.assertRaises(ValueError):
             cg.decode_graph_buckets(128, True, {"TND_EP_CONVOY_BUCKETS": "1,0"})
         # the cap: nothing above max_num_seqs reaches the convoy

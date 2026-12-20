@@ -1090,8 +1090,26 @@ class DeepSeekMLA(nn.Module):
         Lkv = self.kv_lora_rank
         W = self._absorbable_kv_b_weight().view(H, P + V, Lkv)  # [H, P+V, Lkv]
         W_UK, W_UV_r = W.split([P, V], dim=1)                # [H,P,Lkv], [H,V,Lkv]
-        self.W_UK_T = W_UK.contiguous()                      # (H, P, Lkv)
-        self.W_UV = W_UV_r.transpose(1, 2).contiguous()      # (H, Lkv, V)
+        W_UK_T = W_UK.contiguous()                           # (H, P, Lkv)
+        W_UV = W_UV_r.transpose(1, 2).contiguous()           # (H, Lkv, V)
+        # REFILL IN PLACE WHEN THE SHAPES ALREADY MATCH. This method runs again
+        # after the decode graphs are captured: serve.py calls `shard_for_tp` once
+        # the runner is built, and `shard_for_tp` re-absorbs every layer. New
+        # tensors there left every captured decode graph reading the freed old
+        # ones, so with CUDA graphs on at TP>1 each token after the first came out
+        # as token 0 ("!") while the eager path, reading the new tensors, was
+        # right (DeepSeek-V2-Lite TP=2 on 2x RTX PRO 6000, 2026-12-16;).
+        old_uk = getattr(self, "W_UK_T", None)
+        old_uv = getattr(self, "W_UV", None)
+        if (old_uk is not None and old_uv is not None
+                and old_uk.shape == W_UK_T.shape and old_uv.shape == W_UV.shape
+                and old_uk.dtype == W_UK_T.dtype and old_uv.dtype == W_UV.dtype
+                and old_uk.device == W_UK_T.device and old_uv.device == W_UV.device):
+            old_uk.copy_(W_UK_T)
+            old_uv.copy_(W_UV)
+        else:
+            self.W_UK_T = W_UK_T
+            self.W_UV = W_UV
 
     def _absorbable_kv_b_weight(self) -> torch.Tensor:
         """``kv_b_proj.weight`` as a dense float tensor the split can consume.
@@ -1203,6 +1221,8 @@ class DeepSeekMLA(nn.Module):
         num_decodes: int,
         num_prefills: int,
         max_seq_len: int = 0,
+        spec_verify_paged: bool = False,
+        host_qsl=None,
     ) -> torch.Tensor:
         """MLA attention.
 
@@ -1302,6 +1322,18 @@ class DeepSeekMLA(nn.Module):
                 and hasattr(mla_runner_p, "prefill_plan_valid")
                 and mla_runner_p.prefill_plan_valid()
             )
+            if spec_verify_paged:
+                if self.dsa_enabled and self.dsa_top_k > 0:
+                    raise RuntimeError(
+                        f"DeepSeek MLA speculative verify (layer {self.layer_idx}) is "
+                        "not supported when DSA sparse attention is enabled"
+                    )
+                if not use_paged_prefill and q_nope_p.is_cuda:
+                    raise RuntimeError(
+                        f"DeepSeek MLA speculative verify on CUDA (layer {self.layer_idx}) "
+                        "requires kv_cache._mla_runner with a valid prefill plan "
+                        "(prepare_prefill); refusing prefix-blind SDPA fallback"
+                    )
 
             if use_paged_prefill:
                 # Absorbed MLA, same identity as decode: folding W_UK into q
@@ -1316,6 +1348,12 @@ class DeepSeekMLA(nn.Module):
                 )                                                    # [Tp,H,Lkv]
                 o_pre = torch.bmm(o_lat_p.transpose(0, 1), self.W_UV)
                 o_pre = o_pre.transpose(0, 1)                        # [Tp,H,V]
+            elif spec_verify_paged:
+                o_pre = self._prefill_paged_absorbed_cpu(
+                    q_nope_p, q_pe_p, kv_cache, block_table, seq_lens,
+                    query_start_loc, num_decodes, num_prefills,
+                    host_qsl=host_qsl,
+                )
             else:
                 # Materialize per-head k_nope (W_UK) and v (W_UV) from normed
                 # kv_c. Correct only when every prefill row brought all of its
@@ -1349,7 +1387,7 @@ class DeepSeekMLA(nn.Module):
 
             outputs.append(o_pre)                                       # [Tp,H,V]
 
-        attn_output = torch.cat(outputs, dim=0)               # [T, H, V]
+        attn_output = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)  # [T, H, V]
         if attn_output.shape[0] != num_tokens:
             raise RuntimeError(
                 f"MLA attn_output row mismatch in layer {self.layer_idx}: "
@@ -1363,6 +1401,80 @@ class DeepSeekMLA(nn.Module):
             # its output is a partial sum across ranks.
             out = self._tp_all_reduce(self._tp_group, out)
         return out
+
+    def _prefill_paged_absorbed_cpu(
+        self,
+        q_nope_p: torch.Tensor,          # [Tp, H, P]
+        q_pe_p: torch.Tensor,            # [Tp, H, R]
+        kv_cache: MLAPagedKVCache,
+        block_table: torch.Tensor,       # [num_reqs, max_blocks_per_seq]
+        seq_lens: torch.Tensor,          # [num_reqs] FULL paged length
+        query_start_loc: torch.Tensor,   # [num_reqs + 1]
+        num_decodes: int,
+        num_prefills: int,
+        *,
+        host_qsl=None,
+    ) -> torch.Tensor:
+        """Exact CPU absorbed MLA paged-prefill reference for speculative verify.
+
+        Reads the full paged latent cache (``ckv_cache`` + ``kpe_cache``) up to
+        each row's ``seq_lens[i]`` and applies end-aligned causal masking so
+        verify query position ``r`` attends ``[0 .. (seq_len - q_len) + r]``.
+        Mathematically identical to ``BatchMLAPagedAttentionWrapper(causal=True)``.
+        """
+        ql_nope_p = torch.bmm(q_nope_p.transpose(0, 1), self.W_UK_T)
+        ql_nope_p = ql_nope_p.transpose(0, 1).contiguous()     # [Tp, H, Lkv]
+        ckv_cache = kv_cache.ckv_cache(self.layer_idx)         # [num_blocks, B, Lkv]
+        kpe_cache = kv_cache.kpe_cache(self.layer_idx)         # [num_blocks, B, R]
+        block_size = int(kv_cache.block_size)
+
+        qsl = host_qsl if host_qsl is not None else query_start_loc.tolist()
+        tok_base = int(qsl[num_decodes])
+        acc_dtype = (
+            q_nope_p.dtype if q_nope_p.dtype in (torch.float32, torch.float64)
+            else torch.float32
+        )
+        out_lat = ql_nope_p.new_empty(
+            (q_nope_p.shape[0], self.num_heads, self.kv_lora_rank)
+        )
+        for row_idx in range(num_decodes, num_decodes + num_prefills):
+            lo = int(qsl[row_idx]) - tok_base
+            hi = int(qsl[row_idx + 1]) - tok_base
+            q_len = hi - lo
+            if q_len <= 0:
+                continue
+            kv_len = int(seq_lens[row_idx].item())
+            if kv_len < q_len:
+                raise RuntimeError(
+                    f"MLA paged verify (layer {self.layer_idx}, row {row_idx}): "
+                    f"seq_len={kv_len} < q_len={q_len}"
+                )
+            pos = torch.arange(kv_len, dtype=torch.long, device=ckv_cache.device)
+            blk_ids = block_table[row_idx, pos // block_size].to(torch.long)
+            offs = pos % block_size
+            c_kv = ckv_cache[blk_ids, offs].to(acc_dtype)      # [kv_len, Lkv]
+            k_pe = kpe_cache[blk_ids, offs].to(acc_dtype)      # [kv_len, R]
+
+            qn_i = ql_nope_p[lo:hi].to(acc_dtype)              # [q_len, H, Lkv]
+            qp_i = q_pe_p[lo:hi].to(acc_dtype)                 # [q_len, H, R]
+            scores = (
+                torch.einsum("qhl,kl->qhk", qn_i, c_kv)
+                + torch.einsum("qhr,kr->qhk", qp_i, k_pe)
+            ) * self.sm_scale                                  # [q_len, H, kv_len]
+
+            prefix_len = kv_len - q_len
+            q_pos = (
+                torch.arange(q_len, dtype=torch.long, device=scores.device).unsqueeze(-1)
+                + prefix_len
+            )
+            k_pos = torch.arange(kv_len, dtype=torch.long, device=scores.device).unsqueeze(0)
+            scores = scores.masked_fill((k_pos > q_pos).unsqueeze(1), float("-inf"))
+
+            weights = F.softmax(scores, dim=-1, dtype=acc_dtype)
+            out_lat[lo:hi] = torch.einsum("qhk,kl->qhl", weights, c_kv).to(out_lat.dtype)
+
+        o_pre = torch.bmm(out_lat.transpose(0, 1), self.W_UV)
+        return o_pre.transpose(0, 1)                           # [Tp, H, V]
 
     def _prefill_sdpa_chunked(
         self,
@@ -1648,6 +1760,8 @@ class DeepseekDecoderLayer(nn.Module):
         num_decodes: int,
         num_prefills: int,
         max_seq_len: int = 0,
+        spec_verify_paged: bool = False,
+        host_qsl=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
@@ -1655,10 +1769,15 @@ class DeepseekDecoderLayer(nn.Module):
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
+        attn_kw = (
+            {"spec_verify_paged": True, "host_qsl": host_qsl}
+            if spec_verify_paged else {}
+        )
         hidden_states = self.self_attn(
             hidden_states, positions, kv_cache, slot_mapping,
             block_table, seq_lens, query_start_loc,
             num_decodes, num_prefills, max_seq_len,
+            **attn_kw,
         )
 
         hidden_states, residual = self.post_attention_layernorm(
@@ -1671,9 +1790,10 @@ class DeepseekDecoderLayer(nn.Module):
 class TndDeepseekV2ForCausalLM(nn.Module):
     """DeepSeek-V2 / V2-Lite / V3 / R1 with MLA paged attention for TND.
 
-    Same forward contract as ``TndLlamaForCausalLM.forward`` (the spec args
-    ``spec_verify_mask`` / ``num_verify`` are accepted but ignored — MLA spec
-    decode is a follow-up).
+    Same forward contract as ``TndLlamaForCausalLM.forward``. Speculative
+    verify rows route through absorbed MLA paged-prefill in one forward when
+    DSA sparse attention is off (``_verifies_in_one_forward``). ``handles_spec_verify``
+    remains ``False`` because DeepSeek-V2/V3/R1 has no MTP drafting block.
     """
 
     # TP Phase 0 glue points. Class-level ``None`` keeps the single-GPU path
@@ -1689,6 +1809,34 @@ class TndDeepseekV2ForCausalLM(nn.Module):
     # `forward(sample_indices=...)` runs lm_head on those rows only; the model runner reads
     # this flag (see `TndLlamaForCausalLM.takes_sample_indices`).
     takes_sample_indices = True
+    # The runner hands host `(query_start_loc, positions)` and the verify mask so
+    # speculative verify steps avoid blocking `.tolist()` D2H syncs.
+    takes_host_rows = True
+    _host_rows = None
+    _host_verify_mask = None
+
+    # DeepSeek-V2 / V3 / R1 has NO MTP drafting block (`spec_active=False`,
+    # `take_spec_drafts=None`). Keep `handles_spec_verify = False` so the MTP
+    # startup guards in `serve.py` and `llm.py` (`--mtp-speculative`) continue to
+    # refuse this model instead of instantiating `ModelDraftProposer` on placeholder
+    # draft slots.
+    handles_spec_verify = False
+
+    @property
+    def _verifies_in_one_forward(self) -> bool:
+        """True when absorbed MLA paged-prefill verify is safe and exact in one forward.
+
+        Exposed separately from ``handles_spec_verify`` (which gates MTP drafting
+        models like DeepSeek-V4) so ``model_runner.py`` can opt dense MLA models
+        (DeepSeek-V2 / V2-Lite / V3 / R1) into single-forward speculative verify
+        without tripping the ``--mtp-speculative`` MTP guards. False when DSA
+        sparse attention is active, because dense absorbed MLA paged prefill
+        would ignore DSA top-k selection.
+        """
+        return not any(
+            layer.self_attn.dsa_enabled and layer.self_attn.dsa_top_k > 0
+            for layer in self.layers
+        )
 
     def kv_cache_spec(self, block_size: int, *, dtype, kv_dtype=None, num_kv_heads=None,
                       head_dim=None, num_layers=None, **_unused):
@@ -1987,11 +2135,13 @@ class TndDeepseekV2ForCausalLM(nn.Module):
         self._tp_vocab_local = local_vocab
         self._tp_vocab_lo = rank * local_vocab
 
-        # Store the group handle. If it is a real TpGroup, the runner's
-        # attach_tp_group will overwrite this with the same object and bind the
-        # collective functions. If it is only a geometry object, the forward glue
-        # points remain no-ops until the runner attaches.
-        self._tp_group = tp_group
+        # Store the group handle only when it is a real TpGroup. The loader
+        # passes a TpShard (split geometry, no collectives); storing that made
+        # `maybe_attach_tp_group` believe a group was already attached, so it
+        # skipped the attach and every rank ran without collectives.
+        from tnd.config import TpShard
+        if not isinstance(tp_group, TpShard):
+            self._tp_group = tp_group
 
     def attach_tp_group(self, group) -> None:
         """Attach this process's ``TpGroup`` so the forward collectives fire.
@@ -2036,10 +2186,126 @@ class TndDeepseekV2ForCausalLM(nn.Module):
     ):
         """Forward pass; see ``TndLlamaForCausalLM.forward`` for the contract.
 
-        ``spec_verify_mask`` / ``num_verify`` are ignored (MLA has no spec-decode
-        verify path in v1). ``sample_indices`` narrows ``lm_head`` (and the TP vocab
-        all-gather) to those flat rows, as in ``TndLlamaForCausalLM.forward``.
+        When ``spec_verify_mask`` marks verify rows, dense MLA routes them in
+        one forward through absorbed paged-prefill (``kv_cache._mla_runner`` on
+        CUDA, or the exact absorbed paged-prefill reference on CPU); DSA sparse
+        models refuse rather than dropping top-k masking. ``sample_indices``
+        narrows ``lm_head`` (and the TP vocab all-gather) to those flat rows,
+        as in ``TndLlamaForCausalLM.forward``.
         """
+        eff_decodes = int(num_decodes)
+        eff_prefills = int(num_prefills)
+        spec_verify_paged = False
+        host_qsl = None
+        planned_prefill_here = False
+        mla_runner = getattr(kv_cache, "_mla_runner", None)
+        if spec_verify_mask is not None:
+            num_reqs = eff_decodes + eff_prefills
+            capturing = positions.is_cuda and torch.cuda.is_current_stream_capturing()
+            host_verify_mask = None if capturing else self._host_verify_mask
+            host_rows = None if capturing else self._host_rows
+            if host_verify_mask is not None:
+                if len(host_verify_mask) != int(spec_verify_mask.shape[0]):
+                    raise ValueError(
+                        f"TndDeepseekV2ForCausalLM: host verify mask has "
+                        f"{len(host_verify_mask)} rows, forward got "
+                        f"{int(spec_verify_mask.shape[0])}"
+                    )
+                mask = [bool(v) for v in host_verify_mask]
+            else:
+                if capturing or (
+                    spec_verify_mask.is_cuda and torch.cuda.is_current_stream_capturing()
+                ):
+                    raise RuntimeError(
+                        "DeepSeek MLA speculative verify cannot run inside CUDA graph capture "
+                        "without host_verify_mask (refusing spec_verify_mask.tolist() sync)"
+                    )
+                mask = [bool(v) for v in spec_verify_mask.tolist()]
+            n_verify_rows = sum(1 for v in mask[:num_reqs] if v)
+            eff_verify = int(num_verify) if int(num_verify) > 0 else n_verify_rows
+            if int(num_verify) > 0 and n_verify_rows != int(num_verify):
+                raise RuntimeError(
+                    f"DeepSeek MLA speculative verify row mismatch: spec_verify_mask "
+                    f"marks {n_verify_rows} rows in [0:{num_reqs}] but "
+                    f"num_verify={num_verify}"
+                )
+            if eff_verify > 0:
+                if not self._verifies_in_one_forward:
+                    raise RuntimeError(
+                        "DeepSeek DSA sparse attention does not support absorbed MLA "
+                        "speculative verify; serve without a draft proposer"
+                    )
+                if host_rows is not None:
+                    qsl_h, pos_h = host_rows[0], host_rows[1]
+                    if len(qsl_h) != num_reqs + 1 or len(pos_h) != int(token_ids.shape[0]):
+                        raise ValueError(
+                            f"TndDeepseekV2ForCausalLM: host rows describe another batch: "
+                            f"{len(qsl_h) - 1} rows and {len(pos_h)} tokens, forward got "
+                            f"{num_reqs} rows and {int(token_ids.shape[0])} tokens"
+                        )
+                    qsl = [int(v) for v in qsl_h]
+                else:
+                    if capturing or (
+                        query_start_loc.is_cuda and torch.cuda.is_current_stream_capturing()
+                    ):
+                        raise RuntimeError(
+                            "DeepSeek MLA speculative verify cannot run inside CUDA graph capture "
+                            "without host_rows (refusing query_start_loc.tolist() sync)"
+                        )
+                    qsl = [int(v) for v in query_start_loc.tolist()]
+                host_qsl = qsl
+                plain_dec = 0
+                while (
+                    plain_dec < eff_decodes
+                    and not mask[plain_dec]
+                    and (qsl[plain_dec + 1] - qsl[plain_dec]) == 1
+                ):
+                    plain_dec += 1
+                orig_decodes = eff_decodes
+                eff_decodes = plain_dec
+                eff_prefills = num_reqs - eff_decodes
+                spec_verify_paged = True
+                if mla_runner is not None:
+                    if not hasattr(mla_runner, "prepare_prefill"):
+                        raise RuntimeError(
+                            "DeepSeek MLA speculative verify requires "
+                            "kv_cache._mla_runner.prepare_prefill"
+                        )
+                    mla_scale = getattr(self, "sm_scale", None)
+                    if eff_decodes > 0 and eff_decodes != orig_decodes:
+                        mla_runner.prepare(
+                            block_table[:eff_decodes].to(torch.int32),
+                            seq_lens[:eff_decodes].to(torch.int32),
+                            scale=mla_scale,
+                        )
+                    need_plan = (
+                        eff_prefills > 0
+                        and (
+                            eff_decodes != orig_decodes
+                            or not mla_runner.prefill_plan_valid()
+                        )
+                    )
+                    if need_plan:
+                        from tnd.flashinfer_attention import mla_qo_indptr
+                        mla_runner.prepare_prefill(
+                            block_table[eff_decodes:num_reqs].to(torch.int32),
+                            seq_lens[eff_decodes:num_reqs].to(torch.int32),
+                            mla_qo_indptr(query_start_loc[eff_decodes:num_reqs + 1]),
+                            scale=mla_scale,
+                        )
+                        planned_prefill_here = True
+                elif token_ids.is_cuda:
+                    raise RuntimeError(
+                        "DeepSeek MLA speculative verify on CUDA requires "
+                        "kv_cache._mla_runner with prepare_prefill; refusing "
+                        "prefix-blind SDPA fallback"
+                    )
+                else:
+                    # Pure CPU verify with no _mla_runner: run all rows through
+                    # the exact absorbed paged-prefill CPU reference.
+                    eff_decodes = 0
+                    eff_prefills = num_reqs
+
         if self._tp_vocab_local is not None:
             # Vocab-parallel embedding: this rank owns padded-vocab rows
             # [lo, lo + local). Token ids are GLOBAL, so translate into local
@@ -2067,13 +2333,22 @@ class TndDeepseekV2ForCausalLM(nn.Module):
             hidden_states = self._tp_all_reduce(self._tp_group, hidden_states)
         residual: torch.Tensor | None = None
 
-        for layer in self.layers:
-            hidden_states, residual = layer(
-                hidden_states, residual,
-                positions, kv_cache, slot_mapping,
-                block_table, seq_lens, query_start_loc,
-                num_decodes, num_prefills, max_seq_len,
-            )
+        layer_kw = (
+            {"spec_verify_paged": True, "host_qsl": host_qsl}
+            if spec_verify_paged else {}
+        )
+        try:
+            for layer in self.layers:
+                hidden_states, residual = layer(
+                    hidden_states, residual,
+                    positions, kv_cache, slot_mapping,
+                    block_table, seq_lens, query_start_loc,
+                    eff_decodes, eff_prefills, max_seq_len,
+                    **layer_kw,
+                )
+        finally:
+            if planned_prefill_here and mla_runner is not None:
+                mla_runner._prefill_plan_valid = False
 
         hidden_states, _ = self.norm(hidden_states, residual)
         if skip_lm_head:

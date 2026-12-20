@@ -204,14 +204,14 @@ def test_http_pool_holds_twice_max_num_seqs_with_a_floor():
 def test_http_pool_counts_held_sessions_up_to_the_interim_cap():
     """V4-Flash on one B300 replica: 8,400,896 pool tokens
     128 rows, so 65,632 tokens per session; a host tier of 8 pools adds 8 x 128
-    sessions. The held term is those sessions plus the control headroom, capped
-    at `_HTTP_HELD_CAP`; with no host tier the old rule stands."""
+    sessions. Each running row and each held session that waits needs a worker; the held
+    sessions are capped at `_HTTP_HELD_CAP`. With no host tier that is 2 x max_num_seqs."""
     from tnd.serve import _HTTP_CONTROL_HEADROOM, _HTTP_HELD_CAP, http_sessions_held
     pool, seq = 8_400_896, 8_400_896 // 128
     held = http_sessions_held(pool, 8 * pool, seq)
     assert held == 9 * 128
     assert held + _HTTP_CONTROL_HEADROOM > _HTTP_HELD_CAP
-    assert http_pool_threads(128, env={}, sessions=held) == _HTTP_HELD_CAP + _HTTP_CONTROL_HEADROOM
+    assert http_pool_threads(128, env={}, sessions=held) == 128 + _HTTP_HELD_CAP + _HTTP_CONTROL_HEADROOM
     # the headroom survives a floor above the capped held term: 256 streams on a
     # 256-worker pool left /health no worker
     assert http_pool_threads(8, env={}, sessions=100) == 256 + _HTTP_CONTROL_HEADROOM
@@ -230,7 +230,20 @@ def test_a_small_model_on_a_large_gpu_does_not_ask_for_more_threads_than_a_conta
     from tnd.serve import _HTTP_CONTROL_HEADROOM
     held = http_sessions_held(192_113_408, 534_427_136, 8_192)
     assert held == 88_689
-    assert http_pool_threads(8, env={}, sessions=held) == 256 + _HTTP_CONTROL_HEADROOM
+    assert http_pool_threads(8, env={}, sessions=held) == 8 + 256 + _HTTP_CONTROL_HEADROOM
+
+
+def test_the_pool_holds_the_running_rows_and_every_session_the_queue_admits():
+    """2x B300, 175,336 GPU blocks and 552,105 host slots a rank, 128 rows
+    256 sessions a rank. Counted at the 1,048,576-token context cap the node held 88 sessions
+    and the pool had 264 workers; at the pool's share per row it holds 531."""
+    from tnd.serve import _HTTP_CONTROL_HEADROOM, http_sessions_held
+    pool, host = 175_336 * 128, 552_105 * 128
+    assert http_sessions_held(pool, host, 1_048_576) == 88
+    held = http_sessions_held(pool, host, pool // 128)
+    assert held == 531
+    assert (http_pool_threads(128, env={}, sessions=held, task_room=13_439, procs=2)
+            == 128 + 531 + _HTTP_CONTROL_HEADROOM == 667)
 
 
 def test_an_operator_pool_size_is_never_overridden():
@@ -246,7 +259,7 @@ def test_http_pool_fits_the_threads_the_container_can_start(tmp_path):
     held = 10_487
     # the task bound is applied AFTER the headroom, so the room is what decides
     assert http_pool_threads(128, env={}, sessions=held, task_room=5_888 - 600) == 2_644
-    assert http_pool_threads(128, env={}, sessions=held, task_room=None) == 256 + _HTTP_CONTROL_HEADROOM
+    assert http_pool_threads(128, env={}, sessions=held, task_room=None) == 128 + 256 + _HTTP_CONTROL_HEADROOM
     assert http_pool_threads(128, env={}, sessions=0, task_room=10) == 16      # the minimum
     # cgroup v1 layout, then v2, then no limit
     (tmp_path / "pids").mkdir()
@@ -286,6 +299,6 @@ def test_http_pool_share_boundaries():
     assert http_pool_threads(128, env={}, sessions=0, task_room=100, procs=64) == 16
     from tnd.serve import _HTTP_CONTROL_HEADROOM
     assert http_pool_threads(128, env={"TND_NODE_SERVER_PROCS": "8"}, sessions=held,
-                             task_room=None) == min(held, _HTTP_HELD_CAP) + _HTTP_CONTROL_HEADROOM
+                             task_room=None) == 128 + _HTTP_HELD_CAP + _HTTP_CONTROL_HEADROOM
     assert (http_pool_threads(128, env={"TND_NODE_SERVER_PROCS": "8"}, sessions=held)
             == http_pool_threads(128, env={"TND_NODE_SERVER_PROCS": "1"}, sessions=held))

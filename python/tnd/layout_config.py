@@ -10,8 +10,8 @@ A **layout** is how the GPUs of one launch serve one model (`csrc/serve_auto/lau
 
 Inside the process a replica copy and a one-GPU server look the same (an EP world of 1), so
 `tnd-serve` tells every process it starts which layout it is in: ``TND_SERVE_LAYOUT``
-(single | replicas | ep) and ``TND_SERVE_RANKS`` (the server processes behind its router that
-share the clients' sessions). Without them (a rank started by hand) the layout is read from the
+(single | replicas | ep | tp) and ``TND_SERVE_RANKS`` (the server processes behind its router that
+share the clients' sessions; under tp, the TP groups, whose rank 0 each schedules). Without them (a rank started by hand) the layout is read from the
 EP / TP world: a world above 1 is that layout, else ``single``.
 
 Everything here is a pure function of (layout, GPU family, model, operator environment): no torch,
@@ -59,7 +59,7 @@ class ServeLayout:
     def describe(self) -> str:
         if self.kind == "single":
             return "single (one GPU)"
-        unit = "copies" if self.kind == "replicas" else "ranks"
+        unit = {"replicas": "copies", "tp": "TP groups"}.get(self.kind, "ranks")
         return f"{self.kind} ({self.ranks} {unit} behind the router)"
 
 
@@ -76,7 +76,7 @@ def serve_layout(args=None, env: Optional[Mapping[str, str]] = None) -> ServeLay
 
     Order: an EP or TP world above 1 decides (a rank cannot be a replica copy); else
     ``TND_SERVE_LAYOUT`` from `tnd-serve`; else ``single``. ``TND_SERVE_RANKS`` gives the
-    rank count; without it an EP rank counts its EP world."""
+    rank count; without it an EP rank counts its EP world and a TP rank counts one group."""
     env = os.environ if env is None else env
     ep = max(_int(getattr(args, "expert_parallel_size", 1), 1), _int(env.get("TND_EP_WORLD_SIZE"), 1))
     tp = max(_int(getattr(args, "tensor_parallel_size", 1), 1),
@@ -89,7 +89,11 @@ def serve_layout(args=None, env: Optional[Mapping[str, str]] = None) -> ServeLay
                else f"EP world {ep}")
         return ServeLayout("ep", n, why)
     if tp > 1:
-        # One scheduler (rank 0) serves the whole TP group: the sessions are not split.
+        # One scheduler (rank 0) serves each TP group. `tnd-serve` puts every group's rank 0
+        # behind the router and sets TND_SERVE_RANKS to the group count, so the sessions split
+        # over the groups; a group started by hand serves them all.
+        if named == "tp" and ranks >= 1:
+            return ServeLayout("tp", ranks, f"{LAYOUT_ENV}=tp, {RANKS_ENV}={ranks} TP groups from tnd-serve")
         return ServeLayout("tp", 1, f"TP world {tp}: rank 0 schedules for the group")
     if named == "replicas" and ranks > 1:
         return ServeLayout("replicas", ranks, f"{LAYOUT_ENV}=replicas, {RANKS_ENV}={ranks} from tnd-serve")
@@ -154,7 +158,8 @@ def rank_sessions(sessions: int, layout: ServeLayout, *, seats: int = 0,
         return s, f"{s} sessions, one process"
     even = -(-s // n)
     held = min(s, int(-(-(ROUTER_REPIN_WATERMARK * even) // 1)))
-    return held, (f"{s} sessions over {n} {'copies' if layout.kind == 'replicas' else 'ranks'} = "
+    unit = {"replicas": "copies", "tp": "TP groups"}.get(layout.kind, "ranks")
+    return held, (f"{s} sessions over {n} {unit} = "
                   f"{even} each, x{ROUTER_REPIN_WATERMARK:g} for the router's re-pin watermark")
 
 

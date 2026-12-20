@@ -300,6 +300,12 @@ class LLM:
                 from tnd.config import set_mtp_env
                 set_mtp_env()
                 num_speculative_tokens = 1
+            # Qwen3.5/3.6-MoE state checkpoints: `LLM` never wires them (no
+            # `declare_state_checkpoint_entry`), so its prefix caching stays refused and
+            # planes allocated here would only shrink the KV pool. An operator's value wins.
+            from tnd.models.qwen3_x_moe import STATE_CHECKPOINTS_ENV
+            if os.environ.get(STATE_CHECKPOINTS_ENV, "") == "":
+                os.environ[STATE_CHECKPOINTS_ENV] = "0"
             self.runner = GenerationModelRunner(
                 model_name_or_path=model,
                 dtype=dtype,
@@ -424,6 +430,12 @@ class LLM:
         _slots = getattr(getattr(self, "runner", None), "needs_request_slots", None)
         if _slots is not None and _slots():
             self.engine._core.set_request_slots(True)
+            # The hybrid linear-attention model takes its slot owner table from
+            # the engine (GenerationModelRunner.needs_slot_owner_table). An older
+            # core without the call leaves the model to build the table itself.
+            _owner = getattr(self.engine._core, "set_slot_owner_table", None)
+            if _owner is not None and self.runner.needs_slot_owner_table():
+                _owner(True)
         if _ring is not None:
             self.runner.enable_window_ring(self.engine._core)
         # The route of a mixed step, priced per shape once the pool has settled

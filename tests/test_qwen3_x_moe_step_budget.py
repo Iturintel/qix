@@ -19,7 +19,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from tnd import mixed_route as mr  # noqa: E402
-from tnd.models.qwen3_5_moe import (  # noqa: E402
+from tnd.models.qwen3_x_moe import (  # noqa: E402
     linear_state_bytes_per_request, step_transient_bytes)
 
 MIB = 1 << 20
@@ -30,7 +30,8 @@ Q36 = SimpleNamespace(
     head_dim=256, linear_conv_kernel_dim=4, linear_key_head_dim=128, linear_value_head_dim=128,
     linear_num_key_heads=16, linear_num_value_heads=32, num_experts=256, num_experts_per_tok=8,
     moe_intermediate_size=512, shared_expert_intermediate_size=512)
-BM = 64        # the grouped GEMM's row tile for large M (`fused_moe_triton._static_default_config`)
+BM = 64        # a grouped-GEMM row tile passed as `moe_block_m`; the model reads the live one from
+               # `fused_moe_triton.get_default_config` (128 at E=256, N=512, M > 512 on an H200)
 
 
 def step_bytes(d, lens, cont):
@@ -105,3 +106,63 @@ def test_the_h100_start_runs_no_step_that_cannot_fit():
     assert all(n <= free for *_, n in ran) and all(n > free for *_, n in skipped)
     # the most decode rows beside the budget's prompt rows is the largest shape: > 1 GiB
     assert max(n for *_, n in skipped) == mr.shape_bytes(step_bytes, 2032, 512, 112)["need"] > 1 << 30
+
+
+def test_a_fused_prompt_attention_holds_no_score_matrix():
+    """FlashInfer, FlashAttention and torch's fused SDPA kernel allocate no ``heads x L^2`` scores.
+    (1x H200, FlashInfer fa3) held 1.50 GiB at an 8,192-token step while the
+    pricer counted the 4,096 MiB of scores (16 heads x 8,192^2 x 4 B) in the full-attention layer."""
+    scores = step_transient_bytes(Q36, decode_rows=0, prefill_lens=[8192], moe_block_m=BM)
+    fused = step_transient_bytes(Q36, decode_rows=0, prefill_lens=[8192], moe_block_m=BM,
+                                 attention_scores=False)
+    assert scores["full"] - fused["full"] == 16 * 8192 * 8192 * 4 == 4096 * MIB
+    assert fused["full"] < 1 * 1024 * MIB
+    assert fused["total"] < scores["total"]
+    # the other phases are untouched, and a caller that does not say keeps the upper bound
+    assert all(fused[k] == scores[k] for k in ("stream", "linear", "moe", "logits", "saved"))
+    assert step_transient_bytes(Q36, decode_rows=0, prefill_lens=[8192],
+                                moe_block_m=BM) == scores
+    # a decode-only step has no prompt row, so no scores either way
+    assert (step_transient_bytes(Q36, decode_rows=64, moe_block_m=BM)
+            == step_transient_bytes(Q36, decode_rows=64, moe_block_m=BM, attention_scores=False))
+
+
+def test_the_triton_gdn_path_prices_what_the_kernels_allocate():
+    """W4c. (1x H200, Qwen3.6-35B-A3B bf16) had 2,323 MiB free for
+    the step and held 1.50 GiB at 8,192 prompt rows. The pricer counted the torch path's
+    temporaries (3,460 MiB of prompt rows, 1,955 MiB of decode state at 293 rows), which the
+    Triton kernels never allocate, and skipped the shape at 8,508 MiB. `gdn_triton=True` counts
+    the kernels' own tensors (`_gdn_triton_bytes`)."""
+    kw = dict(decode_rows=293, prefill_lens=[8192], moe_block_m=BM, attention_scores=False)
+    torch_path = step_transient_bytes(Q36, **kw)
+    kernels = step_transient_bytes(Q36, **kw, gdn_triton=True)
+    # the default keeps the torch path's upper bound: 6,510.9 MiB at this step (before W4c)
+    assert round(torch_path["total"] / MIB, 1) == 6510.9
+    assert step_transient_bytes(Q36, **kw, gdn_triton=False) == torch_path
+    # the kernels read and write each row's state in place: no 3 x 2 MiB a row, under 1 MiB a row
+    assert kernels["linear_decode"] < torch_path["linear_decode"] / 10
+    assert kernels["linear_decode"] < 293 * 1 * MIB
+    # an 8,192-row prompt holds under 1 GiB in the chunk kernel and its conv, not 3.4 GiB
+    assert kernels["linear_prefill"] < 1024 * MIB < torch_path["linear_prefill"] / 3
+    # the shape the run skipped now fits in the 2,323 MiB it had free; `linear` still binds the step
+    need = lambda gdn: mr.shape_bytes(                                      # noqa: E731
+        lambda d, lens, cont: step_transient_bytes(
+            Q36, decode_rows=d, prefill_lens=lens, continuing_prefills=cont, moe_block_m=BM,
+            attention_scores=False, gdn_triton=gdn)["total"], 16384, 8192, 293)["need"]
+    assert need(False) > 8000 * MIB and need(True) < 2323 * MIB
+    assert kernels["linear"] > max(kernels["full"], kernels["moe"], kernels["logits"])
+    assert kernels["total"] == kernels["stream"] + kernels["linear"]
+    # Two or more prompt rows run in one varlen launch (`_prompt_varlen`), so all their
+    # tokens are live at once: two rows of 4,096 hold what one row of 8,192 holds, plus the second
+    # row's initial and final fp32 states (32 x 128 x 128 x 4 B each) and its carried conv columns.
+    # The per-row loop's count (one row of 4,096 plus the other row's output and state) priced
+    # 402.9 MiB less than the launch holds.
+    one = step_transient_bytes(Q36, decode_rows=0, prefill_lens=[4096], moe_block_m=BM,
+                               gdn_triton=True)
+    two = step_transient_bytes(Q36, decode_rows=0, prefill_lens=[4096, 4096], moe_block_m=BM,
+                               gdn_triton=True)
+    eight = step_transient_bytes(Q36, decode_rows=0, prefill_lens=[8192], moe_block_m=BM,
+                                 gdn_triton=True)
+    state = 32 * 128 * 128 * 4
+    assert 2 * state <= two["linear_prefill"] - eight["linear_prefill"] < 2 * state + MIB
+    assert two["linear_prefill"] - one["linear_prefill"] > 400 * MIB

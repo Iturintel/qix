@@ -326,3 +326,34 @@ def test_route_table_path_carries_gpu_shape_format_and_source():
     assert "src" in a and "B200" in a
     assert dgm.route_table_cache_path({"TND_V4_INDEX_DG_TABLE_CACHE": "0"}, "g",
                                       (1, 1, 1, 1, 1, "mxfp4")) is None
+
+
+def test_a_lane_with_no_native_dtype_is_not_decided(env):
+    # DeepSeek-V4.1's `window` lane (`v41_cache_spec`): FP8_B32, no declaration and no
+    # native dtype. It was a candidate by its kind, check (a) sent it to NATIVE, and
+    # the load died on "lane window: a native lane needs its dtype" (4x B200,
+    # 2026-12-15). It keeps its format, under every storage mode.
+    spec = CacheSpec("t", (LaneSpec("window", 2, W, format=KS.FP8_B32),
+                           LaneSpec("entries_r4", 2, W, ratio=4, dtype=torch.bfloat16)))
+    for mode in (None, "native", "model"):
+        if mode is None:
+            env.delenv("TND_KV_STORAGE", raising=False)
+        else:
+            env.setenv("TND_KV_STORAGE", mode)
+        for assume_exact in (False, True):
+            new, ds = decide_lane_storage(spec, None, "cpu", assume_exact=assume_exact)
+            assert new.lane("window").format == KS.FP8_B32, (mode, assume_exact)
+            assert [d.lane for d in ds] == ["entries_r4"], (mode, assume_exact)
+
+
+def test_the_v41_cache_spec_decides(env):
+    # The real V4.1 spec (a tiny config): the window lane keeps FP8_B32, and the
+    # decision runs to the end instead of raising.
+    from deepseek_v41_reference import tiny_hf_config
+    from tnd.models.deepseek_v41 import V41Config
+    from tnd.models.deepseek_v41_budget import v41_cache_spec
+    spec = v41_cache_spec(V41Config.from_dict(tiny_hf_config()))
+    for assume_exact in (False, True):
+        new, ds = decide_lane_storage(spec, None, "cpu", assume_exact=assume_exact)
+        assert new.lane("window").format == KS.FP8_B32
+        assert "window" not in [d.lane for d in ds]

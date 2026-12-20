@@ -1,9 +1,17 @@
 # Install with one command
 
-`deploy/install/install.sh` installs qix on a Linux machine with an NVIDIA GPU. It needs no Python and no
-compiler on the machine first: it brings its own `uv` and its own Python 3.12. It also installs FlashInfer's
-prebuilt kernels, so the NVIDIA driver is enough. Without them, qix needs a CUDA toolkit with `nvcc`, or
-FlashInfer's prebuilt kernels (see [installation.md](installation.md)).
+`deploy/install/install.sh` installs qix on a Linux machine with an NVIDIA GPU. The install needs no Python on the
+machine first: it brings its own `uv` and its own Python 3.12. It also installs FlashInfer's prebuilt kernels, so
+qix needs no CUDA toolkit. Serving still needs the NVIDIA driver and a C compiler: Triton builds a small C launcher
+with it at the first start. The Python headers come with the script's own Python. When the machine has no C compiler
+(no `CC`, `gcc`, `clang` or `cc`), the script installs the `g++` package (`gcc-c++` on dnf, yum and zypper), which
+brings `gcc`, with the system package manager: as root directly, otherwise through `sudo`. sudo is used when it
+needs no password, or when a terminal is there to ask for one (it asks once). A plain `cc` does not count: Triton looks
+for `CC`, `gcc` or `clang`. The step runs after the prefix checks, so a refused install changes nothing.
+`--no-system-packages` skips it and prints the command instead. A machine with no apt-get, dnf, yum or zypper, or no
+usable `sudo`, gets the same warning. This step is tested with `--dry-run` only. A machine with the driver only has not been tested on a GPU
+yet. Without the prebuilt kernels, qix needs a CUDA toolkit with `nvcc` and `g++` (see
+[installation.md](installation.md)).
 
 With no `--version` and no `--wheel`, the script installs the newest `iturai-qix` release from PyPI (0.1.0, 0.1.2
 and 0.1.3 are published). The script itself is served from the repository's `main` branch at the address below.
@@ -104,14 +112,14 @@ add.
 | `--version V` | install `iturai-qix==V`. Without it, the newest release, and a re-run upgrades to the newest. |
 | `--wheel PATH` | install this wheel file, for example one you built ([installation.md](installation.md)) |
 | `--find-links DIR` | also look for wheels in `DIR` (a folder or a URL), as `pip --find-links` does |
-| `--index-url URL` | also look for packages on this index, after PyPI: for a test release, for example `--version 0.1.0rc2 --index-url https://test.pypi.org/simple/` |
+| `--index-url URL` | also look for packages on this index, after PyPI: for a test release. With the flags the script passes to `uv` today, PyPI is searched first, and `uv` takes a package's versions only from the first index that has it. So a version that exists only on that index is not found: `--version 0.1.0rc4 --index-url https://test.pypi.org/simple/` fails, because PyPI also has `iturai-qix` (checked with `uv pip compile`, 2026-12-16) |
 | `--python V` | the Python version of the environment (default `3.12`) |
 | `--prefix DIR`, `--bin-dir DIR` | install somewhere else. `--prefix` must be new, empty, or an earlier install by this script |
 | `--service` | as root: also install the systemd service (below) |
 | `--model ID` | with `--service`: the model written into a new `/etc/qix/qix.env` |
 | `--no-doctor` | skip `qix-doctor` at the end |
 | `--force` | install even when a check above fails |
-| `--dry-run` | print every action, change nothing |
+| `--dry-run` | print every action, change nothing. The machine checks above still run, so add `--force` to see the plan on a machine without a GPU |
 | `--uninstall` | remove what the script installed |
 | `--purge` | with `--uninstall`: also remove caches, `/etc/qix` and the `qix` user |
 
@@ -210,3 +218,9 @@ or the FlashInfer kernels.
 download runs nothing, and how the service program splits `QIX_ARGS`. Both put a fake `dpkg-query` or `rpm` on
 `PATH` that reports the qix package installed, and check that the script stops before any write and that
 `--uninstall --purge` as root stops.
+
+Verified on 2026-12-16 on one Google Cloud g2-standard-8 (one L4, Ubuntu 24.04, NVIDIA driver 580.196.07), with
+`curl -fsSL <url> | sh` as a normal user: the install took 2 min 30 s and put `iturai-qix` 0.1.3 and
+`flashinfer-jit-cache` 0.6.17+cu128 in `~/.local/share/qix`. `qix-doctor` passed, and
+`qix-serve --model Qwen/Qwen2.5-0.5B-Instruct` answered 63 s after start. That machine had a CUDA toolkit with
+`nvcc` and `gcc`, so the driver-only path is still untested. `--service`, `--uninstall` and other GPUs were not run.

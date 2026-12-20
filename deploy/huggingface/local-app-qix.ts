@@ -23,6 +23,8 @@ export const QIX_ARCHITECTURES: readonly string[] = [
 	"Qwen3ForCausalLM",
 	"GlmForCausalLM",
 	"Qwen3MoeForCausalLM",
+	"Qwen3_5MoeForCausalLM",
+	"Qwen3_5MoeForConditionalGeneration",
 	"GptOssForCausalLM",
 	"DeepseekV2ForCausalLM",
 	"DeepseekV3ForCausalLM",
@@ -59,8 +61,8 @@ function qixArchitecture(model: ModelData): string | undefined {
 }
 
 /**
- * Whether the qix button shows on a model page: a text-generation (or image-text-to-text, for Kimi K2.5's text
- * tower) model whose config.json names an architecture qix loads, in a weight format qix reads (see
+ * Whether the qix button shows on a model page: a text-generation (or image-text-to-text, for Qwen3.5/Qwen3.6 MoE and
+ * Kimi K2.5 text towers) model whose config.json names an architecture qix loads, in a weight format qix reads (see
  * QIX_ARCH_QUANT_METHODS for the one format the Hub data cannot pin down). GGUF-only
  * repositories are left out: qix reads safetensors.
  */
@@ -130,7 +132,7 @@ docker run --gpus all \\
     --env "HF_TOKEN=<secret>" \\
     --env "QIX_MODEL=${model.id}" \\
     --env "QIX_HOST=0.0.0.0" \\
-    ghcr.io/iturintel/qix:latest`;
+    ghcr.io/iturintel/qix:0.1.3-cu12`;
 	const runCommand = curlCommand(model);
 	return [
 		{

@@ -35,6 +35,10 @@ have no effect: set the `TND_` keys there. `QIX_CACHE_DIR` and `QIX_ARGS` do app
 | `QIX_CACHE_DIR` | `--cache-dir` | `${XDG_CACHE_HOME:-~/.cache}/qix` | The parent of every compile and start-up cache (the table below). A cache whose own variable is set keeps that value. Every process the launch starts gets `QIX_CACHE_DIR` set to the resolved directory. |
 | `QIX_ARGS` | any other flags | none | Split with shell quoting rules (Python's `shlex.split`): `'...'` and `"..."` group words. Nothing expands it in a shell, so `$HOME` or `*` inside it stays as typed. The words go **before** the command line, so a flag on the command line wins. A flag inside `QIX_ARGS` beats the dedicated variable (`QIX_ARGS="--port 9000"` with `QIX_PORT=9001` gives 9000). An unclosed quote stops the launch with exit code `2`. |
 
+`QIX_PREBUILT_KERNELS=0` stops `qix-serve` from installing FlashInfer's prebuilt kernels when the environment
+lacks them and the machine cannot compile them ([installation.md](installation.md#install-the-wheel)). `false`, `no`
+and `off` (any case) do the same. It has no flag; any other value, or none, leaves the install on.
+
 ### The cache directory
 
 `QIX_CACHE_DIR` (or `--cache-dir`) holds one subdirectory per cache. Each subdirectory is used only

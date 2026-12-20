@@ -199,6 +199,86 @@ TEST(ServeLoopAsyncSpec, ARequestAVerifyRowCannotAnswerExactlyTakesNoDraft) {
   EXPECT_EQ(stub.launches[3].seq_len, 6);  // one token per decode step: 3 + 3
 }
 
+// Lossless one-hot rejection verification (csrc/sampling/spec_verify.cu) lifts
+// the temperature != 0 refusal while keeping penalties and logprobs at K = 0.
+TEST(ServeLoopAsyncSpec, LosslessNonGreedyVerifyAdmitsSampledRequestsForDrafting) {
+  ServerSamplingParams sampled;  // default temperature = 1.0
+  EXPECT_NE(sampled.no_draft_reason(), nullptr);
+  EXPECT_NE(sampled.no_draft_reason(/*allow_non_greedy_verify=*/false), nullptr);
+  EXPECT_EQ(sampled.no_draft_reason(/*allow_non_greedy_verify=*/true), nullptr);
+
+  ServerSamplingParams neg = sampled;
+  neg.temperature = -0.1f;
+  EXPECT_NE(neg.no_draft_reason(/*allow_non_greedy_verify=*/true), nullptr);
+
+  ServerSamplingParams penalised = sampled;
+  penalised.repetition_penalty = 1.1f;
+  EXPECT_NE(penalised.no_draft_reason(/*allow_non_greedy_verify=*/true), nullptr);
+
+  ServerSamplingParams with_logprobs = sampled;
+  with_logprobs.logprobs = 5;
+  EXPECT_NE(with_logprobs.no_draft_reason(/*allow_non_greedy_verify=*/true), nullptr);
+
+  // Explicit ServeConfig::spec_non_greedy_verify lifts the T != 0 refusal.
+  {
+    ServeConfig cfg = spec_cfg(1, /*async_spec=*/true, kTrash);
+    cfg.spec_non_greedy_verify = true;
+    ServeLoop loop(cfg, unused_forward(), letters());
+    EXPECT_TRUE(loop.spec_non_greedy_verify_enabled());
+    loop.open_for_test();
+    StubAsync stub;
+    ASSERT_TRUE(loop.set_async_forward(stub.fns()));
+    sampled.max_new_tokens = 20;
+    ASSERT_TRUE(loop.submit({1, 2, 3}, sampled, std::make_shared<CollectingSink>()).accepted);
+    loop.run_until_drained_for_test(/*max_steps=*/2);
+
+    EXPECT_EQ(loop.spec_admitted(), 1u);
+    EXPECT_EQ(loop.spec_no_draft(), 0u);
+    ASSERT_EQ(stub.launches.size(), 2u);
+    EXPECT_EQ(stub.launches[0].spec_k, 0);  // prompt step
+    EXPECT_EQ(stub.launches[1].spec_k, 1);  // verify step admitted at T = 1.0
+  }
+
+  // Enabling the C++ n-gram proposer automatically enables non-greedy verify
+  // admission while still keeping penalties at K = 0.
+  {
+    ServeConfig cfg = spec_cfg(2, /*async_spec=*/false, -1);
+    int steps = 0;
+    auto fwd = [&](const tnd::BatchAssembler::AssembledBatch &b,
+                   const ServerSamplingParams &,
+                   const std::vector<std::vector<int32_t>> *,
+                   const RowSampling *, uint64_t *out_rids, int32_t *out_toks,
+                   bool *out_fin, int32_t *acc, int32_t *ids,
+                   int32_t *off) -> int32_t {
+      ++steps;
+      int32_t pos = 0;
+      for (int32_t i = 0; i < b.num_reqs; ++i) {
+        out_rids[i] = b.req_ids[i];
+        out_toks[i] = 7;
+        out_fin[i] = false;
+        acc[i] = 1;
+        off[i] = pos;
+        ids[pos++] = 7;
+      }
+      off[b.num_reqs] = pos;
+      return b.num_reqs;
+    };
+    ServeLoop loop(cfg, fwd, letters());
+    EXPECT_FALSE(loop.spec_non_greedy_verify_enabled());
+    loop.enable_ngram_proposer(/*min_ngram=*/1, /*max_ngram=*/2, /*max_spec_tokens=*/2);
+    EXPECT_TRUE(loop.spec_non_greedy_verify_enabled());
+    loop.open_for_test();
+    sampled.max_new_tokens = 3;
+    penalised.max_new_tokens = 3;
+    ASSERT_TRUE(loop.submit({1, 2, 3, 1, 2}, sampled, std::make_shared<CollectingSink>()).accepted);
+    ASSERT_TRUE(loop.submit({1, 2, 3, 1, 2}, penalised, std::make_shared<CollectingSink>()).accepted);
+    loop.run_until_drained_for_test(/*max_steps=*/1);
+    EXPECT_EQ(loop.spec_admitted(), 2u);
+    EXPECT_EQ(loop.spec_no_draft(), 1u);  // only penalised took K=0; sampled drafted
+    EXPECT_GE(steps, 1);
+  }
+}
+
 // Until phase A5 the async collect folds a verify row in the legacy form, with
 // no accept count. A2's guard stops the process at that fold
 // (SchedulerCore::update_from_output, "verify row folded without

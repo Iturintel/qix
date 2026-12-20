@@ -129,3 +129,50 @@ def test_the_helm_test_pod_is_not_selected_by_the_service():
     assert selector and not selector.items() <= labels.items()
     assert not set(selector) & set(labels)
     assert docs["Deployment"]["spec"]["template"]["spec"]["enableServiceLinks"] is False
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="helm is not installed")
+@pytest.mark.parametrize("cluster, sets, runtime_class, warns", [
+    # k3s with no device plugin yet: the RuntimeClass "nvidia" exists, no node offers a GPU.
+    ({"rc": {"metadata": {"name": "nvidia"}}, "gpus": None}, [], "nvidia", True),
+    ({"rc": {}, "gpus": "1"}, [], None, False),                         # a ready GPU node, no RuntimeClass
+    ({"rc": {}, "gpus": "1"}, ["gpus=2"], None, True),                  # too few GPUs on any node
+    ({"rc": {"metadata": {"name": "nvidia"}}, "gpus": None}, ["runtimeClassName="], None, True),
+    ({"rc": {"metadata": {"name": "nvidia"}}, "gpus": None}, ["clusterChecks=false"], None, False),
+    # k3s makes the RuntimeClass even with no NVIDIA runtime: a pod that asks for no GPU does not take it.
+    ({"rc": {"metadata": {"name": "nvidia"}}, "gpus": None}, ["gpus=0"], None, False),
+    ({"rc": {}, "gpus": "1k"}, [], None, False),                        # a quantity atoi cannot read: no warning
+])
+def test_cluster_checks_pick_the_runtime_class_and_warn_without_a_gpu_node(tmp_path, cluster, sets,
+                                                                           runtime_class, warns):
+    # `lookup` reads a live cluster, which a test has none of: render a copy of the chart whose two lookups read
+    # values instead, with NOTES.txt wrapped in a ConfigMap so `helm template` renders it too.
+    chart = tmp_path / "qix"
+    shutil.copytree(CHART, chart)
+    helpers = chart / "templates" / "_helpers.tpl"
+    text = helpers.read_text()
+    for call, value in (('lookup "node.k8s.io/v1" "RuntimeClass" "" "nvidia"', ".Values.testRuntimeClass"),
+                        ('lookup "v1" "Node" "" ""', ".Values.testNodes")):
+        assert call in text
+        text = text.replace(call, value)
+    helpers.write_text(text)
+    notes = (chart / "templates" / "NOTES.txt").read_text()
+    (chart / "templates" / "notes.yaml").write_text(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: notes}\ndata:\n  notes: |\n"
+        + "".join(f"    {line}\n" for line in notes.split("\n")))
+    alloc = {"cpu": "8"} if cluster["gpus"] is None else {"nvidia.com/gpu": cluster["gpus"]}
+    values = tmp_path / "cluster.yaml"
+    values.write_text(yaml.safe_dump({"testRuntimeClass": cluster["rc"],
+                                      "testNodes": {"items": [{"status": {"allocatable": alloc}}]}}))
+    cmd = ["helm", "template", "qix", str(chart), "--set", f"model={MODEL}", "-f", str(values)]
+    for s in sets:
+        cmd += ["--set", s]
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    docs = _docs(out.stdout)
+    pod = docs["Deployment"]["spec"]["template"]["spec"]
+    assert pod.get("runtimeClassName") == runtime_class
+    notes_out = next(d for d in yaml.safe_load_all(out.stdout) if d and d["metadata"]["name"] == "notes")["data"]["notes"]
+    assert ("so the pod will stay Pending" in notes_out) is warns
+    if warns:
+        assert "nvidia.com/gpu.present=true" in notes_out and "nvdp/nvidia-device-plugin" in notes_out

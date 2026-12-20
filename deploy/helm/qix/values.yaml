@@ -47,7 +47,8 @@ hfToken:
 skipDoctor: false
 
 # More environment variables for the server, as name: value. They are added after the chart's
-# own, so a name here wins (QIX_ARGS, for example).
+# own, so a name here wins (QIX_ARGS, for example). Do not set QIX_PORT or QIX_HOST here, and do not put
+# --port or --host in QIX_ARGS: the probes and the Service follow `port`, and the pod would never turn Ready.
 env: {}
 
 # The cache volume, mounted at /cache. It holds the downloaded weights (HF_HOME=/cache/huggingface)
@@ -111,11 +112,18 @@ livenessProbe:
   timeoutSeconds: 5
   failureThreshold: 6
 
-# SIGTERM starts a drain of at most 10 s; tnd-serve waits 30 s for its ranks before SIGKILL.
+# SIGTERM starts a drain of at most 10 s; qix-serve waits 30 s for its ranks before SIGKILL.
 terminationGracePeriodSeconds: 45
 
-# A RuntimeClass for the NVIDIA container runtime, when your cluster needs one (for example "nvidia").
-runtimeClassName: ""
+# The RuntimeClass of the NVIDIA container runtime. "auto" uses the cluster's RuntimeClass "nvidia" when it exists and
+# gpus is above 0 (k3s and the GPU Operator create it; on k3s a GPU pod without it sees no GPU). "" sets none; any
+# other name is used.
+runtimeClassName: auto
+
+# At install, read the cluster (Helm's `lookup`) to pick the RuntimeClass above and to warn, in the notes Helm prints,
+# when no node offers `gpus` nvidia.com/gpu. It needs permission to get RuntimeClasses and list Nodes (cluster-wide):
+# a user who lacks it gets `error calling lookup: ... is forbidden` from `helm install` and sets this to false.
+clusterChecks: true
 
 nodeSelector: {}
   # nvidia.com/gpu.present: "true"

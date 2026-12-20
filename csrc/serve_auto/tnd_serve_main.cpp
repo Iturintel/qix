@@ -12,12 +12,17 @@
 // tnd-serve flags (everything else goes to tnd.serve):
 //   --dry-run           print the plan and the commands; start nothing
 //   --assume-node S     with --dry-run only: plan for a node this machine is not, S = <family>x<count>
-//                       (b300, b200, h200, h100; for example b200x4). No GPU is probed. The benchmark harness
+//                       (b300, b200, h200, h100, rtx5090, rtx5080, rtx5060ti8, rtx4090, l4, a100-40,
+//                       a100-80; for example b200x4 or l4x4). No GPU is probed. The benchmark harness
 //                       dry-runs a contract's TND arm this way before it buys a node.
-//   --layout L          single | ep | replicas: skip the profile's layout
-//   --group-size N      with --layout (ranks per EP group, or copies)
-//   --groups N          with --layout ep: EP groups (default 1); with --layout replicas: copies,
+//   --layout L          single | ep | replicas | tp: skip the profile's layout
+//   --group-size N      with --layout (ranks per EP or TP group, or copies)
+//   --groups N          with --layout ep or tp: groups (default 1); with --layout replicas: copies,
 //                       like --group-size (a copy is one GPU, so one of the two must be 1)
+//
+// An operator's `--tensor-parallel-size N` (or `--tp N`) among the tnd.serve flags is read as
+// `--layout tp --group-size N`: tnd-serve starts all N ranks. `auto` takes the widest group of at
+// most the visible GPUs that splits the model (tp_width_blocker), and says which GPUs stay idle.
 //   --profile-dir DIR   serving profiles (default: $TND_SERVING_PROFILE_DIR,
 //                       else <prefix>/share/tnd/serving-profiles)
 //   --rank-python PATH  start ranks as `PATH -m tnd.serve` (tnd.serve passes
@@ -81,7 +86,7 @@ void say(const std::string &s) { std::fprintf(stderr, "[tnd-serve] %s\n", s.c_st
 // (the qix-serve script) that sets TND_SERVE_INVOKED_AS, so its --help says qix-serve.
 void usage(const std::string &name) {
   std::fprintf(stderr,
-               "usage: %s [--dry-run [--assume-node <family>x<count>]] [--layout single|ep|replicas --group-size N "
+               "usage: %s [--dry-run [--assume-node <family>x<count>]] [--layout single|ep|replicas|tp --group-size N "
                "[--groups N]] [--profile-dir DIR] [--rank-python PATH] [--plugin-config FILE] [--cache-dir DIR] [--] "
                "<tnd.serve flags>\n",
                name.c_str());
@@ -365,9 +370,31 @@ int main(int argc, char **argv) {
     say("auto-config: off (--no-auto-config); layout unchanged");
     exec_single(rank_cmd, fwd, plugin_env, dry_run);
   }
-  if (!layout.empty() && layout != "single" && layout != "ep" && layout != "replicas") {
-    say("FATAL: --layout must be single, ep or replicas (got '" + layout + "')");
+  if (!layout.empty() && layout != "single" && layout != "ep" && layout != "replicas" && layout != "tp") {
+    say("FATAL: --layout must be single, ep, replicas or tp (got '" + layout + "')");
     return kExitBadArgs;
+  }
+  // An operator's --tensor-parallel-size starts the whole group here (launch.h, operator_tp_group).
+  bool tp_auto = false;
+  {
+    std::string why;
+    const auto tp = operator_tp_group(fwd, [](const char *n) { return std::getenv(n); }, &why);
+    if (!why.empty()) {
+      say("FATAL: " + why);
+      return kExitBadArgs;
+    }
+    if (tp) {
+      if (!layout.empty()) {
+        say("FATAL: --layout and --tensor-parallel-size both set the layout; pass one");
+        return kExitBadArgs;
+      }
+      layout = "tp";
+      group_size = *tp;
+      tp_auto = *tp == 0;
+      fwd = strip_tp_size_flags(fwd);
+      say("auto-config: --tensor-parallel-size " + (tp_auto ? std::string("auto") : std::to_string(*tp)) +
+          " -> layout tp: tnd-serve starts every rank of the group");
+    }
   }
   if (const auto chosen = layout_chosen_by_operator(fwd, [](const char *n) { return std::getenv(n); })) {
     if (!layout.empty()) {
@@ -405,7 +432,7 @@ int main(int argc, char **argv) {
       return kExitBadArgs;
     }
     if (layout == "replicas" && group_size < 1 && groups > 1) group_size = 1;
-    if (layout != "single" && group_size < 1) {
+    if (layout != "single" && group_size < 1 && !tp_auto) {
       say("FATAL: --layout " + layout + " needs --group-size");
       return kExitBadArgs;
     }
@@ -425,6 +452,22 @@ int main(int argc, char **argv) {
         }
       }
       say("auto-config: model " + *model + " (config.json: " + cfg.source + ")");
+    }
+    if (tp_auto) {
+      // RT-5: the widest group that splits the model, not every visible GPU (3 GPUs split no
+      // supported model's 32 or 28 heads).
+      group_size = largest_tp_width(node.gpu_count(), facts);
+      const int idle = node.gpu_count() - group_size;
+      say("auto-config: --tensor-parallel-size auto = " + std::to_string(group_size) + " of " +
+          std::to_string(node.gpu_count()) + " visible GPU(s)" +
+          (idle > 0 ? "; " + std::to_string(idle) + " GPU(s) idle: no wider group splits " +
+                          facts.model + "'s heads, KV heads and intermediate size"
+                    : std::string()));
+      if (group_size < 2) {
+        say("FATAL: --tensor-parallel-size auto: no group of 2 or more of the " +
+            std::to_string(node.gpu_count()) + " visible GPU(s) splits " + facts.model);
+        return kExitBadArgs;
+      }
     }
     plan = resolve_operator_layout(profiles, node, facts, layout, group_size, groups);
   } else {
@@ -455,7 +498,9 @@ int main(int argc, char **argv) {
     } else {
       cfg = read_model_config(*model, revision);
     }
-    const ModelFacts facts = facts_from_config(*model, cfg.config ? &*cfg.config : nullptr);
+    ModelFacts facts = facts_from_config(*model, cfg.config ? &*cfg.config : nullptr);
+    // How the rank will hold the weights and KV: the pre-load fit check prices them this way.
+    facts.load = load_options_from(fwd, [](const char *n) { return std::getenv(n); });
     const std::string dir = profile_dir(profile_flag, self);
     if (dir.empty()) {
       say("FATAL: no serving-profile directory (--profile-dir, $TND_SERVING_PROFILE_DIR, "
@@ -518,7 +563,7 @@ int main(int argc, char **argv) {
   // rank_commands adds TND_SERVE_LAYOUT and TND_SERVE_RANKS per rank; the family is the node's.
   for (const auto &[k, v] : serve_layout_env(plan.layout, plan.gpus_used(), node.gpu_family()))
     if (k == kServeGpuFamilyEnv) spec.env[k] = v;
-  {
+  if (needs_router(spec)) {
     const std::string key_env = env_or("TND_ROUTE_KEY");
     const Decision rk = route_key_decision(spec.layout, key_env.empty() ? nullptr : key_env.c_str());
     spec.route_key = rk.value;
@@ -529,7 +574,7 @@ int main(int argc, char **argv) {
     if (spec.router.empty()) spec.router = "<tnd-node-router: not found>";
     try {
       auto ranks = rank_commands(spec);
-      ranks.push_back(router_command(spec, ranks));
+      if (needs_router(spec)) ranks.push_back(router_command(spec, ranks));
       for (const auto &c : ranks) {
         std::string e;
         for (const auto &[k, v] : c.env) e += k + "=" + v + " ";

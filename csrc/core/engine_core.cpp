@@ -171,6 +171,23 @@ public:
             result["req_slots"] = py::array_t<int32_t>(
                 {batch.num_reqs}, batch.req_slot, py::cast(this));
         }
+        // The checkpoint plane each row restores before the forward
+        // (state checkpoints on), -1 for none.
+        if (batch.ckpt_restore_plane != nullptr) {
+            result["ckpt_restore_plane"] = py::array_t<int32_t>(
+                {batch.num_reqs}, batch.ckpt_restore_plane, py::cast(this));
+        }
+        // The checkpoint plane each row's slot is copied into before the
+        // forward (state checkpoints on), -1 for none.
+        if (batch.ckpt_save_plane != nullptr) {
+            result["ckpt_save_plane"] = py::array_t<int32_t>(
+                {batch.num_reqs}, batch.ckpt_save_plane, py::cast(this));
+        }
+        // The slot owner table (set_slot_owner_table), one entry per slot.
+        if (batch.slot_owner != nullptr) {
+            result["slot_owner"] = py::array_t<int32_t>(
+                {batch.slot_owner_len}, batch.slot_owner, py::cast(this));
+        }
         // Each row's window plane per block column (-1 = none), when window
         // planes are on (set_window_planes). The serving bridge sends the same
         // table (forward_bridge.cpp); without it here an in-process model that
@@ -796,6 +813,10 @@ PYBIND11_MODULE(_paged_core, m) {
         // (batch["req_slots"]), for a model that keeps state per request.
         .def("set_request_slots", &tnd::EngineCore::set_request_slots,
              py::arg("enable"), GilRelease{})
+        // Every batch carries batch["slot_owner"] (int32[max_num_seqs]): the
+        // key KV block of each request slot, -1 for none.
+        .def("set_slot_owner_table", &tnd::EngineCore::set_slot_owner_table,
+             py::arg("enable"), GilRelease{})
         // Window ring (EngineCore::set_window_ring): a ring of R KV blocks per
         // request for the window layers; every batch then carries
         // window_block_table / window_seq_lens / window_slot_mapping. Returns R.
@@ -847,6 +868,21 @@ PYBIND11_MODULE(_paged_core, m) {
         // DeepSeek-V4's prefix-hit rule (benchmarks/bench_kv_eviction_replay.py).
         .def("set_window_planes", &tnd::EngineCore::set_window_planes,
              py::arg("num_planes"), py::arg("window_tokens"), GilRelease{})
+        // State checkpoint planes of a hybrid model: the model copies its
+        // linear-attention state into the plane checkpoint_block returns and out of
+        // the plane restore_checkpoint returns (-1: no plane), then release_checkpoint.
+        .def("set_state_checkpoints", &tnd::EngineCore::set_state_checkpoints,
+             py::arg("num_planes"), GilRelease{})
+        .def("planes_enabled", &tnd::EngineCore::planes_enabled, GilRelease{})
+        .def("state_checkpoints_enabled", &tnd::EngineCore::state_checkpoints_enabled,
+             GilRelease{})
+        .def("checkpoint_block", &tnd::EngineCore::checkpoint_block,
+             py::arg("req_idx"), py::arg("num_tokens"), py::arg("turn_end") = false,
+             GilRelease{})
+        .def("restore_checkpoint", &tnd::EngineCore::restore_checkpoint,
+             py::arg("req_idx"), py::arg("num_tokens"), GilRelease{})
+        .def("release_checkpoint", &tnd::EngineCore::release_checkpoint,
+             py::arg("req_idx"), py::arg("num_tokens"), GilRelease{})
         .def("window_plane_stats",
              [](tnd::EngineCorePy& e) {
                  const auto s = e.window_plane_stats();
@@ -945,6 +981,7 @@ PYBIND11_MODULE(_paged_core, m) {
                  d["plane_spilled"] = s.plane_spilled;
                  d["plane_live_kept"] = s.plane_live_kept;
                  d["plane_spill_present"] = s.plane_spill_present;
+                 d["plane_unsaved_skipped"] = s.plane_unsaved_skipped;
                  d["plane_dropped"] = s.plane_dropped;
                  d["plane_dropped_bound"] = s.plane_dropped_bound;
                  d["plane_restored"] = s.plane_restored;
@@ -1148,6 +1185,72 @@ PYBIND11_MODULE(_paged_core, m) {
             d["queries"] = s.queries;
             d["hits"] = s.hits;
             return d;
+        })
+        // Model-agnostic C++ n-gram speculative proposer + online adaptive-K
+        // governor (Track C PR 1).
+        .def("enable_ngram_proposer",
+             [](tnd::EngineCorePy& self, int32_t min_ngram, int32_t max_ngram,
+                int32_t max_spec_tokens, int32_t slot_table_entries,
+                bool shared_pool_enabled, int32_t shared_pool_entries,
+                bool governor_enabled) {
+                 py::gil_scoped_release release;
+                 self.enable_ngram_proposer(
+                     min_ngram, max_ngram, max_spec_tokens, slot_table_entries,
+                     shared_pool_enabled, shared_pool_entries, governor_enabled);
+             },
+             py::arg("min_ngram") = 1, py::arg("max_ngram") = 4,
+             py::arg("max_spec_tokens") = 4, py::arg("slot_table_entries") = 16384,
+             py::arg("shared_pool_enabled") = false,
+             py::arg("shared_pool_entries") = 65536,
+             py::arg("governor_enabled") = true)
+        .def("disable_ngram_proposer", &tnd::EngineCore::disable_ngram_proposer, GilRelease{})
+        .def("ngram_proposer_enabled", &tnd::EngineCore::ngram_proposer_enabled, GilRelease{})
+        .def("observe_spec_accepts",
+             [](tnd::EngineCorePy& self, const std::vector<int32_t>& pos_drafted,
+                const std::vector<int32_t>& pos_accepted) {
+                 const int32_t k = static_cast<int32_t>(
+                     std::min(pos_drafted.size(), pos_accepted.size()));
+                 if (k <= 0) return;
+                 py::gil_scoped_release release;
+                 self.observe_spec_accepts(pos_drafted.data(), pos_accepted.data(), k);
+             },
+             py::arg("pos_drafted"), py::arg("pos_accepted"))
+        .def("observe_spec_step_time", &tnd::EngineCore::observe_spec_step_time,
+             py::arg("num_decodes"), py::arg("num_decode_tokens"),
+             py::arg("step_ms"), GilRelease{})
+        .def("spec_proposer_stats", [](tnd::EngineCorePy& self) {
+            const auto s = self.spec_proposer_stats();
+            py::dict d;
+            d["max_num_seqs"] = s.max_num_seqs;
+            d["min_ngram"] = s.min_ngram;
+            d["max_ngram"] = s.max_ngram;
+            d["max_spec_tokens"] = s.max_spec_tokens;
+            d["slot_table_entries"] = s.slot_table_entries;
+            d["shared_pool_enabled"] = s.shared_pool_enabled;
+            d["proposals"] = s.proposals;
+            d["slot_hits"] = s.slot_hits;
+            d["shared_hits"] = s.shared_hits;
+            d["misses"] = s.misses;
+            d["hash_collisions_rejected"] = s.hash_collisions_rejected;
+            d["total_draft_tokens"] = s.total_draft_tokens;
+            d["tokens_ingested"] = s.tokens_ingested;
+            return d;
+        })
+        .def("spec_governor_stats", [](tnd::EngineCorePy& self) {
+            const auto s = self.spec_governor_stats();
+            py::dict d;
+            d["k_max"] = s.k_max;
+            d["last_k"] = s.last_k;
+            d["disabled"] = s.disabled;
+            d["time_model_ready"] = s.time_model_ready;
+            d["time_a"] = s.time_a;
+            d["time_b"] = s.time_b;
+            d["time_samples"] = s.time_samples;
+            d["total_verify_rows"] = s.total_verify_rows;
+            d["disabled_steps"] = s.disabled_steps;
+            d["reprobe_count"] = s.reprobe_count;
+            d["alpha"] = s.alpha;
+            return d;
         });
 
     // ---------------------------------------------------------------------
@@ -1177,7 +1280,8 @@ PYBIND11_MODULE(_paged_core, m) {
              py::arg("world_size"), py::arg("rank"), py::arg("timeout_ms") = 30000,
              py::arg("assert_equal") = false, py::arg("master_addr") = std::string(),
              py::arg("port") = 0, py::arg("follow_wait_ms") = 0)
-        .def("barrier", &tnd::TpBatchChannel::barrier, py::arg("tag"), GilRelease{})
+        .def("barrier", &tnd::TpBatchChannel::barrier, py::arg("tag"),
+             py::arg("deadline_ms") = 0, GilRelease{})
         .def("broadcast",
              [](tnd::TpBatchChannel& self, int64_t step_id, const py::dict& local) {
                  tnd::TpBatchFrame f;

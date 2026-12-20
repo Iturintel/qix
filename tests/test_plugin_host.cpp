@@ -97,7 +97,7 @@ class PluginHost : public ::testing::Test {
   }
 
   std::string dir_;
-  char why_[512] = {0};
+  char why_[1024] = {0};  // the config error names its path twice; 512 cut a long checkout path short
 };
 
 TEST_F(PluginHost, NoConfigIsSixteenBuiltinsAndNoFileOrDlopen) {

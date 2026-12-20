@@ -1,20 +1,20 @@
 # Cloud recipes
 
 Each recipe starts qix on one rented GPU with one command or one form, and serves the OpenAI API on port 8000.
-Every recipe runs the same container image, `ghcr.io/iturintel/qix`, and reads the same settings. The files are in
+Every recipe runs the same public container image, `ghcr.io/iturintel/qix:0.1.3-cu12`, and reads the same settings. The files are in
 [`deploy/recipes/`](https://github.com/Iturintel/qix/tree/main/deploy/recipes) of the repository.
 
 | Cloud | Recipe | Start it with |
 |---|---|---|
-| Any cloud SkyPilot reaches (AWS, Azure, Lambda, Nebius, RunPod, Kubernetes and others) | [`skypilot/qix.yaml`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/skypilot/qix.yaml) | `sky launch -c qix deploy/recipes/skypilot/qix.yaml` |
-| RunPod | [`runpod/`](https://github.com/Iturintel/qix/tree/main/deploy/recipes/runpod): a pod template and its README | the console's template form, or RunPod's REST API |
+| A VM cloud SkyPilot reaches (AWS, GCP, Azure, Lambda, Nebius and others; not RunPod or Kubernetes, where the task has no Docker) | [`skypilot/qix.yaml`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/skypilot/qix.yaml) | `sky launch -c qix deploy/recipes/skypilot/qix.yaml` |
+| RunPod | [`runpod/`](https://github.com/Iturintel/qix/tree/main/deploy/recipes/runpod): a pod template and its README | the console's template form; the REST commands target RunPod's retired v1 API (see below) |
 | Vast.ai | [`vast/`](https://github.com/Iturintel/qix/tree/main/deploy/recipes/vast): docker options, a start script and a README | `vastai create instance` |
 | Modal | [`modal/qix_modal.py`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/modal/qix_modal.py) | `modal deploy deploy/recipes/modal/qix_modal.py` |
 | Hugging Face Inference Endpoints | [`hf-endpoints/README.md`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/hf-endpoints/README.md) | the endpoint form, custom container |
 
-**The container image is not published yet.** Every recipe pulls `ghcr.io/iturintel/qix:latest`, which does not
-exist today, so each recipe fails at its first pull until a release publishes the image. To run qix on a rented GPU
-today, install it from PyPI or with the install script on the machine ([installation.md](installation.md)).
+The image needs no registry login. It is about 10.1 GB compressed and for `linux/amd64` only; `docker pull` took
+4 min 14 s on a GCP g2-standard-8. The recipes pin the `0.1.3-cu12` tag, because `latest` is an older build of
+0.1.3. You can also install qix from PyPI or with the install script on the machine ([installation.md](installation.md)).
 
 None of these recipes has been run on a GPU yet. Each was checked only for syntax and against the provider's
 documented format.
@@ -34,8 +34,8 @@ documented format.
 A flag on the command line wins over the variable. The flags themselves are in
 [configuration.md](configuration.md).
 
-Pick a GPU qix has code for: A100, L40S, H100 or H200 ([installation.md](installation.md)). The weights must fit:
-a 7B model in BF16 needs about 15 GB, a 70B model about 140 GB.
+Pick a GPU qix has code for, compute capability 8.0, 8.9, 9.0, 10.0 or 10.3: A100, L4, L40S, H100, H200, B200 or
+B300 ([installation.md](installation.md)). The weights must fit: a 7B model in BF16 needs about 15 GB, a 70B model about 140 GB.
 
 ## The first start is slow
 
@@ -64,7 +64,8 @@ lists what qix listens on.
 ## SkyPilot
 
 [`qix.yaml`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/skypilot/qix.yaml) asks for one GPU, the
-cheapest of L40S, A100-80GB, A100 and H100 that SkyPilot finds, and 200 GB of disk.
+cheapest of L4, L40S, A100-80GB, A100 and H100 that SkyPilot finds, and 200 GB of disk. The task needs Docker on
+the host, so it runs on VM clouds only, not on RunPod or Kubernetes.
 
 ```bash
 pip install 'skypilot[aws]'     # or the extra for your cloud; then `sky check`
@@ -77,7 +78,7 @@ sky down qix                    # stop paying
   VM mounted at `/cache`.
 - The container runs as your VM user's uid, so it can write `~/qix-cache`. The settings reach it through a file,
   `~/.qix.env` (mode 600), so they survive the `sudo docker` fallback.
-- `--image-id docker:ghcr.io/iturintel/qix:latest` (running the task inside the image, as on Kubernetes or RunPod)
+- `--image-id docker:ghcr.io/iturintel/qix:0.1.3-cu12` (running the task inside the image, as on Kubernetes or RunPod)
   is not supported. SkyPilot installs its runtime inside such a container with root or sudo, and the qix image runs
   as uid 1000 without sudo.
 - For a gated model, add `--secret HF_TOKEN`; SkyPilot reads the value from your shell and hides it in its output.
@@ -105,3 +106,9 @@ Each has a README beside its files with the exact form fields:
 [RunPod](https://github.com/Iturintel/qix/blob/main/deploy/recipes/runpod/README.md),
 [Vast.ai](https://github.com/Iturintel/qix/blob/main/deploy/recipes/vast/README.md),
 [Hugging Face Inference Endpoints](https://github.com/Iturintel/qix/blob/main/deploy/recipes/hf-endpoints/README.md).
+
+**RunPod's REST commands do not work today.** The RunPod README's `curl` commands and `qix-template.json` use
+RunPod's REST API v1 (`rest.runpod.io`). RunPod retired that API on 2026-11-15, and `rest.runpod.io` no longer
+resolves. These commands have not been ported to its current API.
+Creating the template in RunPod's web console, from the table in the README, does not use that API, so the retired
+API does not affect it.

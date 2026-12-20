@@ -167,6 +167,26 @@ class TestIdempotentAttach:
         assert got is existing  # handed back for observability only
         assert model.hook_calls == []
 
+    def test_loader_geometry_is_not_a_group(self, monkeypatch):
+        """DeepSeek's `shard_for_tp` left the loader's TpShard in `_tp_group`.
+        The old check read that as an attached group and skipped the attach, so
+        no collective ever ran and TP>1 output was garbage
+        DeepSeek-V2-Lite on 2x RTX PRO 6000, GLM-5.2 on 8x H200). A TpShard
+        must not stop the real group from being created and attached."""
+        from tnd.config import tp_shard_dims
+        monkeypatch.setenv("TND_TP_WORLD_SIZE", "2")
+        monkeypatch.setenv("TND_TP_RANK", "0")
+        model = _FakeTpModel()
+        model._tp_group = tp_shard_dims(_qwen25_7b_cfg())  # what the loader left
+        calls, sentinel = [], object()
+        got = _tp_runner.maybe_attach_tp_group(
+            model, config=_qwen25_7b_cfg(),
+            make_group=_factory_recording(calls, sentinel),
+        )
+        assert got is sentinel
+        assert calls == [(2, 0, 3584)]
+        assert model.hook_calls == [sentinel]
+
     def test_second_wiring_call_is_a_noop(self, monkeypatch):
         monkeypatch.setenv("TND_TP_WORLD_SIZE", "4")
         monkeypatch.setenv("TND_TP_RANK", "3")

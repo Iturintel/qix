@@ -3,21 +3,21 @@
 An Inference Endpoint can run any container. With the qix image it serves the model repository you pick with
 the OpenAI API, on one GPU, behind Hugging Face's endpoint URL.
 
-**The image is not published yet.** `ghcr.io/iturintel/qix` does not exist today, so the endpoint fails to pull it
-until a release publishes the image.
+The image `ghcr.io/iturintel/qix` is public, so the endpoint needs no registry credentials. This recipe has not been
+run on an endpoint yet.
 
 Hugging Face mounts the selected model repository read-only at `/repository` inside the container, so
 `QIX_MODEL=/repository` makes qix load exactly that repository.
 
 ## Settings
 
-In the endpoint form, pick the model and a GPU qix has code for (A100, L40S, H100 or H200; see the
+In the endpoint form, pick the model and a GPU qix has code for (L4, L40S, A100, H100 or H200; see the
 [installation page](../../../docs/user/installation.md)). Then, under **Advanced configuration → Container
 type: Custom**:
 
 | Field | Value |
 |---|---|
-| Container URL | `ghcr.io/iturintel/qix:latest` |
+| Container URL | `ghcr.io/iturintel/qix:0.1.3-cu12` |
 | Container port | `8000` |
 | Health route | `/health` |
 | Container arguments | empty: the image's entry point starts `qix-serve` |

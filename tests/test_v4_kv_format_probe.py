@@ -55,3 +55,69 @@ def test_with_the_references_fp8_rounding_entries_and_window_detect_fp8_pages(mo
     got = {name: detect_format(v.to(torch.bfloat16), ("mxfp4", "fp8_page"), rope=rope)[0]
            for name, (v, rope) in m.kv_lane_samples().items()}
     assert got == {"window": "fp8_page", "entries_r4": "fp8_page", "index_keys": "mxfp4"}, got
+
+
+def test_kv_lane_samples_samples_evenly_across_all_layers():
+    """`V4ForCausalLM.kv_lane_samples` and `packed_lane_rows` sample evenly
+    across all layers rather than truncating flattened layer-0 entries."""
+    import types
+    from tnd.models.deepseek_v4_runner import V4ForCausalLM, packed_lane_rows
+
+    n_layers, nb, P, W = 8, 2, 16, 32
+    entries = torch.zeros((n_layers, nb, P, W), dtype=torch.bfloat16)
+    for li in range(n_layers):
+        # Distinct marker per layer in col 0; late layer 7 carries an off-grid value
+        entries[li].fill_(float(li + 1))
+    win_pool = torch.zeros((n_layers, nb * P, W), dtype=torch.bfloat16)
+    for li in range(n_layers):
+        win_pool[li].fill_(float(li + 10))
+
+    stub = object.__new__(V4ForCausalLM)
+    stub._win = types.SimpleNamespace(pool=win_pool, page=None, fp8=False)
+    stub._comps = {4: types.SimpleNamespace(entries=entries, packed=None)}
+    stub.stack = types.SimpleNamespace(
+        blocks=[types.SimpleNamespace(attn=types.SimpleNamespace(rope_head_dim=0))]
+    )
+
+    samples = stub.kv_lane_samples(max_entries=16)
+    e_vals, _ = samples["entries_r4"]
+    w_vals, _ = samples["window"]
+    assert e_vals.shape == (16, W)
+    assert w_vals.shape == (16, W)
+    # Every layer 0..7 contributes exactly 2 rows (16 / 8 = 2)
+    layer_markers = [int(v) for v in e_vals[:, 0].tolist()]
+    assert sorted(set(layer_markers)) == list(range(1, n_layers + 1))
+    assert all(layer_markers.count(li) == 2 for li in range(1, n_layers + 1))
+    win_markers = [int(v) for v in w_vals[:, 0].tolist()]
+    assert sorted(set(win_markers)) == list(range(10, 10 + n_layers))
+
+    # Endpoint-inclusive even sampling when max_entries < n_layers hits both first (0)
+    # and last (7) layer: round(i * 7 / 3) -> [0, 2, 5, 7], markers [1, 3, 6, 8].
+    small = stub.kv_lane_samples(max_entries=4)["entries_r4"][0]
+    assert small.shape == (4, W)
+    assert [int(v) for v in small[:, 0].tolist()] == [1, 3, 6, 8]
+
+    # packed_lane_rows also distributes across all layers instead of stopping at layer 0
+    class _Lane:
+        layers = n_layers
+        num_blocks = nb
+        entries_per_block = P
+        width = W
+        dtype = torch.bfloat16
+        data = torch.zeros(1)
+
+    class _Packed:
+        lane = _Lane()
+
+        def __getitem__(self, idx):
+            layer, b, e = idx
+            return entries[layer, b, e]
+
+    packed_out = packed_lane_rows(_Packed(), max_entries=16)
+    assert packed_out.shape == (16, W)
+    p_markers = [int(v) for v in packed_out[:, 0].tolist()]
+    assert sorted(set(p_markers)) == list(range(1, n_layers + 1))
+
+    packed_small = packed_lane_rows(_Packed(), max_entries=4)
+    assert packed_small.shape == (4, W)
+    assert [int(v) for v in packed_small[:, 0].tolist()] == [1, 3, 6, 8]

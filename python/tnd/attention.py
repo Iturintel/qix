@@ -258,6 +258,94 @@ def paged_attention_v1_fits(head_size: int, block_size: int, max_num_blocks_per_
     return cap is None or need <= cap
 
 
+# --- What decode does when paged_attention_v1 does not fit (ARCH-1) ---
+# `decode_attention_cuda` reaches v1 whenever FlashInfer does not serve a decode step. On a
+# card with 101,376 B of opt-in shared memory (sm_86, sm_89, sm_120) v1 stops fitting above
+# about 25,000 tokens of block-table width; Qwen3-8B's 40,960-token window needs 164,352 B.
+# The kernel's TORCH_CHECK then fails, and the torch-free build turns it into abort().
+#
+# paged_attention_v2 is NOT the fallback, although its shared memory does not grow with the
+# context (HEAD_SIZE*4 + 512*4 B):
+#   - its reduce step (`paged_attention_v2_reduce_kernel`, csrc/attention/attention_kernels.cuh)
+#     counts partitions as ceil(seq_len / HEAD_SIZE) while the partition kernel writes
+#     ceil(seq_len / 512). In a batch whose sequences differ in length, the shorter rows read
+#     partition slots nobody wrote (`torch::empty`), so the output can be wrong
+# (option (a))
+#   - it has no fp8 KV kernel (it passes k_scale = v_scale = nullptr) and no block_size 8;
+#   - it caps a sequence at 128 partitions, 65,536 tokens (csrc/torch_bindings.cpp).
+# So the host makes FlashInfer serve every decode step when v1 does not fit (the model runner
+# plans the FlashInfer runner for every step, fp8 KV included), and refuses at start when no
+# FlashInfer runner can.
+
+
+def flashinfer_serves_decode(kv_cache) -> bool:
+    """True when `decode_attention_cuda` sends this cache's decode to the FlashInfer runner.
+
+    That needs a runner on ``kv_cache._flashinfer_runner`` and a (head_dim, block_size) in
+    `_FLASHINFER_SUPPORTED` (which `TND_DISABLE_FLASHINFER=1` empties). The runner then serves
+    every step the model runner plans; see `model_runner.standard_flashinfer_active`.
+    """
+    return (getattr(kv_cache, "_flashinfer_runner", None) is not None
+            and (int(kv_cache.head_dim), int(kv_cache.block_size)) in _FLASHINFER_SUPPORTED)
+
+
+def v1_unfit_message(head_size: int, block_size: int, max_num_blocks_per_seq: int,
+                     device_index: int, *, is_fp8_kv: bool, flashinfer_note: str) -> str:
+    """The refusal text when `paged_attention_v1` cannot launch at this block-table width.
+
+    It names the context length, the bytes v1 needs, the device limit, why neither FlashInfer
+    nor v2 serves, and the two fixes. The context that would fit comes from the device limit:
+    the widest table with ``(head_size + block_size * blocks) * 4 <= cap``.
+    """
+    hs, bs, nb = int(head_size), int(block_size), int(max_num_blocks_per_seq)
+    need = paged_attention_v1_smem_bytes(hs, bs, nb)
+    cap = device_smem_optin_bytes(device_index)
+    cap_text = f"{cap} B" if cap is not None else "an unknown amount"
+    if is_fp8_kv:
+        v2_why = "paged_attention_v2 has no fp8 KV kernel"
+    else:
+        v2_why = ("paged_attention_v2 is not used: its reduce step can read partitions it never "
+                  "wrote when a batch mixes sequence lengths")
+    fi_shapes = sorted(_FLASHINFER_SUPPORTED)
+    fi_fix = "install FlashInfer (the wheel's [cuda] extra, flashinfer-python)"
+    if fi_shapes and (hs, bs) not in _FLASHINFER_SUPPORTED:
+        fi_fix += f" and use a (head_dim, block_size) it serves: {fi_shapes}"
+    fix = f"Fix: {fi_fix}"
+    if cap is not None:
+        fit_blocks = (cap // 4 - hs) // bs
+        if fit_blocks > 0:
+            fix += (f", or lower the context to {fit_blocks * bs} tokens with "
+                    f"--max-blocks-per-seq {fit_blocks}")
+    return (f"paged_attention_v1 cannot run decode at max_model_len={nb * bs} tokens "
+            f"(max_blocks_per_seq={nb} x block_size={bs}, head_size={hs}): it needs {need} B "
+            f"of shared memory per thread block and GPU {device_index} allows {cap_text}. "
+            f"{flashinfer_note}; {v2_why}. {fix}.")
+
+
+def v1_decode_refusal(kv_cache, max_num_blocks_per_seq: int, device_index: int) -> str | None:
+    """Why this engine cannot serve decode, or None when it can. The model runner raises the
+    text at start (ARCH-1).
+
+    None when FlashInfer serves decode (`flashinfer_serves_decode`), when decode never reaches
+    v1 (a head size or block size v1 has no kernel for: decode takes the torch fallback), or
+    when v1 fits (`paged_attention_v1_fits`; an unknown device limit counts as a fit).
+    """
+    hs, bs = int(kv_cache.head_dim), int(kv_cache.block_size)
+    if flashinfer_serves_decode(kv_cache):
+        return None
+    if hs not in (64, 128, 256) or bs not in (8, 16, 32):
+        return None
+    if paged_attention_v1_fits(hs, bs, max_num_blocks_per_seq, device_index):
+        return None
+    if getattr(kv_cache, "_flashinfer_runner", None) is None:
+        note = "No FlashInfer decode runner is attached"
+    else:
+        note = "TND_DISABLE_FLASHINFER=1 keeps decode off the attached FlashInfer runner"
+    return v1_unfit_message(hs, bs, max_num_blocks_per_seq, device_index,
+                            is_fp8_kv=kv_cache.dtype is torch.float8_e4m3fn,
+                            flashinfer_note=note)
+
+
 def _v2_available() -> bool:
     try:
         return _cops.available("paged_attention_v2")
@@ -472,6 +560,20 @@ def decode_attention_cuda(
                 int(max_seq_len),
             )
         else:
+            # ARCH-1: v1's shared memory grows with the block-table width. Over the device's
+            # opt-in limit its TORCH_CHECK fails (abort() in the torch-free build). The model
+            # runner refuses such an engine at start unless FlashInfer serves decode, and then
+            # plans FlashInfer for every step; reaching here means a step FlashInfer did not
+            # serve. Raise a Python error that names the cause instead of launching.
+            _dev = query.device.index or 0
+            if not paged_attention_v1_fits(head_size, kv_cache.block_size,
+                                           bt_i32.shape[1], _dev):
+                raise RuntimeError(v1_unfit_message(
+                    head_size, kv_cache.block_size, bt_i32.shape[1], _dev,
+                    is_fp8_kv=kv_cache.dtype is torch.float8_e4m3fn,
+                    flashinfer_note=("FlashInfer did not serve this decode step (no runner, "
+                                     "an unsupported (head_dim, block_size), or no plan "
+                                     "for the step)")))
             if kv_cache.dtype is torch.float8_e4m3fn:
                 # Per-layer scale tensor slice (length-1 fp32 view, pointer-
                 # stable across graph captures). See `write_kv_cache` above.

@@ -446,3 +446,38 @@ def test_async_restore_worker_handles_inference_mode_pool_tensors():
         assert torch.equal(plane_pool[:, 3], plane_ref[:, 1])
     finally:
         tier.close()
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_async_restore_ahead_with_float8_e4m3fn_pool_tensor_on_cpu(mapped: bool, monkeypatch):
+    """Detached async restore-ahead copies `float8_e4m3fn` pools (like V4.1's
+    `V41WindowStore.vals` with a trailing trash slot) bit-exact on CPU via
+    `PoolTensor.copy_dtype()` uint8 views."""
+    monkeypatch.setenv("TND_KV_HOST_RESTORE_AHEAD_CE", "0" if mapped else "1")
+    torch.manual_seed(19)
+    L, NB, BS, W = 2, 8, 4, 32
+    # +1 trailing trash slot, matching V41WindowStore.vals layout
+    vals = torch.zeros((L, NB * BS + 1, W), dtype=torch.float8_e4m3fn)
+    raw = torch.randint(0, 120, (L, NB * BS, W), dtype=torch.uint8)
+    vals[:, : NB * BS].view(torch.uint8).copy_(raw)
+    ref_bytes = vals.view(torch.uint8).clone()
+
+    pt = PoolTensor("window.vals", lambda: vals, axis=1, unit=BS)
+    assert pt.copy_dtype() == torch.uint8
+    tier, _gpu = _make_tier({"blocks": [pt]}, {"blocks": 6}, cap=2, mapped=mapped)
+    try:
+        tier.run_step({"spill_blocks": _i32(0, 2, 5), "spill_slots": _i32(4, 1, 2)})
+        vals[:, 1 * BS : 2 * BS].view(torch.uint8).zero_()
+        vals[:, 3 * BS : 4 * BS].view(torch.uint8).zero_()
+        vals[:, 6 * BS : 7 * BS].view(torch.uint8).zero_()
+        tier.enqueue_restore(77, _i32(4, 1, 2), _i32(1, 3, 6))
+        tier._restore_queue.join()
+        assert tier.poll_completed_restores() == [77]
+        cur = vals.view(torch.uint8)
+        for src_b, dst_b in ((0, 1), (2, 3), (5, 6)):
+            assert torch.equal(
+                cur[:, dst_b * BS : (dst_b + 1) * BS],
+                ref_bytes[:, src_b * BS : (src_b + 1) * BS],
+            )
+    finally:
+        tier.close()

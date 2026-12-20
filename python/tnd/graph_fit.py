@@ -76,7 +76,7 @@ class GraphHits:
         for kind, v in s.items():
             tot = v["graph"] + v["eager"]
             top = " ".join(f"{a}:{b}" for a, b in v["top_sizes"][:8])
-            why = " ".join(f"{a}:{b}" for a, b in v["eager_why"].items())
+            why = " ".join(f"{a}={b}" for a, b in v["eager_why"].items())
             out(f"[TND_GRAPH_HITS] kind={kind} graph={v['graph']} of {tot} "
                 f"({100.0 * v['graph'] / max(tot, 1):.1f}%) eager={v['eager']} "
                 f"sizes(top)={top} eager_why={why or '-'}")

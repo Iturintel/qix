@@ -53,7 +53,7 @@ A body that is not valid JSON gets `400`.
 | `stream_options.include_usage` | bool | With `stream`, sends one more chunk with `usage` and an empty `choices` array, after the last content chunk and before `data: [DONE]`. |
 | `stop` | string or array of strings | Stop strings, matched on the decoded text. |
 | `max_completion_tokens` | int | Output token limit, at least 1. Wins over `max_tokens`. A value below 1 or with a fraction is refused with `400`. |
-| `max_tokens` | int | Output token limit when `max_completion_tokens` is absent. At least 1; a value below 1 or with a fraction is refused with `400`. Default 128 (`openai_schema.h:23`). |
+| `max_tokens` | int | Output token limit when `max_completion_tokens` is absent. At least 1; a value below 1 or with a fraction is refused with `400`. Default 128 (`openai_schema.h:23`). A prompt plus this limit past the engine's per-sequence capacity (`max_blocks_per_seq x block_size`) is refused with `400`, `"type":"invalid_request_error"`, `"code":"prompt_too_long"`, before a stream starts (`ServeLoop::length_refusal`). So is one whose blocks exceed the KV pool, counting what KV growth may still map. |
 | `temperature` | number | Default 1.0, or the checkpoint's `generation_config.json` value (below). |
 | `top_p` | number | Default 1.0, or the checkpoint's value. |
 | `top_k` | int | `-1` turns it off. Default `-1`, or the checkpoint's value. |
@@ -96,7 +96,7 @@ The chat template is chosen once, at start (`select_chat_format`, `csrc/server/c
 
 | Field | Meaning |
 |---|---|
-| `prompt` | A string, or an array whose first element is a string. Only one prompt is served per request; later elements are ignored. |
+| `prompt` | Required. A string, an array of one string, an array of token ids, or an array of one array of token ids. One prompt per request: a second prompt gets `400`. An empty prompt, a token id below 0 or at or past the model's vocabulary size, and a non-integer id get `400`. A text prompt starts with the model's BOS token when its tokenizer adds one (Llama, Mistral), as in Hugging Face and vLLM; token ids are used as sent. |
 
 ### Header
 

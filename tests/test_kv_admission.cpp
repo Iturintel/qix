@@ -10,6 +10,7 @@
 // Every test with max_output_tokens <= 64 reserves exactly max_output_tokens, as before.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -1124,6 +1125,357 @@ TEST(StaySet, OffSwitchRestoresTodaysOrderExactly) {
     EXPECT_NE(never, on) << "the workload must be one the stay set changes";
 }
 
+// Arrival order under the host tier (SchedulerCore::set_kv_host_arrival_order). A closed loop of 16
+// conversations on a pool that holds four turns: each conversation sends its next turn the step
+// its last one finishes, the history as the prompt, capped at 240 tokens so the demand stays
+// near 16 x 240 tokens. Pool 48 blocks, host slots `host_mult` x the pool, the spill gate on.
+// `arrival` turns the rule on or off.
+struct ArrivalRun {
+    std::vector<int32_t> waits;        // per turn, steps from add to first scheduled
+    std::vector<int32_t> seat_steps;   // first scheduled step, indexed by turn id - 1
+    int32_t finished = 0;              // turns finished by the horizon
+    int32_t preempted = 0;
+    int32_t steps_in_force = 0;        // steps seat_order() was kArrival after the step
+    int32_t steps_demand_over = 0;     // steps KvDemand's tokens passed the pool + the host slots
+    int32_t steps_rule_disagreed = 0;  // steps in force while KvDemand alone passed pool + host
+    int32_t max_members = 0;           // stay-set members at most, over the steps out of force
+    int32_t members_in_force = 0;      // stay-set members at most, over the steps in force
+    SchedulerCore::StaySetStats stats;
+};
+
+ArrivalRun run_closed_loop_with_host_tier(bool arrival, int32_t host_mult, int32_t horizon_steps) {
+    constexpr int32_t kPool = 48;
+    constexpr int kConv = 16, kTurns = 40, kOut = 8, kPromptCap = 240;
+    BlockManager bm(kPool, kBs, 16, true);
+    bm.enable_host_tier(host_mult * kPool, kPool);
+    SchedulerCore sched(bm, 4096, 16, kBs, true);
+    default_admission(sched, true);
+    sched.set_host_spill_gate(true);
+    sched.set_kv_host_arrival_order(arrival);
+    Driver d(sched);
+    std::vector<std::vector<int32_t>> prompt(kConv);
+    std::vector<int> turn(kConv, 0);
+    std::map<uint64_t, int> conv_of;
+    std::map<uint64_t, int32_t> added_at;
+    uint64_t next = 1;
+    auto submit = [&](int c) {
+        conv_of[next] = c;
+        added_at[next] = d.step;
+        d.add(next, prompt[c], kOut);
+        ++next;
+    };
+    for (int c = 0; c < kConv; ++c) {
+        prompt[c] = tokens(1000 * (c + 1), 160);
+        submit(c);
+    }
+    ArrivalRun out;
+    std::set<uint64_t> seen_done;
+    for (int32_t k = 0; k < horizon_steps; ++k) {
+        d.run();
+        const bool in_force = (sched.seat_order() == SchedulerCore::SeatOrder::kArrival);
+        const bool over = sched.kv_demand_stats().tokens >
+                          sched.kv_pool_tokens() + int64_t{bm.host_slots().size()} * kBs;
+        out.steps_in_force += in_force;
+        out.steps_demand_over += over;
+        out.steps_rule_disagreed += arrival ? (in_force && over) : 0;
+        const int32_t members = sched.stay_set_stats().members;
+        if (in_force) out.members_in_force = std::max(out.members_in_force, members);
+        else out.max_members = std::max(out.max_members, members);
+        for (uint64_t id : d.done) {
+            if (seen_done.count(id)) continue;
+            seen_done.insert(id);
+            const int c = conv_of.at(id);
+            if (++turn[c] < kTurns) {
+                // The reply plus a new 16-token user message, the oldest tokens dropped past the cap.
+                prompt[c] = concat(concat(prompt[c], tokens(900000, kOut)), tokens(50000 + 100 * turn[c] + c, 16));
+                if (static_cast<int32_t>(prompt[c].size()) > kPromptCap)
+                    prompt[c].erase(prompt[c].begin(), prompt[c].begin() + (prompt[c].size() - kPromptCap));
+                submit(c);
+            }
+        }
+    }
+    out.seat_steps.assign(next - 1, -1);
+    for (const auto& kv : d.first_step) {
+        out.waits.push_back(kv.second - added_at.at(kv.first));
+        out.seat_steps[kv.first - 1] = kv.second;
+    }
+    out.finished = static_cast<int32_t>(seen_done.size());
+    out.preempted = d.preempted;
+    out.stats = sched.stay_set_stats();
+    return out;
+}
+
+int32_t percentile(std::vector<int32_t> v, double q) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0 : v[std::min(v.size() - 1, static_cast<size_t>(q * double(v.size())))];
+}
+
+// Turns seated before an earlier-arrived turn: pairs (a < b) with seat(a) > seat(b), counted over
+// the turns that were seated.
+int32_t seat_inversions(const std::vector<int32_t>& seat) {
+    int32_t n = 0;
+    for (size_t b = 1; b < seat.size(); ++b) {
+        if (seat[b] < 0) continue;
+        for (size_t a = 0; a < b; ++a)
+            if (seat[a] >= 0 && seat[a] > seat[b]) ++n;
+    }
+    return n;
+}
+
+// Host slots 8 x the pool: the 16 conversations' 3,840 tokens fit the 48 + 384 blocks. seat_order()
+// estimates the demand of the conversations in play (waiting first turns included, scaled to the
+// conversations in play), so it holds on most steps, not all: 1,512 of 1,800 (2026-12-18). It seats turns in arrival order (no inversion), the p99 wait falls, and the
+// turns finished by the horizon stay within 1 %. No row is preempted.
+TEST(StaySet, ClosedLoopArrivalOrderCutsTheTailAtTheSameThroughput) {
+    const ArrivalRun base = run_closed_loop_with_host_tier(false, 8, 1800);
+    const ArrivalRun arr = run_closed_loop_with_host_tier(true, 8, 1800);
+    const int32_t p99_base = percentile(base.waits, 0.99), p99_arr = percentile(arr.waits, 0.99);
+    std::printf("[arrival order] default arm: p99 wait %d steps, %d turns finished, %d inversions; arrival order: "
+                "p99 wait %d steps, %d turns finished, %d inversions, %d steps in force\n",
+                p99_base, base.finished, seat_inversions(base.seat_steps), p99_arr, arr.finished,
+                seat_inversions(arr.seat_steps), arr.steps_in_force);
+    EXPECT_EQ(base.steps_in_force, 0) << "switched off: today's order";
+    EXPECT_GT(seat_inversions(base.seat_steps), 0) << "the default arm reorders turns, or the run shows nothing";
+    EXPECT_GT(arr.steps_in_force, 1800 / 2) << "the demand fits both tiers on most steps";
+    EXPECT_EQ(arr.steps_demand_over, 0);
+    EXPECT_EQ(seat_inversions(arr.seat_steps), 0) << "every turn is seated after the ones that arrived before it";
+    EXPECT_EQ(arr.members_in_force, 0) << "no pin is held in force";
+    EXPECT_LT(p99_arr, p99_base);
+    EXPECT_LE(std::abs(arr.finished - base.finished), base.finished / 100) << "turns finished within 1 %";
+    EXPECT_EQ(arr.preempted, 0);
+    EXPECT_EQ(base.preempted, 0);
+}
+
+// Host slots 1 x the pool: 48 + 48 blocks hold 1,536 tokens and the 16 conversations need up to
+// 3,840. The rule is never in force on a step where KvDemand alone passes pool + host (its own
+// estimate is at least KvDemand's tokens), and out of force the stay set pins again, as today.
+// With the in-play estimate it stays out of force for the whole run here (0 of 1,800 steps).
+TEST(StaySet, ClosedLoopArrivalOrderStopsWhenDemandPassesPoolPlusHost) {
+    const ArrivalRun arr = run_closed_loop_with_host_tier(true, 1, 1800);
+    std::printf("[arrival order] host tier of 1 x the pool: demand over the two tiers on %d of 1800 steps, in force on %d "
+                "(%lld flips), up to %d stay-set members out of force\n",
+                arr.steps_demand_over, arr.steps_in_force, static_cast<long long>(arr.stats.arrival_order_flips),
+                arr.max_members);
+    EXPECT_GT(arr.steps_demand_over, 0) << "the run must pass the capacity";
+    EXPECT_LT(arr.steps_in_force, 1800);
+    EXPECT_EQ(arr.steps_rule_disagreed, 0) << "never in force while the demand passes the two tiers";
+    EXPECT_EQ(arr.members_in_force, 0);
+    EXPECT_GT(arr.max_members, 0) << "out of force the stay set holds members";
+    EXPECT_EQ(arr.preempted, 0);
+}
+
+// Plan §17: with the host tier enabled, spilling, and sized for the
+// conversations in play, waiting turns are seated in arrival order while the
+// fit cap and linger remain active, and transitioning from kStaySet to
+// kArrival releases all LPM holds and spills/unpins all stay-set pins.
+TEST(StaySet, HostTierSeatsWaitingTurnsInArrivalOrder) {
+    // (a) Default on, zero flags: arrival order when host tier has room;
+    // fit cap and linger stay active while stay pins and LPM reorders stay off.
+    {
+        BlockManager bm(16, kBs, 8, true);
+        bm.enable_host_tier(128, 64);
+        SchedulerCore sched(bm, 512, 8, kBs, true);
+        default_admission(sched, true);
+        sched.set_lpm_hold(true);
+        ASSERT_TRUE(sched.kv_host_arrival_order());
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kArrival);
+
+        Driver d(sched);
+        const auto a1 = tokens(100, 96);
+        d.add(1, a1, 1);
+        d.run();
+        ASSERT_TRUE(d.done.count(1));
+        EXPECT_GT(sched.linger_blocks_total(), 0) << "linger stays active under kArrival";
+
+        // Second turn of A would pin under kStaySet; under kArrival it must not.
+        const auto a2 = concat(a1, tokens(2000, 16));
+        d.add(2, a2, 1);
+        d.run();
+        ASSERT_TRUE(d.done.count(2));
+        EXPECT_EQ(sched.stay_set_stats().pinned, 0);
+        EXPECT_EQ(sched.stay_set_stats().pinned_blocks, 0);
+        EXPECT_EQ(sched.num_lpm_holds(), 0);
+        EXPECT_EQ(sched.held_blocks_total(), 0);
+
+        // Expire linger, then run R (need 13 of 16 blocks). Queue W_miss first,
+        // then W_hit (which hits A2's 112-token prefix). Under kArrival, W_miss
+        // keeps its arrival seat ahead of W_hit despite W_hit's cache hit.
+        d.run();
+        d.add(3, tokens(3000, 144), 64);  // R: need 13
+        d.run();
+        ASSERT_TRUE(d.running(3));
+        const int64_t refusals0 = sched.fit_cap_refusals();
+        d.add(4, tokens(4000, 144), 1);    // W_miss: need 10 (13 + 10 > 16)
+        d.add(5, concat(a2, tokens(5000, 16)), 1);  // W_hit: hits 112 tokens, need 9 (10 + 9 > 16)
+        d.run();
+        EXPECT_EQ(sched.get_request(4).status, RequestState::WAITING);
+        EXPECT_EQ(sched.get_request(5).status, RequestState::WAITING);
+        EXPECT_GT(sched.fit_cap_refusals(), refusals0) << "fit_cap stays active under kArrival";
+        EXPECT_EQ(sched.lpm_reorders(), 0);
+        EXPECT_EQ(sched.num_lpm_holds(), 0);
+
+        d.run_until_done({3, 4, 5});
+        EXPECT_LT(d.first_step.at(4), d.first_step.at(5))
+            << "older W_miss must be seated before newer W_hit in arrival order";
+        EXPECT_EQ(d.preempted, 0);
+    }
+
+    // (b) Clean transition from kStaySet to kArrival (Trap 2): releases existing
+    // LPM holds, spills and unpins stay pins, and restores arrival order on
+    // already-queued waiting requests.
+    {
+        BlockManager bm(20, kBs, 8, true);
+        bm.enable_host_tier(128, 64);
+        SchedulerCore sched(bm, 512, 8, kBs, true);
+        default_admission(sched, true);
+        sched.set_lpm_hold(true);
+        sched.set_kv_stay_service_order(false);
+        sched.set_kv_host_arrival_order(false);
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kStaySet);
+
+        Driver d(sched);
+        d.add(9, tokens(9000, 16), 40);  // R: need 4
+        const auto a1 = tokens(100, 128);
+        d.add(1, a1, 2);
+        d.run();
+        d.run();
+        ASSERT_TRUE(d.done.count(1));
+        const auto a2 = concat(a1, tokens(7000, 16));
+        d.add(2, a2, 2);
+        d.run();
+        d.run();
+        ASSERT_TRUE(d.done.count(2));
+        ASSERT_EQ(sched.stay_set_stats().pinned_blocks, 9);
+
+        // Queue M_miss before M_hit; under kStaySet, LPM reorders M_hit ahead
+        // (80 cached >= 144/2, so fair admission keeps its hit lead) and takes
+        // an LPM hold on M_hit's prefix.
+        d.add(3, tokens(5000, 144), 64);  // M_miss: need 13
+        d.add(4, concat(tokens(100, 80), tokens(6000, 64)), 64);  // M_hit: hits 5 blocks, need 13
+        d.run();
+        ASSERT_EQ(sched.get_request(3).status, RequestState::WAITING);
+        ASSERT_EQ(sched.get_request(4).status, RequestState::WAITING);
+        ASSERT_GT(sched.num_lpm_holds(), 0);
+        ASSERT_GT(sched.held_blocks_total(), 0);
+
+        sched.set_kv_host_arrival_order(true);
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kArrival);
+        EXPECT_EQ(sched.stay_set_stats().pinned, 0);
+        EXPECT_EQ(sched.stay_set_stats().pinned_blocks, 0);
+        EXPECT_EQ(sched.num_lpm_holds(), 0);
+        EXPECT_EQ(sched.held_blocks_total(), 0);
+        EXPECT_GT(sched.stay_set_stats().spilled_blocks, 0);
+
+        d.run_until_done({3, 4, 9});
+        EXPECT_LT(d.first_step.at(3), d.first_step.at(4))
+            << "transition to kArrival must restore arrival order for waiting requests";
+        EXPECT_EQ(sched.stay_set_stats().pinned_blocks, 0);
+        EXPECT_EQ(sched.held_blocks_total(), 0);
+        EXPECT_EQ(d.preempted, 0);
+    }
+}
+
+// Plan §17: arrival order is off (kStaySet) when the host tier is disabled, its
+// spill gate is closed, or live demand exceeds pool + host capacity (or window
+// + host plane slots). Recovery uses live demand rather than HostSlotPool::used().
+TEST(StaySet, ArrivalOrderIsOffWhenTheHostTierIsFull) {
+    // (a) Host tier off -> kStaySet.
+    {
+        BlockManager bm(16, kBs, 8, true);
+        SchedulerCore sched(bm, 512, 8, kBs, true);
+        default_admission(sched, true);
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kStaySet);
+    }
+
+    // (b) Spill gate closed -> kStaySet.
+    {
+        BlockManager bm(16, kBs, 8, true);
+        bm.enable_host_tier(128, 64);
+        bm.set_host_spill_open(false);
+        SchedulerCore sched(bm, 512, 8, kBs, true);
+        default_admission(sched, true);
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kStaySet);
+    }
+
+    // (c) Pool (16 blocks = 256 tok) + host (16 blocks = 256 tok) = 512 tok.
+    // 6 conversations x 128 tokens = 768 > 512 -> kStaySet; once those
+    // conversations age out of KvDemand's horizon, HostSlotPool::used() remains
+    // non-zero yet seat_order() recovers to kArrival (Trap 1).
+    {
+        BlockManager bm(16, kBs, 16, true);
+        bm.enable_host_tier(16, 16);
+        SchedulerCore sched(bm, 512, 16, kBs, true);
+        default_admission(sched, true);
+        Driver d(sched);
+
+        std::vector<std::vector<int32_t>> convs(6);
+        uint64_t next_id = 1;
+        for (int c = 0; c < 6; ++c) {
+            convs[c] = tokens(1000 * (c + 1), 128);
+            d.add(next_id++, convs[c], 1);
+        }
+        // Cold start: 6 waiting requests * need 9 blocks * 16 = 864 > 512.
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kStaySet);
+        d.run_until_done({1, 2, 3, 4, 5, 6}, 200);
+
+        // Second and third turns so KvDemand's stats_due() refresh sees all 6
+        // returning conversations (demand_last_.tokens > 512).
+        for (int turn = 0; turn < 2; ++turn) {
+            std::set<uint64_t> batch;
+            for (int c = 0; c < 6; ++c) {
+                convs[c] = concat(convs[c], tokens(50000 + 1000 * turn + 100 * c, 16));
+                batch.insert(next_id);
+                d.add(next_id++, convs[c], 1);
+            }
+            d.run_until_done(batch, 200);
+        }
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kStaySet);
+        EXPECT_GT(bm.host_tier_stats().slots_used, 0u);
+        EXPECT_GT(sched.stay_set_stats().pinned + sched.stay_set_stats().rotations +
+                      sched.stay_set_stats().expired + sched.stay_set_stats().pressure,
+                  0);
+
+        // Advance past KvDemand::kMinHorizon (256 steps) and send 2 turns of 6
+        // small conversations (12 arrivals >= live) so demand_check_() runs and
+        // drops the expired heavy conversations from demand_last_.
+        for (int32_t k = 0; k < 300; ++k) d.run();
+        for (int turn = 0; turn < 2; ++turn) {
+            std::set<uint64_t> batch;
+            for (int c = 0; c < 6; ++c) {
+                const auto p = turn == 0
+                    ? tokens(80000 + 1000 * c, 48)
+                    : concat(tokens(80000 + 1000 * c, 48), tokens(90000 + 100 * c, 16));
+                batch.insert(next_id);
+                d.add(next_id++, p, 1);
+            }
+            d.run_until_done(batch, 50);
+        }
+        ASSERT_GT(bm.host_tier_stats().slots_used, 0u) << "HostSlotPool::used() never shrinks";
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kArrival)
+            << "seat_order() must recover using live demand, not HostSlotPool::used()";
+    }
+
+    // (d) Plane-slot capacity check when planes are enabled.
+    {
+        BlockManager bm(32, kBs, 16, true);
+        bm.enable_window_planes(4, kBs);
+        bm.enable_host_tier(128, 64, /*num_host_planes=*/2);
+        SchedulerCore sched(bm, 512, 16, kBs, true);
+        default_admission(sched, true);
+        for (int c = 0; c < 4; ++c) {
+            const auto t = tokens(1000 * (c + 1), 64);
+            sched.add_request(static_cast<uint64_t>(c + 1), t.data(), static_cast<int32_t>(t.size()), 1);
+        }
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kArrival);
+        for (int c = 4; c < 7; ++c) {
+            const auto t = tokens(1000 * (c + 1), 64);
+            sched.add_request(static_cast<uint64_t>(c + 1), t.data(), static_cast<int32_t>(t.size()), 1);
+        }
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kStaySet)
+            << "7 conversations in play exceed 4 window planes + 2 host plane slots";
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fair admission
 // ---------------------------------------------------------------------------
@@ -1397,6 +1749,7 @@ struct FourConversations {
         : bm(36, kBs, 16, true), sched(bm, 512, 16, kBs, true), d(sched) {
         bm.enable_host_tier(4 * 36, 36);
         default_admission(sched, true);
+        sched.set_kv_host_arrival_order(false);  // pins stay-set service order & pin pass
         sched.set_kv_stay_service_order(service);
         sched.set_kv_stay_pin_pass(pin_pass);
         a1 = tokens(1000, 176);
@@ -1511,6 +1864,7 @@ TEST(StayService, ClosedLoopOfEqualConversationsEndsTogetherInFewerSteps) {
         bm.enable_host_tier(4 * 36, 36);
         SchedulerCore sched(bm, 512, 16, kBs, true);
         default_admission(sched, true);
+        sched.set_kv_host_arrival_order(false);  // pins stay-set service order
         sched.set_kv_stay_service_order(on);
         sched.set_kv_stay_pin_pass(on);
         Driver d(sched);

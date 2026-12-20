@@ -257,3 +257,75 @@ def test_a_uv_download_with_the_wrong_hash_is_deleted_unopened(tmp_path: Path) -
     assert "the uv download's SHA-256 is" in proc.stderr and "it was deleted unopened" in proc.stderr
     tools = tmp_path / "home/.local/share/qix/.qix-tools"
     assert not list(tools.glob("*.tar.gz")) and not (tools / "bin/uv").exists()
+
+
+_COMPILERS = {"gcc", "cc", "clang", "c++", "g++", "clang++", "c89", "c99"}
+# The machine's own package managers and sudo stay off PATH too: only the fakes a test writes may answer.
+_HIDDEN = _COMPILERS | {"apt-get", "dnf", "yum", "zypper", "sudo"}
+
+
+def _no_compiler_path(tmp_path: Path, bin_dir: Path) -> str:
+    """PATH with the fake bin first and every system tool except a C or C++ compiler."""
+    sysbin = tmp_path / "sysbin"
+    sysbin.mkdir()
+    for d in ("/usr/bin", "/bin"):
+        for f in Path(d).iterdir():
+            if f.name in _HIDDEN or f.name.startswith(("gcc-", "x86_64-linux-gnu-gcc")) or (sysbin / f.name).exists():
+                continue
+            if os.access(f, os.X_OK):
+                (sysbin / f.name).symlink_to(f)
+    return f"{bin_dir}:{sysbin}"
+
+
+def _run_path(tmp_path: Path, path: str, *args: str) -> subprocess.CompletedProcess:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    env = {"PATH": path, "HOME": str(home)}
+    return subprocess.run(["sh", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="the non-root layout is under test")
+@pytest.mark.parametrize("manager, line", [
+    ("apt-get", "+ sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++"),
+    ("dnf", "+ sudo dnf install -y gcc-c++"),
+    ("zypper", "+ sudo zypper --non-interactive install gcc-c++"),
+])
+def test_no_c_compiler_installs_gpp_with_the_package_manager(tmp_path: Path, manager: str, line: str) -> None:
+    bin_dir = _fake_bin(tmp_path)
+    for tool in (manager, "sudo"):
+        (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n")
+        (bin_dir / tool).chmod(0o755)
+    path = _no_compiler_path(tmp_path, bin_dir)
+    proc = _run_path(tmp_path, path, "--dry-run", "--version", "0.1.0")
+    assert proc.returncode == 0, proc.stderr
+    assert "no C compiler found; installing" in proc.stdout
+    assert line in proc.stdout
+
+    skipped = _run_path(tmp_path, path, "--dry-run", "--version", "0.1.0", "--no-system-packages")
+    assert skipped.returncode == 0, skipped.stderr
+    assert line not in skipped.stdout
+    assert "no C compiler found. Install one before the first qix-serve" in skipped.stderr
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="the non-root layout is under test")
+def test_a_machine_with_a_compiler_installs_no_system_package(tmp_path: Path) -> None:
+    bin_dir = _fake_bin(tmp_path)
+    for tool in ("apt-get", "sudo", "gcc"):
+        (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n")
+        (bin_dir / tool).chmod(0o755)
+    proc = _run_path(tmp_path, _no_compiler_path(tmp_path, bin_dir), "--dry-run", "--version", "0.1.0")
+    assert proc.returncode == 0, proc.stderr
+    assert "apt-get install" not in proc.stdout
+    assert "no C compiler" not in proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="the non-root layout is under test")
+def test_a_plain_cc_is_not_a_compiler_triton_finds(tmp_path: Path) -> None:
+    # Triton takes CC, else gcc, else clang (runtime/build.py); `cc` alone does not stop the install.
+    bin_dir = _fake_bin(tmp_path)
+    for tool in ("apt-get", "sudo", "cc"):
+        (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n")
+        (bin_dir / tool).chmod(0o755)
+    proc = _run_path(tmp_path, _no_compiler_path(tmp_path, bin_dir), "--dry-run", "--version", "0.1.0")
+    assert proc.returncode == 0, proc.stderr
+    assert "apt-get install -y --no-install-recommends g++" in proc.stdout

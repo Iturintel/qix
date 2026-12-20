@@ -6,6 +6,8 @@
 #
 # What it does, in order (`--help` lists the options, docs/user/install-script.md explains them):
 #   1. checks the machine: Linux, x86_64, an NVIDIA driver that answers `nvidia-smi`;
+#   1b. installs a C compiler (the g++ package, which brings gcc) with apt-get, dnf, yum or zypper when the machine has
+#      none: Triton builds a small launcher with one at first start. --no-system-packages only warns instead;
 #   2. installs a pinned uv into a private folder (the install never touches a system Python);
 #   3. makes a Python 3.12 environment at /opt/qix (root) or ~/.local/share/qix (any other user);
 #   4. installs the iturai-qix package into it, and puts small qix-serve (and qix, qix-doctor when the package has
@@ -60,6 +62,7 @@ defaults() {
   FORCE=0
   DRY_RUN=0
   NO_DOCTOR=0
+  NO_SYSTEM_PACKAGES=0
   UV=""
 }
 
@@ -84,6 +87,8 @@ Options:
   --service         as root: also install /etc/qix/qix.env and the qix.service systemd unit
   --model ID        with --service: the QIX_MODEL written into a new /etc/qix/qix.env
   --no-doctor       do not run qix-doctor at the end
+  --no-system-packages
+                    do not install a C compiler with the system package manager when none is found; only warn
   --force           install even when the OS, CPU or NVIDIA driver check fails
   --dry-run         print every action instead of doing it; changes nothing
   --uninstall       remove what this script installed (keeps caches and /etc/qix/qix.env)
@@ -154,6 +159,7 @@ parse_args() {
       --model=*) MODEL=${1#*=} ;;
       --service) SERVICE=1 ;;
       --no-doctor) NO_DOCTOR=1 ;;
+      --no-system-packages) NO_SYSTEM_PACKAGES=1 ;;
       --force) FORCE=1 ;;
       --dry-run) DRY_RUN=1 ;;
       --uninstall) UNINSTALL=1 ;;
@@ -358,6 +364,84 @@ detect_gpu() {
         refuse "NVIDIA driver $driver is older than $MIN_DRIVER_MAJOR, the oldest that runs CUDA 12 programs. Update the driver."
       fi ;;
   esac
+}
+
+# have_c_compiler: a C compiler Triton can find. Triton's runtime/build.py takes CC, else gcc, else clang; a plain
+# `cc` is not enough.
+have_c_compiler() {
+  if [ -n "${CC:-}" ] && command -v "${CC%% *}" >/dev/null 2>&1; then
+    return 0
+  fi
+  for c in gcc clang; do
+    command -v "$c" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
+# sudo_usable: sudo works without a password, or there is a terminal to ask for one on (`curl | sh` reads the script
+# from stdin, so sudo asks on /dev/tty). It asks once here, so the install commands after it do not ask again. A
+# user without sudo rights gets one failed attempt, then the warning.
+sudo_usable() {
+  if sudo -n true 2>/dev/null; then
+    return 0
+  fi
+  if ! (: </dev/tty) 2>/dev/null; then
+    return 1
+  fi
+  say "installing a C compiler needs root: sudo may ask for your password (--no-system-packages skips this)"
+  # shellcheck disable=SC2024  # the shell opens /dev/tty for sudo's prompt; no root redirect is meant
+  sudo -v </dev/tty
+}
+
+# ensure_c_compiler: Triton compiles a small C launcher at the first start, so a machine with no C compiler fails
+# there. Install the g++ package (it brings gcc; FlashInfer needs g++ for any kernel it compiles) with the system
+# package manager, as root or through sudo. Under --no-system-packages, or with no package manager or no sudo, warn
+# with the command instead.
+ensure_c_compiler() {
+  if have_c_compiler; then
+    return 0
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    pm=apt-get; pkg=g++
+  elif command -v dnf >/dev/null 2>&1; then
+    pm=dnf; pkg=gcc-c++
+  elif command -v yum >/dev/null 2>&1; then
+    pm=yum; pkg=gcc-c++
+  elif command -v zypper >/dev/null 2>&1; then
+    pm=zypper; pkg=gcc-c++
+  else
+    warn "no C compiler found, and no apt-get, dnf, yum or zypper to install one. Install gcc and g++ before the" \
+      "first qix-serve: Triton builds a small launcher with them at first start"
+    return 0
+  fi
+  if [ "$NO_SYSTEM_PACKAGES" = 1 ]; then
+    sudo="none"
+  elif [ "$IS_ROOT" = 1 ]; then
+    sudo=""
+  elif command -v sudo >/dev/null 2>&1 && { [ "$DRY_RUN" = 1 ] || sudo_usable; }; then
+    sudo="sudo"
+  else
+    sudo="none"
+  fi
+  if [ "$sudo" = none ]; then
+    warn "no C compiler found. Install one before the first qix-serve (Triton builds a small launcher with it):" \
+      "sudo $pm install -y $pkg"
+    return 0
+  fi
+  say "no C compiler found; installing $pkg with $pm${sudo:+ through sudo} (--no-system-packages skips this)"
+  case "$pm" in
+    apt-get)
+      # A fresh image or container often has no package lists yet: update once when the first try fails.
+      if ! run $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg"; then
+        run $sudo apt-get update && run $sudo env DEBIAN_FRONTEND=noninteractive \
+          apt-get install -y --no-install-recommends "$pkg" || pm_failed=1
+      fi ;;
+    zypper) run $sudo zypper --non-interactive install "$pkg" || pm_failed=1 ;;
+    *) run $sudo "$pm" install -y "$pkg" || pm_failed=1 ;;
+  esac
+  if [ "${pm_failed:-0}" = 1 ]; then
+    warn "could not install $pkg with $pm. Install a C compiler before the first qix-serve: sudo $pm install -y $pkg"
+  fi
 }
 
 # fetch URL FILE: download with curl or wget.
@@ -875,6 +959,7 @@ main() {
     SERVICE_PROGRAM="$STATE/qix-service"
   fi
   record prefix owned
+  ensure_c_compiler
   ensure_uv
   make_env
   install_package

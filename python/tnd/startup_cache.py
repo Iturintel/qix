@@ -393,9 +393,28 @@ def environment_facts(device=None) -> dict:
                        versions.get("flashinfer-jit-cache")],
         "deep_gemm": _deep_gemm_facts(),
         "package": package_version(),
+        # An eager price holds the host's launch cost, so the CPU quota and the number of
+        # servers sharing it are part of what a price was measured on (`_measure_watched`).
+        "cpu": _cpu_facts(),
     }
     _FACTS[idx] = facts
     return facts
+
+
+def _cpu_facts() -> dict:
+    """The CPU quota in CPUs (None: no quota) and the TND servers sharing it."""
+    from tnd import cpu_quota
+    try:
+        quota = cpu_quota.cpu_quota()
+    except Exception:  # noqa: BLE001 -- an unreadable cgroup is "no quota"
+        quota = None
+    return {"quota": None if quota is None else round(float(quota), 2),
+            "server_procs": cpu_quota.node_server_procs()}
+
+
+def _fixed_cpu_quota() -> bool:
+    """True when a cgroup CPU quota limits this process (a seam for tests)."""
+    return _cpu_facts()["quota"] is not None
 
 
 def canonical(obj: Any) -> Any:
@@ -568,13 +587,26 @@ def entry_lock(path: str, name: str, timeout_s: Optional[float] = None):
 def _measure_watched(name: str, measure: Callable[[], Any], describe: str = "") -> tuple:
     """``(value, watch, clean)``: ``measure()`` under `tnd.gpu_timing.watch`, run again (up to
     `MEASURE_TRIES` times) while a GPU timing in it was not proven GPU-bound or the CPU quota
-    throttled the process. ``clean`` False: the last value, never written."""
+    throttled the process. A try whose timings are all GPU-bound and whose only fault is a
+    fixed cgroup CPU quota is kept and written under a key that holds that quota. ``clean`` False:
+    the last value, never written."""
     from tnd import gpu_timing
     tag = f" [{describe}]" if describe else ""
     for attempt in range(1, MEASURE_TRIES + 1):
         with gpu_timing.watch() as w:
             value = measure()
         if w.clean:
+            return value, w, True
+        if w.host_bound == 0 and w.throttled and _fixed_cpu_quota():
+            # Every GPU timing is proven GPU-bound; only a fixed cgroup CPU quota throttled
+            # (23.04 of 192 CPUs, every try throttled, 3 walks of
+            # 107.9 + 115.3 + 151.4 s, then nothing written). A second try meets the same
+            # quota, and a throttled eager timing is what this node pays. The key carries the
+            # quota and the server count (`environment_facts`), so the entry is reused only
+            # under the same quota. Keep it; the entry carries the throttled periods.
+            logger.info("startup cache: %s%s: measurement %d kept: %s; the CPU quota is a "
+                        "property of this node, so it is not measured again", name, tag,
+                        attempt, w.why())
             return value, w, True
         logger.warning("startup cache: %s%s: measurement %d of %d is not kept: %s; %s", name, tag,
                        attempt, MEASURE_TRIES, w.why(),

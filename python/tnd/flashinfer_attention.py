@@ -1215,13 +1215,16 @@ class FlashInferPrefillRunner:
         for passing the full paged length.
 
         Must be called once per step OUTSIDE any captured CUDA graph region. In graph mode
-        (gpt-oss's sink runners, the verify and prefill graph banks) it only copies into the
-        persistent buffers the captured run reads, and it does no host<->device sync.
+        (gpt-oss's sink runners, the verify and prefill graph banks) FlashInfer's plan() copies the
+        qo/kv indptr, indices and last-page arrays into the persistent buffers the captured run
+        reads. Without host lengths, those arrays are the device buffers themselves and plan()
+        reads three of them back to the host (`.to("cpu")`), which blocks until the stream drains.
 
-        ``seq_lens_cpu`` + ``qo_indptr_cpu`` (eager mode): the same lengths on the host. With
-        them, plan() gets host qo_indptr / indptr / last_page_len and device indices gathered at a
-        host-known size, so the step does not block on the stream (four blocking reads without:
-        the masked select and FlashInfer's three `.to("cpu")` copies). Give both or neither.
+        ``seq_lens_cpu`` + ``qo_indptr_cpu``: the same lengths on the host. With them, plan() gets
+        host qo_indptr / indptr / last_page_len and device indices gathered at a host-known size,
+        so the step does not block on the stream (four blocking reads without: the masked select
+        and FlashInfer's three `.to("cpu")` copies). In graph mode the host arrays are padded to
+        the static buffers' length (`_prepare_graph_from_host`). Give both or neither.
         """
         if (seq_lens_cpu is None) != (qo_indptr_cpu is None):
             raise ValueError(
@@ -1247,7 +1250,10 @@ class FlashInferPrefillRunner:
 
         _t0 = time.perf_counter_ns() if _PLAN_PROF else 0
 
-        if seq_lens_cpu is not None and not self.enable_cuda_graph:
+        if seq_lens_cpu is not None:
+            if self.enable_cuda_graph:
+                return self._prepare_graph_from_host(
+                    block_table, seq_lens_cpu, qo_indptr_cpu, actual_n, _plan_kw, _t0)
             return self._prepare_eager_from_host(
                 block_table, seq_lens_cpu, qo_indptr_cpu, actual_n, _plan_kw, _t0)
 
@@ -1405,6 +1411,89 @@ class FlashInferPrefillRunner:
         if _PLAN_PROF:
             _plan_prof_record(t0, _t_csr, _t_buf, time.perf_counter_ns(),
                               actual_n, int(self._eager_indices.shape[0]))
+        self._plan_valid = True
+        if not self._backend_logged:
+            _log_resolved_backend(self, "paged-prefill")
+        return actual_n
+
+    def _prepare_graph_from_host(self, block_table: torch.Tensor, seq_lens_cpu, qo_indptr_cpu,
+                                 actual_n: int, plan_kw: dict, t0: int) -> int:
+        """Graph-mode plan() from host qo_indptr / indptr / last_page_len (see `prepare`).
+
+        Why. The graph wrapper's plan() runs ``.to("cpu")`` on its qo_indptr, kv indptr and
+        last_page_len arguments (`prefill.py`, the start of `plan`). On the device buffers this
+        runner used to pass, each is a blocking device-to-host copy, so the host waited for the
+        previous replay to finish before it could plan the next one: three blocking reads per
+        replay. On a host tensor `.to("cpu")` returns the tensor itself.
+
+        What plan() does with host inputs in graph mode: it copies all four arrays into the
+        wrapper's own device buffers (`_qo_indptr_buf`, `_indptr_buf`, `_indices_buf`,
+        `_last_page_len_buf`, the ones the captured kernel reads), so every static address stays
+        the same. The indptr and last_page_len copies are non-blocking from pinned memory
+        (`_host_tensor`). The indices stay a device tensor: they are gathered on the device, at
+        the host-known size, into `_indices_buf` here, and plan() copies that buffer onto itself.
+
+        The arrays have the values the device path gave plan(): the qo and kv indptr repeat their
+        last offset up to ``max_num_seqs + 1`` entries and last_page_len is 0 past the real rows,
+        so a padded row owns no query tokens and no blocks.
+        """
+        import numpy as np
+
+        n_max = self.max_num_seqs
+        if actual_n > n_max:
+            raise ValueError(
+                f"FlashInferPrefillRunner.prepare: actual_n={actual_n} exceeds "
+                f"max_num_seqs={n_max}")
+        indptr_np, last_np = host_paged_csr(seq_lens_cpu, self.page_size)
+        qo_np = np.asarray(qo_indptr_cpu, dtype=np.int32).reshape(-1)
+        if indptr_np.shape[0] != actual_n + 1 or qo_np.shape[0] != actual_n + 1:
+            raise ValueError(
+                f"FlashInferPrefillRunner.prepare: host lengths describe "
+                f"{indptr_np.shape[0] - 1} / {qo_np.shape[0] - 1} rows, the device block table "
+                f"has {actual_n}")
+        total = int(indptr_np[-1])
+        if total > self._indices_buf.shape[0]:
+            raise ValueError(
+                f"FlashInferPrefillRunner.prepare: verify indices {total} exceeds buffer "
+                f"{self._indices_buf.shape[0]}")
+        qo_pad = np.full(n_max + 1, qo_np[-1], dtype=np.int32)
+        qo_pad[: actual_n + 1] = qo_np
+        kv_pad = np.full(n_max + 1, total, dtype=np.int32)
+        kv_pad[: actual_n + 1] = indptr_np
+        last_pad = np.zeros(n_max, dtype=np.int32)
+        last_pad[:actual_n] = last_np
+        _t_csr = time.perf_counter_ns() if _PLAN_PROF else 0
+        # Latch every tensor until the async copies and kernels have read it.
+        self._eager_qo_indptr = _host_tensor(qo_pad)
+        self._eager_indptr = _host_tensor(kv_pad)
+        self._eager_last_page_len = _host_tensor(last_pad)
+        # The gather takes the real rows' indptr: its length is block_table's row count.
+        indices = gather_csr_indices(
+            block_table,
+            self._eager_indptr[: actual_n + 1].to(block_table.device, non_blocking=True),
+            total)
+        self._indices_buf[:total].copy_(indices)
+        _t_buf = time.perf_counter_ns() if _PLAN_PROF else 0
+        # plan() stays OUTSIDE the captured region. disable_split_kv=True for deterministic
+        # tiling within the graph.
+        with _rf("tnd::fi_prefill_plan"):
+            self._wrapper.plan(
+                self._eager_qo_indptr,
+                self._eager_indptr,
+                self._indices_buf,
+                self._eager_last_page_len,
+                self.num_qo_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.page_size,
+                causal=True,
+                q_data_type=self.dtype,
+                kv_data_type=self._kv_dtype,
+                disable_split_kv=True,
+                **plan_kw,
+            )
+        if _PLAN_PROF:
+            _plan_prof_record(t0, _t_csr, _t_buf, time.perf_counter_ns(), actual_n, total)
         self._plan_valid = True
         if not self._backend_logged:
             _log_resolved_backend(self, "paged-prefill")

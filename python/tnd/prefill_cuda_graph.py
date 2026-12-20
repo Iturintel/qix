@@ -1,44 +1,50 @@
-"""L1-C Phase A — prefill CUDA-graph runner.
+"""The prompt CUDA graph: the prompt half of a mixed step as one graph replay (plan W2.5).
 
-Captures the **single-row prefill forward + greedy argmax** as a CUDA graph
-bucketed by sequence length. Replay collapses the prefill CPU enqueue from
-~3-5 ms (Python iteration through 28 transformer layers) to one
-``cudaGraphLaunch`` call (~10 μs), restoring genuine overlap with the decode
-graph replay on the main stream for L1-C dual-stream operation.
+`PrefillCUDAGraphRunner` captures the forward of the prompt rows plus a greedy argmax, one graph
+per **token bucket** (the total prompt tokens of the step, rounded up). A replay costs one
+``cudaGraphLaunch`` instead of the host launching every kernel of every layer: run
+(1x H200, Qwen3.6-35B-A3B) logged 131.8 ms of host launch per mixed step against
+167.4 ms of GPU time, with all 24,992 mixed steps eager.
 
-See ``docs/plans/2026-06-21_l1c_prefill_cuda_graph.md`` for the design.
+**Row layout.** Every graph has ``max_rows + 1`` rows:
 
-This runner is OPT-IN — instantiated only by ``GenerationModelRunner.__init__``
-when ``TND_OVERLAP_MODE=1`` AND CUDA graphs are enabled AND the model has a
-``FlashInferPrefillRunner`` attached. Construction failures log + return None;
-``_forward_overlap`` falls back to the existing eager side-stream prefill in
-that case (functional parity with the MVP).
+- the real rows of the step, first (up to ``max_rows``);
+- zero-length filler rows, so the row count is the same at every replay;
+- one pad row last, which owns the bucket's unused tokens (token 0, position 0,
+  ``slot_mapping`` -1: no KV write). Its KV context is its own length, on pages that all name
+  block 0, so its attention reads valid memory. Its outputs are never read.
 
-Phase 1 scope (this file):
-    * Single-row prefill (``num_prefills=1``).
-    * Greedy argmax (matches the decode runner's ``_forward_and_sample``
-      greedy path; sampling cohort captures are a follow-on).
-    * Standard (non-MLA) attention. ``_forward_overlap`` already gates L1-C
-      off when MLA is active.
+A real row may start past position 0: a later chunk of a long prompt, or a prompt after a
+prefix-cache hit. Each row's context length is a replay input (``seq_lens``), and FlashInfer's
+plan runs before each replay with the replay's host lengths (`FlashInferPrefillRunner.
+_prepare_graph_from_host`), so no tensor shape depends on it.
 
-Out of scope (future phases):
-    * Multi-row prefill graphs (bucket by total prefill tokens) — rare in
-      the current scheduler.
-    * Sampling cohort variants — mirror ``_capture_sampling`` from the
-      decode runner.
-    * MLA prefill capture.
+**Inputs.** One static int64 device block holds every input (`_StaticInputs`). Each replay packs
+it on the host in one of two pinned copies, used in turn, and uploads it with one non-blocking
+copy. A model that keeps per-request state reads the row layout from ``model.prompt_graph_rows``
+(set around the warm-up and capture forwards) and saves the state of rows that continue one
+before each replay (``model.before_prompt_graph``, Qwen3.5/3.6).
+
+**Auto-configuration.** The token buckets are a ladder from the step's prompt-token budget
+(`prompt_graph_buckets`); the row count comes from the engine's prompt-row cap, else
+`PROMPT_GRAPH_ROWS`. The FlashInfer workspace is priced from the rows, the context and the top
+bucket (`tnd.config._fi_workspace_bytes`). The graph pool is captured during the memory probe,
+so the probe measures it before the KV pool is sized.
+
+Not graphed: fp8 KV (the k/v scales are baked at capture), models that plan their own attention
+(the runner is built only with a FlashInfer prefill template).
 """
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 import torch.nn as nn
 
-from tnd import _cuda_ops as _cops
-from tnd.cuda_graph import _cuda_graph_buffers_available, _rope_cache_len
+from tnd.cuda_graph import _rope_cache_len
 from tnd.graph_pool import warmup_stream
 from tnd.kv_cache import PagedKVCache
 
@@ -49,18 +55,42 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# Default seq_len buckets. The smallest bucket should exceed
-# _FLASHINFER_MIN_SEQ_LEN (384) so FlashInfer paged-prefill is chosen during
-# capture; the largest matches typical 2k context. Workloads with prefills
-# below the smallest bucket are routed to eager (caller's fallback).
-_DEFAULT_BUCKETS: tuple[int, ...] = (128, 256, 512, 1024, 2048)
+#: Real prompt rows one prompt graph takes when the engine sets no prompt-row cap
+#: (``max_prefill_seqs`` 0). UNMEASURED: the eager reason ``rows_past_bucket`` counts the mixed
+#: steps that carried more rows (plan W2.5).
+PROMPT_GRAPH_ROWS = 4
+#: Each token bucket is this fraction of the next larger one. UNMEASURED (plan W2.5): a smaller
+#: ratio captures fewer graphs, a larger one pads fewer tokens.
+PROMPT_GRAPH_RATIO = 0.75
+#: The smallest bucket is the top bucket divided by this. UNMEASURED (plan W2.5).
+PROMPT_GRAPH_FLOOR_DIV = 16
+#: Buckets below the top are multiples of this: the delta-rule chunk of the Qwen3.5/3.6 linear
+#: layers (`tnd.models.qwen3_x_moe.DELTA_CHUNK`), so a bucket never ends in a short chunk.
+PROMPT_GRAPH_ALIGN = 64
 
-# The FI prefill workspace size — large enough for the largest bucket. The
-# top-level prefill runner is allocated with the same sizing under
-# TND_OVERLAP_MODE=1 (see model_runner_base.py); we share it across all
-# per-bucket runners since only one bucket replays per step (single-row
-# dispatch) — no concurrent workspace contention.
-_FI_PREFILL_WORKSPACE_MB = 512  # ample for in=2048 single-row prefill
+
+def prompt_graph_buckets(top: int, cap: int) -> tuple[int, ...]:
+    """The token buckets of the prompt graph: ``top`` (the most prompt tokens one step carries,
+    `ModelRunnerBase._probe_rows`), then each bucket `PROMPT_GRAPH_RATIO` of the next, rounded
+    up to `PROMPT_GRAPH_ALIGN`, down to ``top / PROMPT_GRAPH_FLOOR_DIV``. ``cap`` is the most
+    tokens one row's page table can cover; no bucket exceeds it (the pad row needs a page per
+    ``page_size`` tokens). 8,192 gives 11 buckets: 512, 640, 832, 1,152, 1,472, 1,984, 2,624,
+    3,456, 4,608, 6,144, 8,192."""
+    top = min(int(top), int(cap))
+    if top <= 0:
+        return ()
+    align = PROMPT_GRAPH_ALIGN
+
+    def up(x: float) -> int:
+        return min(top, max(align, int(math.ceil(x / align)) * align))
+
+    floor = up(top / PROMPT_GRAPH_FLOOR_DIV)
+    out = {top, floor}
+    b = top * PROMPT_GRAPH_RATIO
+    while b > floor:
+        out.add(up(b))
+        b *= PROMPT_GRAPH_RATIO
+    return tuple(sorted(out))
 
 
 def _sticky_fault(e: BaseException) -> str:
@@ -72,15 +102,67 @@ def _sticky_fault(e: BaseException) -> str:
     return "" if fault in ("", "out of memory") else fault
 
 
+class _StaticInputs:
+    """Every input of the prompt graph in one int64 block, ``[tokens | positions | slots |
+    block table | seq_lens | query_start_loc | sample rows]``, sized for the top bucket. The
+    device block is what the captured graph reads; ``views`` slices it. Two pinned host copies
+    are packed in turn, so the host never writes a copy the previous upload may still read."""
+
+    def __init__(self, top: int, rows: int, max_blocks: int, device):
+        self.top, self.rows, self.max_blocks = int(top), int(rows), int(max_blocks)
+        g = self.rows + 1
+        self.sizes = (self.top, self.top, self.top, g * self.max_blocks, g, g + 1, self.rows)
+        n = sum(self.sizes)
+        self.device_block = torch.zeros(n, dtype=torch.int64, device=device)
+        pin = torch.device(device).type == "cuda"
+        self.host = [torch.zeros(n, dtype=torch.int64, pin_memory=pin) for _ in range(2)]
+        # The upload that last read each host copy. Packing a copy waits for its event: on the
+        # async step loop the host can run two steps ahead of the device.
+        self._read = [torch.cuda.Event() if pin else None for _ in range(2)]
+        self._turn = 0
+        self.views = self._split(self.device_block)
+
+    def _split(self, block: torch.Tensor):
+        tok, pos, slot, bt, sl, qsl, sample = block.split(self.sizes)
+        return tok, pos, slot, bt.view(self.rows + 1, self.max_blocks), sl, qsl, sample
+
+    def pack(self, bucket: int, token_ids, positions, slot_mapping, block_table, seq_lens,
+             query_start_loc, page_size: int) -> tuple[np.ndarray, np.ndarray]:
+        """Pack one step's real rows (host arrays) into the next pinned copy and upload it.
+        Returns the graph's host ``(seq_lens, qo_indptr)`` for FlashInfer's plan."""
+        turn = self._turn
+        self._turn ^= 1
+        host = self.host[turn]
+        if self._read[turn] is not None:
+            self._read[turn].synchronize()
+        tok, pos, slot, bt, sl, qsl, sample = (v.numpy() for v in self._split(host))
+        qsl_r = np.asarray(query_start_loc, dtype=np.int64).reshape(-1)
+        n, real = qsl_r.shape[0] - 1, int(qsl_r[-1])
+        tok[:real], pos[:real], slot[:real] = token_ids[:real], positions[:real], \
+            slot_mapping[:real]
+        tok[real:bucket], pos[real:bucket], slot[real:bucket] = 0, 0, -1
+        g = self.rows + 1
+        pad = bucket - real
+        bt[:] = 0
+        width = min(self.max_blocks, np.asarray(block_table).shape[1])
+        bt[:n, :width] = np.asarray(block_table)[:n, :width]
+        sl[:] = 0
+        sl[:n] = np.asarray(seq_lens, dtype=np.int64)[:n]
+        sl[g - 1] = pad                       # the pad row attends to its own pages (block 0)
+        qsl[:n + 1] = qsl_r
+        qsl[n + 1:] = real
+        qsl[g] = bucket
+        sample[:] = 0
+        sample[:n] = qsl_r[1:] - 1
+        self.device_block.copy_(host, non_blocking=True)
+        if self._read[turn] is not None:
+            self._read[turn].record()
+        qo = qsl[:g + 1].astype(np.int32)
+        return sl.astype(np.int32), qo
+
+
 class PrefillCUDAGraphRunner:
-    """Per-bucket prefill CUDA-graph runner for L1-C dual-stream operation.
-
-    See module docstring + design doc for context.
-    """
-
-    # -----------------------------------------------------------------
-    # Construction
-    # -----------------------------------------------------------------
+    """The prompt CUDA graph, one graph per token bucket (module docstring)."""
 
     def __init__(
         self,
@@ -89,110 +171,75 @@ class PrefillCUDAGraphRunner:
         max_blocks_per_seq: int,
         vocab_size: int,
         device: str = "cuda",
-        seq_len_buckets: tuple[int, ...] = _DEFAULT_BUCKETS,
+        top_tokens: int = 0,
+        max_rows: int = PROMPT_GRAPH_ROWS,
         flashinfer_prefill_template: "FlashInferPrefillRunner | None" = None,
         eos_token_ids: int | list[int] | None = None,
         graph_pool: int | None = None,
+        token_buckets: tuple[int, ...] | None = None,
     ):
-        if not _cuda_graph_buffers_available():
-            raise RuntimeError(
-                "torch.classes.tnd_paged.CUDAGraphBuffers not found — cannot "
-                "build the prefill CUDA-graph runner (the same C++ static-buffer "
-                "class the decode runner uses)."
-            )
         if flashinfer_prefill_template is None:
             raise RuntimeError(
                 "PrefillCUDAGraphRunner requires a FlashInfer prefill template "
                 "(``kv_cache._flashinfer_prefill_runner``). The standard "
                 "paged-prefill path is the only one currently graphed."
             )
-
         if getattr(flashinfer_prefill_template, "_kv_dtype", None) is torch.float8_e4m3fn:
             raise RuntimeError(
                 "PrefillCUDAGraphRunner: fp8 KV is not graphed. run() bakes the scalar "
                 "k/v scales at capture and nothing recaptures on update_scales "
                 "(GenerationModelRunner skips this runner under fp8 KV)."
             )
+        if int(max_rows) < 1:
+            raise ValueError(f"PrefillCUDAGraphRunner: max_rows must be >= 1, got {max_rows}")
 
         self.model = model
         self.kv_cache = kv_cache
         self.max_blocks_per_seq = max_blocks_per_seq
         self.vocab_size = vocab_size
         self.device = device
+        self.max_rows = int(max_rows)
+        self.page_size = int(kv_cache.block_size)
 
-        # Filter + sort buckets; max bucket caps at max_blocks_per_seq*block_size
-        # so positions don't exceed the captured page table coverage.
+        # A bucket never exceeds one row's page table: the pad row may own every token.
         cap = max_blocks_per_seq * kv_cache.block_size
-        bset = sorted({b for b in seq_len_buckets if b <= cap})
+        ladder = token_buckets if token_buckets is not None else prompt_graph_buckets(
+            int(top_tokens) or cap, cap)
+        bset = sorted({int(b) for b in ladder if 0 < int(b) <= cap})
         if not bset:
             raise RuntimeError(
-                f"No prefill buckets <= per-seq cap {cap}; seq_len_buckets="
-                f"{seq_len_buckets!r}, max_blocks_per_seq={max_blocks_per_seq}, "
-                f"block_size={kv_cache.block_size}."
-            )
+                f"No prompt graph buckets <= per-row cap {cap}; buckets={ladder!r}, "
+                f"top_tokens={top_tokens}, max_blocks_per_seq={max_blocks_per_seq}, "
+                f"block_size={kv_cache.block_size}.")
         self._all_buckets = tuple(bset)
-        # Buckets that capture successfully — populated by capture_all().
+        # Buckets that capture successfully, ascending — populated by capture_all().
         self._buckets: list[int] = []
 
-        # RoPE position seed clamp (Phase 0 fix; see CUDAGraphRunner).
         self._rope_cache_len = _rope_cache_len(model)
 
-        # Per-bucket FI prefill runners share ONE workspace (single-row,
-        # single bucket per step → no concurrent use).
-        from tnd.flashinfer_attention import FlashInferPrefillRunner
-        t = flashinfer_prefill_template
-        ws_bytes = _FI_PREFILL_WORKSPACE_MB * 1024 * 1024
+        # One FlashInfer workspace for every bucket's wrapper: one bucket replays per step.
+        # Priced like the engine's own prompt workspace: by rows x pages and by the top bucket's
+        # query tokens (`_fi_workspace_bytes`).
+        from tnd.config import _fi_workspace_bytes
         self._fi_shared_workspace = torch.zeros(
-            ws_bytes, dtype=torch.uint8, device=device,
-        )
-        self._fi_prefill_template = t
+            _fi_workspace_bytes(self.max_rows + 1, max_blocks_per_seq, self._all_buckets[-1]),
+            dtype=torch.uint8, device=device)
+        self._fi_prefill_template = flashinfer_prefill_template
         self._fi_prefill_runners: dict[int, "FlashInferPrefillRunner"] = {}
 
-        # Buffers: reuse the C++ CUDAGraphBuffers class (already sized for
-        # max_batch_size + max_blocks_per_seq). We only use rows [:max_bucket]
-        # of the per-token arrays; row [0:1] of the block_table.
-        # max_batch_size for these buffers == max bucket (we only need one
-        # row's worth of tokens up to max_bucket).
-        max_bucket = self._all_buckets[-1]
-        self._buffers = _cops.make_graph_buffers(
-            max_bucket,  # max_batch_size dim — we use as "max prefill tokens"
-            max_blocks_per_seq,
-            kv_cache.block_size,
-            vocab_size,
-        )
+        self._inputs = _StaticInputs(self._all_buckets[-1], self.max_rows, max_blocks_per_seq,
+                                     device)
 
-        # int32 views from the C++ buffers (stable across replays).
-        self._i32_token_ids = self._buffers.token_ids()
-        self._i32_positions = self._buffers.positions()
-        self._i32_slot_mapping = self._buffers.slot_mapping()
-        self._i32_block_table = self._buffers.block_table()
-        self._i32_seq_lens = self._buffers.seq_lens()
-        self._i32_query_start_loc = self._buffers.query_start_loc()
-        self._i32_sample_indices = self._buffers.sample_indices()
+        # Static outputs, one entry per real row. Filler rows sample token 0's logits; their
+        # entries are never read.
+        self._static_next_tokens = torch.zeros(self.max_rows, dtype=torch.int32, device=device)
+        self._static_finished_i32 = torch.zeros(self.max_rows, dtype=torch.int32, device=device)
+        # The real rows' logits, [max_rows, vocab], written by the captured forward. A request
+        # that samples (top_k/top_p/temperature) reads them after the replay and draws its token
+        # outside the graph. Allocated by the first warm-up forward, before any capture, so the
+        # buffer never lives in the graph pool.
+        self._static_last_logits: torch.Tensor | None = None
 
-        # int64 mirrors (model.embed wants int64). For prefill, num_tokens=bucket,
-        # but per-row arrays (block_table, seq_lens, sample_indices) are length 1.
-        self._long_token_ids = torch.zeros(max_bucket, dtype=torch.long, device=device)
-        self._long_positions = torch.zeros(max_bucket, dtype=torch.long, device=device)
-        self._long_slot_mapping = torch.zeros(max_bucket, dtype=torch.long, device=device)
-        self._long_block_table = torch.zeros(
-            1, max_blocks_per_seq, dtype=torch.long, device=device,
-        )
-        self._long_seq_lens = torch.zeros(1, dtype=torch.long, device=device)
-        self._long_query_start_loc = torch.zeros(2, dtype=torch.long, device=device)
-
-        # Static outputs (length 1 — single sampled token + finished flag).
-        self._static_next_tokens = torch.zeros(1, dtype=torch.int32, device=device)
-        self._static_finished_i32 = torch.zeros(1, dtype=torch.int32, device=device)
-        # Dynamic sample index — written by run() before each replay so the
-        # captured graph samples from the row's REAL last query position
-        # (``seq_len - 1``), not the bucket's last padded slot. Without this,
-        # the graph would only be useful when seq_len == bucket exactly,
-        # which almost never happens in practice. ``index_select`` over a
-        # static-address index buffer is CUDA-graph capturable.
-        self._sample_pos = torch.zeros(1, dtype=torch.long, device=device)
-
-        # EOS constant.
         if eos_token_ids is None:
             eos_list: list[int] = []
         elif isinstance(eos_token_ids, int):
@@ -204,9 +251,6 @@ class PrefillCUDAGraphRunner:
         )
         self._has_eos = len(eos_list) > 0
 
-        # Graph memory pool. Share with the decode runner's pool when given
-        # (lets the two pre-capture-warmed pools share their allocations).
-        # When None we allocate a new pool — same effect, just more memory.
         self._pool = (
             graph_pool if graph_pool is not None
             else torch.cuda.graph_pool_handle()
@@ -229,7 +273,7 @@ class PrefillCUDAGraphRunner:
         from tnd.flashinfer_attention import FlashInferPrefillRunner
         t = self._fi_prefill_template
         runner = FlashInferPrefillRunner(
-            max_num_seqs=1,  # single-row prefill
+            max_num_seqs=self.max_rows + 1,
             max_blocks_per_seq=self.max_blocks_per_seq,
             page_size=t.page_size,
             num_qo_heads=t.num_qo_heads,
@@ -244,134 +288,73 @@ class PrefillCUDAGraphRunner:
         self._fi_prefill_runners[bucket] = runner
         return runner
 
-    def _cast_i32_to_i64(self, bucket: int) -> None:
-        """Copy int32 GPU buffers into int64 mirrors (pre-graph, eager).
-
-        ``bucket`` here = number of prefill query tokens (the row's seq_len).
-        ``block_table``/``seq_lens``/``query_start_loc`` are per-row, fixed.
-        """
-        self._long_token_ids[:bucket].copy_(self._i32_token_ids[:bucket])
-        self._long_positions[:bucket].copy_(self._i32_positions[:bucket])
-        self._long_slot_mapping[:bucket].copy_(self._i32_slot_mapping[:bucket])
-        self._long_block_table[:1].copy_(self._i32_block_table[:1])
-        self._long_seq_lens[:1].copy_(self._i32_seq_lens[:1])
-        self._long_query_start_loc[:2].copy_(self._i32_query_start_loc[:2])
+    def _views(self, bucket: int):
+        tok, pos, slot, bt, sl, qsl, sample = self._inputs.views
+        return tok[:bucket], pos[:bucket], slot[:bucket], bt, sl, qsl, sample
 
     @torch.inference_mode()
     def _forward_and_sample(self, bucket: int) -> None:
-        """Captured body: full-row forward + greedy argmax on the row's REAL
-        last query position (``seq_len - 1``), read from the dynamic
-        ``self._sample_pos`` static-address buffer. Writes ``_static_next_tokens[0]``
-        and ``_static_finished_i32[0]``.
-
-        Layout (capture time):
-          * num_tokens = bucket (the captured row's full padded length)
-          * num_decodes = 0, num_prefills = 1
-          * sample position = self._sample_pos[0] (long, written by run() at
-            replay time so the graph adapts to any seq_len <= bucket).
-        """
-        token_ids = self._long_token_ids[:bucket]
-        positions = self._long_positions[:bucket]
-        slot_mapping = self._long_slot_mapping[:bucket]
-        block_table = self._long_block_table[:1]
-        seq_lens = self._long_seq_lens[:1]
-        query_start_loc = self._long_query_start_loc[:2]
+        """Captured body: the forward of every row of the bucket, then the greedy argmax at each
+        real row's last token (``sample`` rows of the static block, written per replay).
+        Writes ``_static_next_tokens``, ``_static_finished_i32`` and ``_static_last_logits``."""
+        tok, pos, slot, bt, sl, qsl, sample = self._views(bucket)
         _, hidden_states = self.model(
-            token_ids=token_ids,
-            positions=positions,
+            token_ids=tok,
+            positions=pos,
             kv_cache=self.kv_cache,
-            slot_mapping=slot_mapping,
-            block_table=block_table,
-            seq_lens=seq_lens,
-            query_start_loc=query_start_loc,
+            slot_mapping=slot,
+            block_table=bt,
+            seq_lens=sl,
+            query_start_loc=qsl,
             num_decodes=0,
-            num_prefills=1,
+            num_prefills=self.max_rows + 1,
             max_seq_len=bucket,
             skip_lm_head=True,
         )
-
-        # Sample from the row's REAL last query position — index_select with
-        # a static-address index buffer IS graph-capturable, so replay can
-        # adjust the sampled position to ``seq_len - 1`` without recapture.
-        # Without this, the graph would bake in ``logits[bucket - 1]`` which
-        # is a PADDED position for any seq_len < bucket (wrong token).
-        last_hidden_state = hidden_states.index_select(0, self._sample_pos)
-        # compute_logits, never lm_head directly: under TP the head is this
-        # rank's vocab column shard, so the all-gather (and the pad-column
-        # trim) live in compute_logits. Calling the module here would sample
-        # from [1, V/N] and produce a wrong token id on every rank.
-        last_logits = self.model.compute_logits(last_hidden_state)
-        next_tokens = last_logits.argmax(dim=-1).to(torch.int32)  # [1] int32
-
+        # compute_logits, never lm_head directly: under TP the head is this rank's vocab column
+        # shard, so the all-gather (and the pad-column trim) live in compute_logits.
+        last_logits = self.model.compute_logits(hidden_states.index_select(0, sample))
+        next_tokens = last_logits.argmax(dim=-1).to(torch.int32)
+        if self._static_last_logits is None:
+            self._static_last_logits = torch.empty_like(last_logits)
+        self._static_last_logits.copy_(last_logits)
         if self._has_eos:
-            finished = (
-                next_tokens.unsqueeze(1) == self._eos_ids_const.unsqueeze(0)
-            ).any(dim=1)
+            finished = (next_tokens.unsqueeze(1) == self._eos_ids_const.unsqueeze(0)).any(dim=1)
         else:
-            finished = torch.zeros(1, dtype=torch.bool, device=self.device)
+            finished = torch.zeros_like(next_tokens, dtype=torch.bool)
+        self._static_next_tokens.copy_(next_tokens)
+        self._static_finished_i32.copy_(finished.to(torch.int32))
 
-        self._static_next_tokens[:1].copy_(next_tokens)
-        self._static_finished_i32[:1].copy_(finished.to(torch.int32))
+    def _plan(self, runner, seq_lens_cpu: np.ndarray, qo_indptr_cpu: np.ndarray) -> None:
+        """FlashInfer's plan for this replay, from host lengths (no device read)."""
+        _, _, _, bt, sl, qsl, _ = self._inputs.views
+        runner.prepare(bt.to(torch.int32), sl.to(torch.int32), qsl.to(torch.int32),
+                       seq_lens_cpu=seq_lens_cpu, qo_indptr_cpu=qo_indptr_cpu)
 
     @torch.inference_mode()
     def _capture_bucket(self, bucket: int) -> None:
-        """Warmup + capture a CUDA graph for this seq_len bucket."""
-        logger.info("Capturing prefill CUDA graph for seq_len=%d", bucket)
-
-        # Build the per-bucket FI prefill runner BEFORE seeding (its
-        # workspace is shared; .prepare() runs the wrapper's plan() to
-        # configure the CSR for this seq_len).
+        """Warm up and capture the graph of one bucket. The seed puts every token in the pad
+        row: the real rows and filler rows are empty, every ``slot_mapping`` is -1 (no KV
+        write) and every page names block 0."""
+        logger.info("Capturing prompt CUDA graph for %d tokens, %d rows", bucket,
+                    self.max_rows + 1)
         runner = self._build_fi_prefill_runner(bucket)
+        sl_h, qo_h = self._inputs.pack(
+            bucket, np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0, np.int64),
+            np.zeros((0, self.max_blocks_per_seq), np.int64), np.zeros(0, np.int64),
+            np.zeros(1, np.int64), self.page_size)
+        _, pos, _, _, _, _, _ = self._views(bucket)
+        # Pad positions: a ramp clamped below the RoPE cache, so every rotary index is valid.
+        seed = bucket - 1
+        if self._rope_cache_len is not None:
+            seed = min(seed, self._rope_cache_len - 1)
+        pos.copy_(torch.arange(bucket, device=self.device, dtype=torch.long).clamp(max=max(seed, 0)))
+        self._plan(runner, sl_h, qo_h)
 
-        token_ids = self._long_token_ids[:bucket]
-        positions = self._long_positions[:bucket]
-        slot_mapping = self._long_slot_mapping[:bucket]
-        block_table = self._long_block_table[:1]
-        seq_lens = self._long_seq_lens[:1]
-        query_start_loc = self._long_query_start_loc[:2]
-
-        # Capture seed: positions [0..bucket-1] clamped against RoPE cache.
-        # seq_lens = [bucket] (this row's full context for plan() sizing).
-        # block_table fills with 0 (block 0 = valid placeholder during capture).
-        # slot_mapping = -1 → reshape_and_cache is a no-op during capture
-        # (the slot<0 guard prevents block-0 KV corruption — the v36 fix).
-        with torch.no_grad():
-            seed_pos = bucket - 1
-            if self._rope_cache_len is not None:
-                seed_pos = min(seed_pos, self._rope_cache_len - 1)
-            seed_pos = max(seed_pos, 0)
-
-            token_ids.fill_(1)
-            # Use a ramp for positions (0..bucket-1 clamped) so RoPE indexes
-            # validly across all positions in the bucket.
-            positions.copy_(
-                torch.arange(bucket, device=self.device, dtype=torch.long)
-                .clamp(max=seed_pos)
-            )
-            slot_mapping.fill_(-1)
-            block_table.fill_(0)
-            seq_lens.fill_(bucket)
-            query_start_loc.copy_(
-                torch.tensor([0, bucket], device=self.device, dtype=torch.long)
-            )
-
-        # qo_indptr: single-row prefill of `bucket` query tokens → [0, bucket].
-        # The captured graph is locked to this shape; runtime replay also passes
-        # [0, bucket] so the wrapper's CSR matches the captured kernel's plan.
-        # Real-row queries [seq_len:bucket] are padded (slot_mapping=-1, no-op
-        # KV write); the model still computes their logits but we never sample
-        # from them (``self._sample_pos`` points at ``seq_len - 1``).
-        bt_i32 = block_table.to(torch.int32)
-        sl_i32 = seq_lens.to(torch.int32)
-        qo_indptr = torch.tensor(
-            [0, bucket], dtype=torch.int32, device=self.device,
-        )
-        runner.prepare(bt_i32, sl_i32, qo_indptr)
-
-        # Swap kv_cache._flashinfer_prefill_runner → bucket runner so the
-        # model's attention layer routes through it during capture.
         original_runner = getattr(self.kv_cache, "_flashinfer_prefill_runner", None)
         self.kv_cache._flashinfer_prefill_runner = runner
+        had_flag = hasattr(self.model, "prompt_graph_rows")
+        self.model.prompt_graph_rows = True
         try:
             stream = warmup_stream(self.device)
             stream.wait_stream(torch.cuda.current_stream(device=self.device))
@@ -384,11 +367,14 @@ class PrefillCUDAGraphRunner:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=self._pool):
                 self._forward_and_sample(bucket)
-
             self._graphs[bucket] = graph
         finally:
             self.kv_cache._flashinfer_prefill_runner = original_runner
             runner._plan_valid = False
+            if had_flag:
+                self.model.prompt_graph_rows = False
+            else:
+                del self.model.prompt_graph_rows
 
     # -----------------------------------------------------------------
     # Public API
@@ -396,7 +382,7 @@ class PrefillCUDAGraphRunner:
 
     def capture_all(self, barrier=None) -> None:
         """Pre-capture all buckets. Failures are logged + skipped (graceful
-        degradation — fallback to eager prefill for that seq_len).
+        degradation — fallback to eager prefill for that bucket).
 
         ``barrier(bucket)`` mirrors ``CUDAGraphRunner.capture_all``: under TP it
         is the host all-ranks barrier, called after each bucket so no rank races
@@ -410,7 +396,7 @@ class PrefillCUDAGraphRunner:
                 self._buckets.append(bucket)
                 if barrier is not None:
                     barrier(bucket)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001 -- a bucket that fails falls back to eager
                 import traceback
                 traceback.print_exc()
                 fault = _sticky_fault(e)
@@ -419,15 +405,13 @@ class PrefillCUDAGraphRunner:
                     # every later launch fails with it. Falling back to eager here moved the
                     # failure to an unrelated step (`price_mixed_routes`).
                     raise RuntimeError(
-                        f"PrefillCUDAGraphRunner: capture of seq_len={bucket} hit a CUDA "
+                        f"PrefillCUDAGraphRunner: capture of {bucket} tokens hit a CUDA "
                         f"device fault ({fault}); the CUDA context is unusable, so the start "
                         f"stops here: {e}") from e
                 logger.warning(
-                    "Prefill graph capture failed for seq_len=%d (%s); "
-                    "this bucket will fall back to eager prefill on the "
-                    "side stream.", bucket, e,
+                    "Prompt graph capture failed for %d tokens (%s); "
+                    "prompts of this size run eager.", bucket, e,
                 )
-        # Sort ascending for `_pick_bucket` linear search.
         self._buckets.sort()
         if not self._buckets:
             raise RuntimeError(
@@ -437,8 +421,7 @@ class PrefillCUDAGraphRunner:
 
     def footprint(self) -> tuple[int, int]:
         """(reserved, allocated) bytes this runner holds on the GPU: its private graph pool's
-        segments and its shared FlashInfer workspace. The C++ graph buffers are not in the
-        caching allocator and are not counted (tens of MiB). `GenerationModelRunner.
+        segments, its shared FlashInfer workspace and its static input block. `GenerationModelRunner.
         _measure_memory` keeps the probe's runner alive past the probe and counts
         this back into what the probe measured."""
         pool = tuple(self._pool) if isinstance(self._pool, (tuple, list)) else self._pool
@@ -449,123 +432,65 @@ class PrefillCUDAGraphRunner:
                 continue
             reserved += int(seg.get("total_size", 0))
             allocated += int(seg.get("allocated_size", 0))
-        ws = int(self._fi_shared_workspace.numel() * self._fi_shared_workspace.element_size())
-        return reserved + ws, allocated + ws
+        own = sum(int(t.numel() * t.element_size())
+                  for t in (self._fi_shared_workspace, self._inputs.device_block))
+        return reserved + own, allocated + own
 
-    def _pick_bucket(self, seq_len: int) -> int | None:
-        """Smallest captured bucket >= seq_len. None if seq_len exceeds max."""
+    def _pick_bucket(self, tokens: int) -> int | None:
+        """Smallest captured bucket >= tokens. None if tokens exceed the largest."""
         for b in self._buckets:
-            if b >= seq_len:
+            if b >= tokens:
                 return b
+        return None
+
+    def refusal(self, num_rows: int, tokens: int) -> str | None:
+        """Why a replay cannot take ``num_rows`` prompt rows of ``tokens`` tokens in all, or
+        None when it can. The mixed step's gate prints it as the eager reason."""
+        if num_rows < 1:
+            return "no_prefill_row"
+        if num_rows > self.max_rows:
+            return "rows_past_bucket"
+        if tokens <= 0:
+            return "empty_row"
+        if self._pick_bucket(tokens) is None:
+            return "past_bucket"
         return None
 
     @torch.inference_mode()
     def run(
         self,
-        token_ids_cpu: np.ndarray,        # [seq_len] int32
-        positions_cpu: np.ndarray,        # [seq_len] int32
-        slot_mapping_cpu: np.ndarray,     # [seq_len] int32
-        block_table_cpu: np.ndarray,      # [1, max_blocks_per_seq] int32
-        seq_len: int,
+        token_ids_cpu: np.ndarray,        # [tokens] the real rows' query tokens
+        positions_cpu: np.ndarray,        # [tokens]
+        slot_mapping_cpu: np.ndarray,     # [tokens]
+        block_table_cpu: np.ndarray,      # [rows, max_blocks_per_seq]
+        seq_lens_cpu: np.ndarray,         # [rows] each row's context length after this step
+        query_start_loc_cpu: np.ndarray,  # [rows + 1] row bounds in the tokens, from 0
         ignore_eos: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Replay the appropriate bucket's captured graph.
+        return_logits: bool = False,
+    ) -> tuple | None:
+        """Replay the graph of the smallest bucket that holds the rows' tokens.
 
-        Returns ``(next_tok GPU int32[1], finished GPU bool[1])`` or ``None``
-        when the captured graph cannot serve the request and the caller must
-        fall back to eager prefill on the side stream. ``None`` is returned if
-        either:
-          * ``seq_len`` exceeds the largest captured bucket, or
-          * the request carries a cached prefix (``len(token_ids) != seq_len``).
-            The graph is hardwired for a FRESH full prefill — it copies
-            ``token_ids[:seq_len]`` into a ``seq_len``-sized buffer and aligns
-            FlashInfer for ``query_tokens == context_len``. A cached-prefix row
-            feeds only the uncached query suffix (``len(token_ids) < seq_len``),
-            so replaying the graph would copy a short source into a long dest
-            (RuntimeError) and mis-align attention. The caller's gate already
-            screens these out; this is a defensive backstop.
-        """
-        bucket = self._pick_bucket(seq_len)
-        if bucket is None:
+        Returns ``(next_tokens GPU int32[rows], finished GPU bool[rows])`` (plus the rows'
+        logits ``[rows, vocab]`` under ``return_logits``), or ``None`` when no captured graph
+        can take the rows (`refusal`): the caller runs them eager."""
+        qsl = np.asarray(query_start_loc_cpu, dtype=np.int64).reshape(-1)
+        n, tokens = int(qsl.shape[0]) - 1, int(qsl[-1]) if qsl.shape[0] else 0
+        if self.refusal(n, tokens) is not None:
             return None
-        # Defensive: the captured graph assumes a fresh full prefill where the
-        # query buffer spans the whole context. A cached-prefix row supplies
-        # only the query suffix — bail to eager rather than copy-overflow.
-        if int(np.asarray(token_ids_cpu).shape[0]) != seq_len:
+        if int(np.asarray(token_ids_cpu).shape[0]) != tokens or int(qsl[0]) != 0:
             return None
-
-        # Populate the static int32 buffers from the caller's CPU arrays.
-        # The actual row is `seq_len` long; bucket >= seq_len. We pad the
-        # tail [seq_len:bucket] of token_ids/positions/slot_mapping with
-        # safe no-op values:
-        #   * token_ids: 0 (any valid token — model.embed will run but its
-        #     output won't be sampled since we read logits[seq_len-1], not
-        #     logits[bucket-1]).
-        #   * positions: 0 (anything in [0, rope_cache_len) is fine).
-        #   * slot_mapping: -1 (reshape_and_cache no-op via the slot<0 guard).
-        # block_table / seq_lens are per-row (length 1) — used as-is.
-        i32_tok = self._i32_token_ids
-        i32_pos = self._i32_positions
-        i32_slot = self._i32_slot_mapping
-        i32_bt = self._i32_block_table
-        i32_sl = self._i32_seq_lens
-        i32_qsl = self._i32_query_start_loc
-
-        # Stage from numpy → GPU int32 (non-blocking on the current stream).
-        # Slices of length `seq_len`; tail padded.
-        src_tok = torch.from_numpy(np.ascontiguousarray(token_ids_cpu[:seq_len]))
-        src_pos = torch.from_numpy(np.ascontiguousarray(positions_cpu[:seq_len]))
-        src_slot = torch.from_numpy(np.ascontiguousarray(slot_mapping_cpu[:seq_len]))
-        src_bt = torch.from_numpy(np.ascontiguousarray(block_table_cpu[:1]))
-        i32_tok[:seq_len].copy_(src_tok.to(self.device, dtype=torch.int32, non_blocking=True))
-        i32_pos[:seq_len].copy_(src_pos.to(self.device, dtype=torch.int32, non_blocking=True))
-        i32_slot[:seq_len].copy_(src_slot.to(self.device, dtype=torch.int32, non_blocking=True))
-        i32_bt[:1].copy_(src_bt.to(self.device, dtype=torch.int32, non_blocking=True))
-        # Pad tail of per-token arrays to keep captured kernels happy.
-        if seq_len < bucket:
-            i32_tok[seq_len:bucket].fill_(0)
-            i32_pos[seq_len:bucket].fill_(0)
-            i32_slot[seq_len:bucket].fill_(-1)  # slot<0 guard → no-op KV write
-        # seq_lens[0] = bucket (NOT seq_len): Because FlashInfer prefill uses
-        # causal end-alignment, we must pass the bucket size to plan/prepare so
-        # query row i aligns to i + 1. Real queries [0:seq_len] only attend
-        # to the first seq_len slots (which are the real ones written to KV cache);
-        # padded queries attend past it but are never sampled. Setting this to
-        # seq_len shifts the alignment to seq_len - bucket + i + 1, which misses
-        # the tail or goes negative.
-        i32_sl[:1].fill_(bucket)
-        # query_start_loc = [0, bucket] (captured graph reads this fixed range;
-        # the model computes over the full bucket of queries).
-        i32_qsl[0] = 0
-        i32_qsl[1] = bucket
-
-        # Cast to int64 mirrors (the model's embed wants long).
-        self._cast_i32_to_i64(bucket)
-
-        # DYNAMIC SAMPLE INDEX: point at the row's last REAL query position
-        # (``seq_len - 1``). Written to a static-address tensor that the
-        # captured graph's ``index_select`` reads at replay time. This is
-        # what lets ONE captured graph per bucket serve ANY seq_len <= bucket.
-        self._sample_pos.fill_(seq_len - 1)
-
-        # Re-prepare the FI prefill runner with the real (block_table, seq_lens)
-        # for this step. The wrapper's CSR is rewritten into its persistent
-        # buffers; the captured kernel reads from those buffers at the same
-        # addresses (so attention sees the row's real context, not the
-        # bucket's padded length).
+        bucket = self._pick_bucket(tokens)
+        sl_h, qo_h = self._inputs.pack(
+            bucket, np.asarray(token_ids_cpu), np.asarray(positions_cpu),
+            np.asarray(slot_mapping_cpu), np.asarray(block_table_cpu), np.asarray(seq_lens_cpu),
+            qsl, self.page_size)
+        hook = getattr(self.model, "before_prompt_graph", None)
+        if hook is not None:
+            _, pos, slot, bt, _, _, _ = self._inputs.views
+            hook(pos[:tokens], slot[:tokens], bt[:n],
+                 (qsl, np.asarray(positions_cpu, dtype=np.int64)[:tokens]))
         runner = self._fi_prefill_runners[bucket]
-        bt_i32 = self._i32_block_table[:1]
-        sl_i32 = self._i32_seq_lens[:1]
-        # qo_indptr=[0, bucket] (NOT seq_len): the captured graph was traced
-        # with this query-count, and the wrapper's plan() needs the same shape
-        # at replay. Padded queries [seq_len:bucket] compute logits but are
-        # not sampled (``_sample_pos`` targets ``seq_len - 1``). Attention
-        # over the row's REAL KV context is controlled by seq_lens=[seq_len].
-        qo_indptr = torch.tensor(
-            [0, bucket], dtype=torch.int32, device=self.device,
-        )
-        runner.prepare(bt_i32, sl_i32, qo_indptr)
-        # Swap the kv_cache runner pointer for the duration of replay.
+        self._plan(runner, sl_h, qo_h)
         original_runner = getattr(self.kv_cache, "_flashinfer_prefill_runner", None)
         self.kv_cache._flashinfer_prefill_runner = runner
         try:
@@ -576,10 +501,8 @@ class PrefillCUDAGraphRunner:
 
         if ignore_eos:
             self._static_finished_i32.zero_()
-
-        # Return views into the static outputs (caller must copy / consume
-        # before the next replay overwrites them).
-        return (
-            self._static_next_tokens[:1].clone(),
-            self._static_finished_i32[:1].to(torch.bool),
-        )
+        # Clones: the next replay rewrites the static outputs.
+        out = (self._static_next_tokens[:n].clone(), self._static_finished_i32[:n].to(torch.bool))
+        if return_logits:
+            return out + (self._static_last_logits[:n].clone(),)
+        return out

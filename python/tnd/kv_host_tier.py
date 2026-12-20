@@ -8,6 +8,11 @@ Terms:
   *block axis* is the dimension the block id indexes (2 there).
 - **Index space**: the ids one list of copies uses. KV blocks are one space.
   DeepSeek-V4 window planes are a second space with their own ids on both sides.
+  Qwen3.5/3.6 state checkpoint planes (the conv window and recurrent state of the
+  linear layers, `StateCheckpointPlanes`) are the same second space. They carry a
+  **tag** per plane, the token count it was saved at (`_Space.tag`): the tier
+  writes it into the host slot when it spills the plane and puts it back when it
+  restores one, so a restored plane reads as saved at that position.
 - **Host slot**: one block's worth of every pool tensor of a space, in pinned host
   memory. `KVHostTier` keeps, per pool tensor, a host tensor
   `[host_slots, *block_shape]`.
@@ -122,7 +127,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Iterable
 
 import numpy as np
 import torch
@@ -441,7 +446,8 @@ def resolve_host_tier_bytes(gib: float | None, *, mem_total: int, mem_available:
                             auto_cap: int | None = None, share: int = 1) -> int:
     """Host bytes for the tier. ``gib`` None = auto: MemAvailable minus
     `host_reserve_bytes(MemTotal)`, never below 0, and never above ``auto_cap``
-    when one is given (`build_host_tier` passes `AUTO_POOL_MULTIPLE` GPU pools).
+    when one is given (`build_host_tier` passes `AUTO_POOL_MULTIPLE` GPU pools, or
+    the sessions' overflow past the GPU pool when that is larger).
     A given ``gib`` is used as is, but never past MemAvailable minus the reserve:
     pinning more would leave the process to the OOM killer. ``mem_total`` and
     ``mem_available`` come from `host_memory`, which honours the cgroup limit.
@@ -560,6 +566,47 @@ def plane_slots_per_blocks(host_bytes: int, per_plane: int, per_block: int) -> i
     return slots // PLANE_EVERY
 
 
+def host_state_plane_slots(session_tokens: int, block_size: int, gpu_blocks: int,
+                           host_bytes: int, per_plane: int, per_block: int) -> tuple[int, int, int]:
+    """``(slots, wanted, bound)``: host plane slots for Qwen3.5/3.6 state checkpoints.
+
+    A session the host keeps is its prompt's blocks and one plane: the state at
+    the end of the prompt, which is where the next turn resumes. A session of
+    ``session_tokens`` tokens takes ``ceil(session_tokens / block_size)`` blocks.
+    The tier holds at most `AUTO_POOL_MULTIPLE` GPU pools of blocks, so
+    ``wanted = AUTO_POOL_MULTIPLE x gpu_blocks // blocks a session`` planes: one per
+    session those blocks hold. A plane with no blocks behind it restores
+    nothing, and a block chain with no plane resumes nothing.
+
+    ``bound = host_bytes // (per_plane + blocks a session x per_block)`` is the
+    number of whole sessions the host room holds. ``slots = max(1, min(wanted,
+    bound))``. The block slots get the rest of ``host_bytes``.
+
+    Both caps are UNMEASURED: the factor `AUTO_POOL_MULTIPLE` bounds the pinned
+    RAM and is not a measured optimum, and the room is MemAvailable minus
+    `host_reserve_bytes` (max(16 GiB, 20 % of RAM)), also unmeasured. The session
+    length comes from the caller (the model names the run it measured it on).
+    1x H200 (plan W5.4): 8 pools hold 18.1 M tokens, a session is 21,654 tokens, so
+    ``wanted`` = 834 planes (50 GiB) beside 345 GiB of blocks."""
+    sess_blocks = session_blocks(session_tokens, block_size)
+    wanted = wanted_state_planes(session_tokens, block_size, gpu_blocks)
+    bound = host_slots_for(int(host_bytes), int(per_plane) + sess_blocks * int(per_block))
+    return max(1, min(wanted, bound)), wanted, bound
+
+
+def session_blocks(session_tokens: int, block_size: int) -> int:
+    """Blocks of one session of ``session_tokens`` tokens (at least 1)."""
+    return -(-max(1, int(session_tokens)) // max(1, int(block_size)))
+
+
+def wanted_state_planes(session_tokens: int, block_size: int, gpu_blocks: int) -> int:
+    """Host plane slots the tier wants for state checkpoints, before the host room bounds
+    them (`host_state_plane_slots`): one per session that `AUTO_POOL_MULTIPLE` GPU pools
+    of blocks hold. At least 1."""
+    return max(1, (AUTO_POOL_MULTIPLE * max(0, int(gpu_blocks)))
+               // session_blocks(session_tokens, block_size))
+
+
 def stage_rows(bytes_per_slot: dict[str, int], pool_bytes: int,
                override: dict[str, int] | None = None) -> dict[str, int]:
     """Staging rows (`_Space.cap`) per index space. The budget is
@@ -596,19 +643,22 @@ def copy_runs(slots: np.ndarray) -> list[tuple[int, int, int]]:
     return [(int(a), int(slots[a]), int(b - a)) for a, b in zip(starts, ends)]
 
 
-# --- debug bounds check (CPU only) ---------------------------------------------
+# --- bounds check (host arrays only, no GPU read) -------------------------------
 
 def copy_check_on(env=None) -> bool:
-    """``TND_KV_HOST_CHECK=1``: every copy chunk is bounds-checked on the host
-    before it is launched (`check_copy_indices`). An A/B override for a fault
-    hunt, off by default: the check walks each chunk's ids once per chunk."""
+    """``TND_KV_HOST_CHECK=1``: the deep check of every copy chunk
+    (`KVHostTier._check_chunk`). Every chunk is always bounds-checked on the host
+    before it is launched: lengths, block ids against each pool tensor, host
+    slots against the slot count and the registered slots. The override adds two
+    checks for a fault hunt: no id written twice in one chunk (a sort of the
+    ids) and, on a growable pool, no block past the blocks that have memory."""
     env = os.environ if env is None else env
     return str(env.get("TND_KV_HOST_CHECK", "") or "").strip().lower() in ("1", "true", "on")
 
 
 def check_copy_indices(space: str, what: str, blocks, slots, *, pool, host_slots: int,
                        mapped_blocks: int | None = None, pinned_slots: int | None = None,
-                       cap: int | None = None) -> None:
+                       cap: int | None = None, unique: bool = True) -> None:
     """Raise `IndexError` when one chunk of a copy list would read or write
     outside its tensors. Nothing is launched before it, so the error names the
     id instead of the device faulting later in an unrelated kernel.
@@ -618,8 +668,9 @@ def check_copy_indices(space: str, what: str, blocks, slots, *, pool, host_slots
     pool tensor of the space. The bounds:
 
     - the two lists have one length, at most ``cap`` (the staging rows);
-    - no id twice in ``slots`` of a spill or ``blocks`` of a restore (two
-      writes of one row in one kernel: the winner is not defined);
+    - with ``unique``, no id twice in ``slots`` of a spill or ``blocks`` of a
+      restore (two writes of one row in one kernel: the winner is not defined).
+      It sorts the ids; every other bound is one min and one max;
     - every block id is in ``[0, shape[axis] // unit)`` of every pool tensor.
       Pool tensors of one space can differ in length (a DeepSeek-V4 plane ring
       has ``planes + stages + 1`` rows, its window arena ``planes x block_size
@@ -647,12 +698,13 @@ def check_copy_indices(space: str, what: str, blocks, slots, *, pool, host_slots
         return
     if cap is not None and n > int(cap):
         raise IndexError(f"{head}: a chunk of {n} rows is past the {int(cap)} staging rows")
-    written, wname = (slots, "host slot") if what == "spill" else (blocks, "block")
-    uniq, counts = np.unique(written, return_counts=True)
-    if uniq.shape[0] != n:
-        dup = int(uniq[counts > 1][0])
-        raise IndexError(f"{head}: {wname} {dup} is written {int(counts[counts > 1][0])} times "
-                         f"in one chunk")
+    if unique:
+        written, wname = (slots, "host slot") if what == "spill" else (blocks, "block")
+        uniq, counts = np.unique(written, return_counts=True)
+        if uniq.shape[0] != n:
+            dup = int(uniq[counts > 1][0])
+            raise IndexError(f"{head}: {wname} {dup} is written {int(counts[counts > 1][0])} "
+                             f"times in one chunk")
     lo, hi = int(blocks.min()), int(blocks.max())
     for name, shape, axis, unit in pool:
         unit = max(1, int(unit))
@@ -709,18 +761,33 @@ class PoolTensor:
     """One GPU pool tensor. ``get`` returns the live tensor each step (a pool that
     is reallocated by `PagedKVCache.resize` is read again). ``axis``: the block
     axis. ``unit``: entries per block along that axis (1 for every pool here;
-    the V4 window arena has ``block_size``)."""
+    the V4/V4.1 window arenas have ``block_size``)."""
     name: str
     get: Callable[[], torch.Tensor]
     axis: int
     unit: int = 1
 
+    def copy_dtype(self) -> torch.dtype:
+        """Dtype used for host/staging buffers and indexed block copies.
+
+        1-byte floating-point dtypes (``float8_e4m3fn``, ``float8_e5m2``, ...) map
+        to ``torch.uint8`` because PyTorch CPU lacks ``index_select`` /
+        ``index_copy_`` kernels for float8 while raw byte copies are bit-exact on
+        both CPU and CUDA. ``bool``, ``int8``, and ``uint8`` stay unchanged."""
+        dt = self.get().dtype
+        if dt.is_floating_point and dt.itemsize == 1:
+            return torch.uint8
+        return dt
+
     def blocks_view(self) -> torch.Tensor:
         """The pool as ``[blocks, *block_shape]``, a view (strided when the block
-        axis is not the first)."""
+        axis is not the first). 1-byte float8 tensors are viewed as ``uint8``
+        (zero-copy) so CPU and CUDA ``index_select`` / ``index_copy_`` both work."""
         t = self.get()
+        if t.dtype.is_floating_point and t.element_size() == 1:
+            t = t.view(torch.uint8)
         if self.unit != 1:
-            # The V4 window arenas end in one bin row past the last whole block;
+            # The V4/V4.1 window arenas end in one bin row past the last whole block;
             # it belongs to no block and is never copied.
             n = t.shape[self.axis] // self.unit
             t = t.narrow(self.axis, 0, n * self.unit)
@@ -738,6 +805,102 @@ class PoolTensor:
         for d in self.block_shape():
             n *= d
         return n * t.element_size()
+
+
+@dataclass(frozen=True)
+class WindowPlanePolicy:
+    """Sizing metadata for sliding-window planes (DeepSeek-V4, DeepSeek-V4.1).
+
+    ``gpu_planes``: live GPU plane count when distinct from the first plane
+    tensor's row count (None reads ``spaces["planes"][0].blocks_view().shape[0]``).
+    ``tail_blocks``: optional override for tail planes per conversation (None
+    defers to the caller or ``plane_tail_blocks()``)."""
+    gpu_planes: int | None = None
+    tail_blocks: int | None = None
+
+
+@dataclass(frozen=True)
+class StateCheckpointPolicy:
+    """Sizing and tag metadata for recurrent/linear state checkpoint planes.
+
+    ``tags``: live 1-D int64 numpy array of token counts per GPU plane, copied
+    into host slots on spill and restored on restore.
+    ``session_tokens``: nominal session length used to size one host plane slot
+    per session the host block slots hold.
+    ``session_why``: human-readable provenance for ``session_tokens``."""
+    tags: np.ndarray
+    session_tokens: int
+    session_why: str = ""
+
+
+@dataclass(frozen=True)
+class HostTierSpec:
+    """Declarative host-RAM tier contract declared by a KV cache or model.
+
+    Each cache or model returns one ``HostTierSpec`` from ``host_tier_spec``,
+    replacing the hardcoded cache-class whitelist in ``pool_tensors_for``.
+
+    ``family``: cache family tag (``"dense"``, ``"mla"``, ``"v4"``, ``"v41"``).
+    ``spaces``: ``{"blocks": [...], "planes": [...], "requests": [...]}``. Only
+      spaces in ``COPIED_SPACES`` (``"blocks"``, ``"planes"``) are copied.
+    ``logical_gpu_blocks``: logical blocks owned by ``BlockManager`` (excluding
+      spare / trash blocks). None falls back to ``spaces["blocks"][0]`` rows.
+    ``mapped_blocks``: optional ``() -> int`` returning live mapped blocks in a
+      growable ``KvSpace`` pool.
+    ``plane_policy``: ``WindowPlanePolicy`` or ``StateCheckpointPolicy`` when
+      ``"planes"`` is present, else ``None``.
+    ``unpriced_marks``: tensor names carrying host-tier coverage metadata not
+      priced in ``CacheSpec`` (e.g., DeepSeek-V4's ``_indexer_keyed`` marks).
+    ``refill_tokens``: suffix tokens re-prefilled after a prefix hit to refill
+      an uncopied ephemeral ring (e.g., gpt-oss window ring; 0 otherwise)."""
+    family: str
+    spaces: dict[str, list[PoolTensor]]
+    logical_gpu_blocks: int | None = None
+    mapped_blocks: Callable[[], int] | None = None
+    plane_policy: WindowPlanePolicy | StateCheckpointPolicy | None = None
+    unpriced_marks: frozenset[str] = field(default_factory=frozenset)
+    refill_tokens: int = 0
+
+    def __post_init__(self) -> None:
+        if "blocks" not in self.spaces or not self.spaces["blocks"]:
+            raise ValueError(f"HostTierSpec({self.family!r}): non-empty 'blocks' space required")
+        has_planes = bool(self.spaces.get("planes"))
+        if isinstance(self.plane_policy, StateCheckpointPolicy) and not has_planes:
+            raise ValueError(
+                f"HostTierSpec({self.family!r}): StateCheckpointPolicy requires a non-empty "
+                "'planes' space"
+            )
+        if self.logical_gpu_blocks is not None and int(self.logical_gpu_blocks) <= 0:
+            raise ValueError(
+                f"HostTierSpec({self.family!r}): logical_gpu_blocks must be > 0, "
+                f"got {self.logical_gpu_blocks}"
+            )
+        if int(self.refill_tokens) < 0:
+            raise ValueError(
+                f"HostTierSpec({self.family!r}): refill_tokens must be >= 0, "
+                f"got {self.refill_tokens}"
+            )
+        if not isinstance(self.unpriced_marks, frozenset):
+            object.__setattr__(self, "unpriced_marks", frozenset(self.unpriced_marks))
+
+    def copied_spaces(self) -> dict[str, list[PoolTensor]]:
+        return copied_spaces(self.spaces)
+
+    def gpu_blocks(self) -> int:
+        if self.logical_gpu_blocks is not None:
+            return int(self.logical_gpu_blocks)
+        return int(self.spaces["blocks"][0].blocks_view().shape[0])
+
+    def bytes_per_block(self) -> int:
+        return sum(t.block_bytes() for t in self.spaces["blocks"])
+
+    def bytes_per_plane(self) -> int:
+        return sum(t.block_bytes() for t in self.spaces.get("planes", ()))
+
+    def tags(self) -> dict[str, np.ndarray]:
+        if isinstance(self.plane_policy, StateCheckpointPolicy):
+            return {"planes": self.plane_policy.tags}
+        return {}
 
 
 _CUDART = None
@@ -1756,6 +1919,12 @@ class LazyPinnedHost:
         self._bufs = []
 
 
+def _pinned_ring_bytes(nbytes: int, gpu) -> torch.Tensor:
+    """``nbytes`` of page-locked host memory for an index ring, from the pinned allocator
+    (whole pages, nothing else on them). On a fake GPU (CPU tests) the bytes are pageable."""
+    return torch.empty(int(nbytes), dtype=torch.uint8, pin_memory=gpu is torch.cuda)
+
+
 def _pinned_empty(shape, dtype, pin: bool = True):
     """``(tensor, backing)``: a host tensor registered with cudaHostRegister (see
     the module docstring). ``pin=False`` leaves it pageable (the microbenchmark's
@@ -1812,6 +1981,13 @@ class _Space:
     in_stage_lock: threading.Lock = field(default_factory=threading.Lock)
     async_idx_gpu: torch.Tensor | None = None
     async_rslot_gpu: torch.Tensor | None = None
+    # State checkpoint planes (Qwen3.5/3.6): ``live_tag`` is the model's tag per pool
+    # block id (`StateCheckpointPlanes.tokens`, the live array), ``tag`` its copy per host
+    # slot (-1: none). A spill writes ``tag[slot] = live_tag[block]``; a restore writes
+    # ``live_tag[block] = tag[slot]``. Both run on the host when the copy is queued.
+    # None: this space carries no tag.
+    live_tag: np.ndarray | None = None
+    tag: np.ndarray | None = None
 
     def bytes_per_slot(self) -> int:
         return sum(t.block_bytes() for t in self.tensors)
@@ -1833,19 +2009,23 @@ class KVHostTier:
     ``cost_sink``: called with the measured restore time per block (us) when it
     moves (`restore_cost_us`); `tnd.serve` passes the engine's
     ``set_host_restore_cost``.
+    ``tags``: ``{space name: live int64 array}``, one entry per pool block id of that
+    space (`TndQwen3XMoeForCausalLM.host_tier_tags`). The tier copies the entry of each
+    plane it spills into the plane's host slot and back at the restore (`_Space.tag`).
     """
 
     def __init__(self, spaces: dict[str, list[PoolTensor]], host_slots: dict[str, int],
                  max_copy_per_step, device=None, pin_host: bool = True,
                  lazy_pin: bool = True, register=None, cost_sink=None, gpu=None,
-                 check: bool | None = None, mapped_blocks=None, pin_policy: str = "start"):
+                 check: bool | None = None, mapped_blocks=None, pin_policy: str = "start",
+                 tags: dict[str, np.ndarray] | None = None):
         # Every stream, event and driver call of this class goes through
         # ``self._gpu``: `torch.cuda` in serving. A CPU test passes a stand-in
         # (tests/test_model_runner_kv_host_tier_copy.py), so the real copy path runs on
         # CPU tensors in the host's issue order.
         self._gpu = gpu if gpu is not None else torch.cuda
-        # Debug bounds check (`check_copy_indices`), off by default: an A/B
-        # override, ``TND_KV_HOST_CHECK=1``.
+        # The deep check (`_check_chunk`), off by default: an A/B override,
+        # ``TND_KV_HOST_CHECK=1``. The cheap bounds run on every chunk either way.
         self.check = copy_check_on() if check is None else bool(check)
         # ``() -> blocks`` that have memory in a growable pool (`KvSpace.blocks`).
         self.mapped_blocks = mapped_blocks
@@ -1866,7 +2046,9 @@ class KVHostTier:
         self._conv_slot_q: np.ndarray | None = None      # host slot -> its copy is queued
         self._conv_block_of: np.ndarray | None = None    # host slot -> the block queued for it
         self._conv_slot_of = np.full(0, -1, dtype=np.int64)   # block -> the slot queued for it
-        self._conv_idx_gpu: list | None = None           # [2] int64 [cap], spill-stream gathers
+        # [2] int64 [cap], spill-stream block ids of a conversation chunk. Made in
+        # `_alloc_space` with the other device index buffers, never on a step.
+        self._conv_idx_gpu: list | None = None
         self._conv_ev = None                             # last conversation chunk, spill stream
         self._busy_ev = None                             # the forward `after_launch` follows
         caps = max_copy_per_step if isinstance(max_copy_per_step, dict) else None
@@ -1886,8 +2068,19 @@ class KVHostTier:
             cap = int(caps.get(name, 0)) if caps is not None else int(max_copy_per_step)
             if cap <= 0:
                 raise ValueError(f"kv host tier [{name}]: staging rows must be > 0, got {cap}")
-            self.spaces.append(_Space(name=name, keys=keys[name], tensors=list(tensors),
-                                      host_slots=n, cap=cap))
+            sp = _Space(name=name, keys=keys[name], tensors=list(tensors), host_slots=n, cap=cap)
+            live = (tags or {}).get(name)
+            if live is not None:
+                pool_n = int(tensors[0].blocks_view().shape[0])
+                if (not isinstance(live, np.ndarray) or live.ndim != 1
+                        or live.shape[0] != pool_n or live.dtype != np.int64):
+                    raise ValueError(
+                        f"kv host tier [{name}]: the tag must be an int64 numpy array with one "
+                        f"entry per pool block ({pool_n}); got "
+                        f"{getattr(live, 'shape', None)} {getattr(live, 'dtype', type(live))}")
+                sp.live_tag = live
+                sp.tag = np.full(n, -1, dtype=np.int64)
+            self.spaces.append(sp)
         # The blocks space's rows; kept for callers that read one number.
         self.cap = self.spaces[0].cap if self.spaces else int(
             max(caps.values()) if caps else max_copy_per_step)
@@ -1966,13 +2159,31 @@ class KVHostTier:
         self._diag_q: collections.deque = collections.deque()
         for s in self.spaces:
             self._alloc_space(s)
+        if self.spaces:
+            # Every device buffer `_alloc_space` made is written by a side stream later (the
+            # spill, restore and async restore streams) and read by the forward stream. Each
+            # came from the caching allocator's pool of the current stream, which hands out a
+            # block freed by an earlier op of that stream even while a kernel still queued on
+            # the stream reads it. Stream order protects a write from that stream only. A write
+            # from another stream has no such order, so it could overwrite the earlier
+            # tensor's data under the queued reader. Draining the current stream once, here,
+            # leaves no reader behind; each buffer lives as long as the tier, so nothing
+            # recycles one afterwards. A lazy allocation on the first pump did not drain
+            # (the first pump's block ids
+            # landed in a queued step's index list, `index_copy_(): index out of bounds`).
+            self._gpu.current_stream(self.device).synchronize()
         # Every slot, before the server reports ready: no registration overlaps a
         # served step (the "start" policy, and the lazy_pin=False reference arm).
         self.start_pin: dict | None = None
         if self.pin_host and not self.lazy_pin and self.spaces:
             self.start_pin = self._pin_before_ready()
-        raw = torch.empty(_IDX_RING * self.idx_cap * 8, dtype=torch.uint8)
-        self._gpu.cudart().cudaHostRegister(raw.data_ptr(), raw.numel(), 0)
+        # The index ring comes from the pinned allocator (`cudaHostAlloc`: whole pages of its
+        # own), not from `cudaHostRegister` on a heap buffer. A registered heap buffer of
+        # ~26 KB is 64-byte aligned, and CUDA pins the whole first and last page it touches.
+        # Any other heap object on those pages then reads as pinned: a `non_blocking` copy of
+        # a temporary there (`torch.from_numpy(ids).to(dev, non_blocking=True)` in the
+        # runner) runs after the temporary is freed and can carry garbage indices to the GPU.
+        raw = _pinned_ring_bytes(_IDX_RING * self.idx_cap * 8, self._gpu)
         self._idx_raw = raw
         allidx = raw.view(torch.int64).view(_IDX_RING, self.idx_cap)
         for i in range(_IDX_RING):
@@ -1982,7 +2193,7 @@ class KVHostTier:
     # -- allocation --
     def _alloc_space(self, s: _Space) -> None:
         dev = self.device
-        shapes = [(t.block_shape(), t.get().dtype) for t in s.tensors]
+        shapes = [(t.block_shape(), t.copy_dtype()) for t in s.tensors]
         reg = None
         if self.pin_host:
             reg = self._register if self._register is not None else _cuda_register
@@ -2021,6 +2232,11 @@ class KVHostTier:
         s.rslot_gpu = torch.empty(s.cap, dtype=torch.int64, device=dev)
         s.async_idx_gpu = torch.empty(s.cap, dtype=torch.int64, device=dev)
         s.async_rslot_gpu = torch.empty(s.cap, dtype=torch.int64, device=dev)
+        if s.name == "blocks":
+            # The conversation copies (`_conv_chunk`) upload their block ids here on the spill
+            # stream. Two buffers, one per staging ring entry, as `slot_gpu`.
+            self._conv_idx_gpu = [torch.empty(s.cap, dtype=torch.int64, device=dev)
+                                  for _ in range(2)]
         s.out_stage_w = [[word_view(st, s.cap) for st in ring] for ring in s.out_stage]
         s.in_stage_w = [word_view(st, s.cap) for st in s.in_stage]
         logger.info("kv host tier [%s]: %d host slots x %.3f MiB = %.2f GiB reserved, %.2f GiB "
@@ -2116,9 +2332,7 @@ class KVHostTier:
             return
         self.spill_stream.synchronize()
         self.restore_stream.synchronize()
-        cr = self._gpu.cudart()
         if self._async_idx_raw is not None:
-            cr.cudaHostUnregister(self._async_idx_raw.data_ptr())
             self._async_idx_raw = None
             self._async_idx_pin = []
         if self.spaces:
@@ -2136,7 +2350,7 @@ class KVHostTier:
                 s.lazy.close()
             s.host.clear()
         if self._idx_pin:
-            cr.cudaHostUnregister(self._idx_raw.data_ptr())
+            self._idx_raw = None
             self._idx_pin = []
         self.spaces = []
 
@@ -2370,8 +2584,13 @@ class KVHostTier:
         if n == 0:
             return 0
         self._check_slots(s, slots)
-        if int(blocks.min()) < 0:
-            raise IndexError(f"kv host tier [blocks]: block {int(blocks.min())} in a conversation")
+        # The lists are copied later, by `pump`, in chunks. A bad id raises here, in the step
+        # that carries the list, and not in a kernel of whichever step the pump runs behind.
+        live = int(self.mapped_blocks()) if self.mapped_blocks is not None else None
+        check_copy_indices(
+            s.name, "spill", blocks, slots,
+            pool=[(t.name, tuple(t.get().shape), t.axis, t.unit) for t in s.tensors],
+            host_slots=s.host_slots, mapped_blocks=live, unique=False)
         order = np.argsort(slots, kind="stable")
         blocks, slots = blocks[order], slots[order]
         if self._conv_slot_q is None:
@@ -2565,7 +2784,12 @@ class KVHostTier:
         on the spill stream. It shares the spill staging ring with eviction
         spills: this chunk's stream already holds every earlier use of the
         buffer, and a later gather on the forward stream waits for
-        ``out_free`` as it does after any spill."""
+        ``out_free`` as it does after any spill.
+
+        Every device buffer it writes (``_conv_idx_gpu``, ``slot_gpu``) exists since
+        `_alloc_space`. A buffer allocated here, on the first pump, comes from the
+        forward stream's allocator pool and can be a block a queued forward kernel still
+        reads; the spill stream's write into it then races that kernel."""
         n = int(blocks.shape[0])
         if n == 0:
             return
@@ -2574,13 +2798,8 @@ class KVHostTier:
             if s.lazy is not None and not s.map_tried and s.lazy.pinned > 0:
                 self._map_space(s)
             mapped = s.host_dev is not None and s.lazy is not None and hwm <= s.lazy.pinned
-        if self.check:
-            self._check_chunk(s, "spill", blocks, slots, mapped)
+        self._check_chunk(s, "spill", blocks, slots, mapped)
         sp = self.spill_stream
-        if self._conv_idx_gpu is None:
-            with torch.inference_mode(False):
-                self._conv_idx_gpu = [torch.empty(s.cap, dtype=torch.int64, device=self.device)
-                                      for _ in range(2)]
         r = s.out_ring
         s.out_ring ^= 1
         stage = s.out_stage[r]
@@ -2696,8 +2915,8 @@ class KVHostTier:
         if n == 0:
             return
         self._check_slots(s, slots)
-        if self.check:
-            self._check_chunk(s, "spill", blocks, slots, mapped)
+        self._check_chunk(s, "spill", blocks, slots, mapped)
+        self._tag_spill(s, blocks, slots)
         fwd = self._gpu.current_stream(self.device)
         idx = self._upload_idx(s.idx_gpu, blocks, fwd)
         r = s.out_ring
@@ -2753,6 +2972,28 @@ class KVHostTier:
         self.counters["spilled"] += n
         self.counters["spill_bytes"] += n * s.slot_bytes
         self.counters["spill_chunks"] += 1
+
+    def _tag_spill(self, s: _Space, blocks: np.ndarray, slots: np.ndarray) -> None:
+        """A plane's tag goes with its bytes: each host slot keeps the tag its plane has
+        now (`_Space.tag`). Host work at the moment the gather is queued, so the tag is the
+        one the gathered bytes were saved at: the runner queues a step's spills before its
+        saves (`GenerationModelRunner._step_copies`). No-op for a space with no tag."""
+        if s.tag is None:
+            return
+        with self._restore_lock:
+            s.tag[slots] = s.live_tag[blocks]
+
+    def _tag_restore(self, s: _Space, slots: np.ndarray, blocks: np.ndarray,
+                     queued: bool) -> None:
+        """A restored plane gets the tag of its host slot. ``queued`` False: the copy is not
+        queued yet, so the plane reads as saved at no position (-1) until it is, and a copy
+        that fails leaves it unreadable. True: the copy is queued, the tag is put back. The
+        stream order of the copy and of the forward that reads the plane does the rest.
+        No-op for a space with no tag."""
+        if s.tag is None:
+            return
+        with self._restore_lock:
+            s.live_tag[blocks] = s.tag[slots] if queued else -1
 
     def _kind_text(self, kind: str) -> str:
         v = self.restore_kind_us[kind]
@@ -2863,8 +3104,8 @@ class KVHostTier:
         if n == 0:
             return
         self._check_slots(s, slots)
-        if self.check:
-            self._check_chunk(s, "restore", blocks, slots, mapped)
+        self._check_chunk(s, "restore", blocks, slots, mapped)
+        self._tag_restore(s, slots, blocks, queued=False)
         fwd = self._gpu.current_stream(self.device)
         rs = self.restore_stream
         with s.in_stage_lock:
@@ -2914,6 +3155,7 @@ class KVHostTier:
                 for t, st in zip(s.tensors, s.in_stage):
                     t.blocks_view().index_copy_(0, idx, st[:n])
             s.in_free.record(fwd)
+        self._tag_restore(s, slots, blocks, queued=True)
         with self._restore_lock:
             s.restored += n
             self.counters["restored"] += n
@@ -3011,8 +3253,7 @@ class KVHostTier:
             self._restore_stream = self._gpu.Stream(device=self.device)
         if not self._async_idx_pin:
             with torch.inference_mode(False):
-                raw = torch.empty(_IDX_RING * self.idx_cap * 8, dtype=torch.uint8)
-            self._gpu.cudart().cudaHostRegister(raw.data_ptr(), raw.numel(), 0)
+                raw = _pinned_ring_bytes(_IDX_RING * self.idx_cap * 8, self._gpu)
             self._async_idx_raw = raw
             allidx = raw.view(torch.int64).view(_IDX_RING, self.idx_cap)
             for i in range(_IDX_RING):
@@ -3049,8 +3290,8 @@ class KVHostTier:
         if n == 0:
             return
         self._check_slots(s, slots)
-        if self.check:
-            self._check_chunk(s, "restore", blocks, slots, mapped)
+        self._check_chunk(s, "restore", blocks, slots, mapped)
+        self._tag_restore(s, slots, blocks, queued=False)
         rs = self._restore_stream
         with s.in_stage_lock:
             # Read-after-write: wait ONLY for any in-flight spill touching these host slots.
@@ -3093,6 +3334,7 @@ class KVHostTier:
                     with self._restore_lock:
                         self._cost_pending.append((t_a, t_b, n, share))
             s.in_free.record(rs)
+            self._tag_restore(s, slots, blocks, queued=True)
             with self._restore_lock:
                 tick = s.restore_tick
                 s.restore_tick += 1
@@ -3165,8 +3407,16 @@ class KVHostTier:
 
     def _check_chunk(self, s: _Space, what: str, blocks: np.ndarray, slots: np.ndarray,
                      mapped: bool) -> None:
-        """The debug bounds check of one chunk, before any launch of it
-        (`check_copy_indices`). Reads shapes and host arrays only: no GPU read."""
+        """The bounds check of one chunk, before any launch of it
+        (`check_copy_indices`). Runs on every chunk: a bad id raises `IndexError`
+        naming the space, the tensor, the id and its list position, where the
+        device would assert later in a kernel of another call site (the traceback of
+        a device assert names the next CUDA call, not the copy). Reads shapes and
+        host arrays only: no GPU read, one min and one max per list, plus an O(1)
+        check against ``mapped_blocks`` for growable pools.
+
+        With ``check`` (``TND_KV_HOST_CHECK=1``) it also sorts the ids for a repeat
+        (O(n log n)) and counts the chunk."""
         live = None
         if self.mapped_blocks is not None and s.name == "blocks":
             live = int(self.mapped_blocks())
@@ -3175,9 +3425,10 @@ class KVHostTier:
             pool=[(t.name, tuple(t.get().shape), t.axis, t.unit) for t in s.tensors],
             host_slots=s.host_slots, mapped_blocks=live,
             pinned_slots=(s.lazy.pinned if (mapped and s.lazy is not None) else None),
-            cap=s.cap)
-        with self._restore_lock:
-            self.counters["checked_chunks"] += 1
+            cap=s.cap, unique=self.check)
+        if self.check:
+            with self._restore_lock:
+                self.counters["checked_chunks"] += 1
 
     @staticmethod
     def _check_slots(s: _Space, slots: np.ndarray) -> None:
@@ -3194,22 +3445,72 @@ def dense_pool_tensors(kv_cache) -> list[PoolTensor]:
     return [PoolTensor("kv", lambda: kv_cache.cache, axis=2)]
 
 
+def host_tier_spec_for(kv_cache, model=None) -> HostTierSpec:
+    """Resolve the declarative `HostTierSpec` for ``kv_cache`` (and optional ``model``).
+
+    Queries ``kv_cache.host_tier_spec(model)`` first, falling back to
+    ``model.host_tier_spec(kv_cache)`` when ``kv_cache`` does not implement the
+    protocol (for example, standalone model-only callers). Raises
+    ``NotImplementedError`` when neither object declares a host-tier contract:
+    copying part of a block's state would restore a block the model cannot
+    resume from."""
+    fn = getattr(kv_cache, "host_tier_spec", None)
+    if callable(fn):
+        spec = fn(model)
+        if not isinstance(spec, HostTierSpec):
+            raise TypeError(
+                f"{type(kv_cache).__name__}.host_tier_spec returned {type(spec).__name__}, "
+                "expected HostTierSpec"
+            )
+        return spec
+    mfn = getattr(model, "host_tier_spec", None)
+    if callable(mfn):
+        spec = mfn(kv_cache)
+        if not isinstance(spec, HostTierSpec):
+            raise TypeError(
+                f"{type(model).__name__}.host_tier_spec returned {type(spec).__name__}, "
+                "expected HostTierSpec"
+            )
+        return spec
+    raise NotImplementedError(
+        f"kv host tier: {type(kv_cache).__name__} does not implement host_tier_spec"
+    )
+
+
 def pool_tensors_for(kv_cache, model=None) -> dict[str, list[PoolTensor]]:
-    """Every pool tensor of ``kv_cache`` by index space. Dense `PagedKVCache` is
-    supported; DeepSeek-V4 goes through `v4_pool_tensors`. Anything else
-    (MLA latent, a model-owned arena) raises: copying part of a block's state
-    would restore a block the model cannot resume from."""
-    from tnd.kv_cache import ArenaOwnedKVCache, MLAPagedKVCache, PagedKVCache, V4PagedKVCache
-    if isinstance(kv_cache, V4PagedKVCache):
-        if model is None:
-            raise ValueError("a DeepSeek-V4 cache needs the model for its window arena")
-        return v4_pool_tensors(kv_cache, model)
-    if isinstance(kv_cache, (ArenaOwnedKVCache, MLAPagedKVCache)) or not isinstance(
-            kv_cache, PagedKVCache):
-        raise NotImplementedError(
-            f"kv host tier: {type(kv_cache).__name__} is not supported (dense PagedKVCache "
-            f"and DeepSeek-V4 only)")
-    return {"blocks": dense_pool_tensors(kv_cache)}
+    """Backwards-compatible shim returning ``host_tier_spec_for(kv_cache, model).spaces``."""
+    return host_tier_spec_for(kv_cache, model).spaces
+
+
+def v4_host_tier_spec(kv_cache, model) -> HostTierSpec:
+    """Declarative `HostTierSpec` for DeepSeek-V4 (`V4PagedKVCache` + `V4ForCausalLM`)."""
+    spaces = v4_pool_tensors(kv_cache, model)
+    unpriced = frozenset(t.name for t in spaces["blocks"] if t.name.endswith("_indexer_keyed"))
+    space = getattr(kv_cache, "space", None)
+    mapped = (lambda: space.blocks) if getattr(space, "blocks", None) is not None else None
+    logical = None
+    if kv_cache is not None and getattr(kv_cache, "num_blocks", None):
+        logical = int(kv_cache.num_blocks)
+    else:
+        comps = getattr(model, "_comps", None) or {}
+        if comps:
+            first = next(iter(comps.values()))
+            if getattr(first, "num_blocks", None):
+                logical = int(first.num_blocks)
+    win = getattr(model, "_win", None)
+    plane_policy = (
+        WindowPlanePolicy(gpu_planes=int(win.planes))
+        if spaces.get("planes") and win is not None and getattr(win, "planes", 0)
+        else (WindowPlanePolicy() if spaces.get("planes") else None)
+    )
+    return HostTierSpec(
+        family="v4",
+        spaces=spaces,
+        logical_gpu_blocks=logical,
+        mapped_blocks=mapped,
+        plane_policy=plane_policy,
+        unpriced_marks=unpriced,
+    )
 
 
 def v4_pool_tensors(kv_cache, model) -> dict[str, list[PoolTensor]]:
@@ -3331,30 +3632,81 @@ def v4_planes_on(model) -> bool:
     return bool(win is not None and getattr(win, "planes", 0))
 
 
-def check_against_spec(spaces: dict, spec, block_size: int) -> int | None:
-    """Compare the bytes a block's tensors hold with the cache spec's
-    ``bytes_per_block`` (`tnd.kv_spec`, the model's declaration). Returns the
-    difference (tensor bytes minus spec bytes), or None without a spec.
+def check_against_spec(spaces_or_spec: dict | HostTierSpec, spec, block_size: int, *,
+                       unpriced_marks: Iterable[str] | None = None) -> int | None:
+    """Compare the bytes a block's and plane's tensors hold against `CacheSpec`
+    (`tnd.kv_spec`). Returns the ``"blocks"`` difference (tensor bytes minus spec
+    bytes, equal to the unpriced mark bytes), or None without a spec.
 
-    The tier also copies one coverage byte per block and compressor
-    (``_indexer_keyed``, DeepSeek-V4), which is state the spec does not price,
-    so a difference of exactly those bytes is expected. Any other difference
-    raises: the tier would copy a block the model does not describe, or miss
-    part of one, and a missing tensor gives a wrong answer that raises nothing.
-    The spec puts each lane in an index space (``blocks``, ``planes``,
-    ``requests``); only its ``blocks`` lanes are in ``bytes_per_block``, as only
-    the ``"blocks"`` tensors are summed here."""
+    Accepts either a `HostTierSpec` (reading ``unpriced_marks`` and
+    ``plane_policy`` declaratively from it) or a legacy ``spaces`` dict. Both
+    ``"blocks"`` (against ``spec.bytes_per_block``) and ``"planes"`` (against
+    ``plane_bytes(spec, block_size)``) must match exact byte conservation modulo
+    declared ``unpriced_marks``. When a model intentionally exposes a
+    blocks-only host tier because no GPU state-checkpoint planes are resident or
+    wired (``"planes"`` omitted and ``plane_policy`` is ``None`` or declares
+    ``gpu_planes == 0``), plane conservation is skipped; whenever ``"planes"``
+    is present, ``plane_policy`` declares active GPU planes, or ``spec`` places
+    mandatory window lanes in ``"planes"``, plane conservation is strictly
+    enforced. Any discrepancy raises ``RuntimeError``."""
     if spec is None or not block_size:
         return None
-    tensor_bytes = sum(t.block_bytes() for t in spaces["blocks"])
+    if isinstance(spaces_or_spec, HostTierSpec):
+        spaces = spaces_or_spec.spaces
+        plane_policy = spaces_or_spec.plane_policy
+        marks_set = (spaces_or_spec.unpriced_marks if unpriced_marks is None
+                     else frozenset(unpriced_marks))
+    else:
+        spaces = spaces_or_spec
+        plane_policy = None
+        if unpriced_marks is not None:
+            marks_set = frozenset(unpriced_marks)
+        else:
+            # Legacy dict callers (tests calling `check_against_spec(v4_pool_tensors(...), ...)`).
+            marks_set = frozenset(
+                t.name for t in spaces["blocks"] if t.name.endswith("_indexer_keyed")
+            )
+    block_tensors = spaces["blocks"]
+    tensor_bytes = sum(t.block_bytes() for t in block_tensors)
     want = spec.bytes_per_block(block_size)
     diff = tensor_bytes - want
-    marks = sum(t.block_bytes() for t in spaces["blocks"] if t.name.endswith("_indexer_keyed"))
+    marks = sum(t.block_bytes() for t in block_tensors if t.name in marks_set)
     if diff != marks:
         raise RuntimeError(
             f"kv host tier: a block's tensors hold {tensor_bytes} B but the cache spec says "
             f"{want} B (+{marks} B of coverage marks): "
-            + ", ".join(f"{t.name}={t.block_bytes()}" for t in spaces["blocks"]))
+            + ", ".join(f"{t.name}={t.block_bytes()}" for t in block_tensors))
+    has_planes_space = "planes" in spaces
+    plane_tensors = spaces.get("planes") or ()
+    plane_want = 0
+    spec_plane_kind = ""
+    if hasattr(spec, "lanes"):
+        from tnd.kv_spec import PLANE_STATE_CHECKPOINT, plane_bytes, plane_kind
+        plane_want = plane_bytes(spec, block_size)
+        spec_plane_kind = plane_kind(spec)
+    else:
+        PLANE_STATE_CHECKPOINT = "state_checkpoint"
+    policy_active = (
+        plane_policy is not None
+        and getattr(plane_policy, "gpu_planes", None) != 0
+    )
+    explicit_zero_planes = (
+        plane_policy is not None
+        and getattr(plane_policy, "gpu_planes", None) == 0
+    )
+    allow_blocks_only = (
+        not has_planes_space
+        and not policy_active
+        and (spec_plane_kind == PLANE_STATE_CHECKPOINT or explicit_zero_planes)
+    )
+    if (plane_tensors or plane_want) and not allow_blocks_only:
+        plane_tensor_bytes = sum(t.block_bytes() for t in plane_tensors)
+        plane_marks = sum(t.block_bytes() for t in plane_tensors if t.name in marks_set)
+        if plane_tensor_bytes - plane_want != plane_marks:
+            raise RuntimeError(
+                f"kv host tier: a plane's tensors hold {plane_tensor_bytes} B but the cache spec "
+                f"says {plane_want} B (+{plane_marks} B of coverage marks): "
+                + ", ".join(f"{t.name}={t.block_bytes()}" for t in plane_tensors))
     return diff
 
 
@@ -3365,8 +3717,12 @@ def build_host_tier(kv_cache, *, gib: float | None, max_copy_per_step=None,
                     share: int = 1, session_tokens: int | None = None,
                     pin_policy: str = "start", plane_conversations: int | None = None,
                     plane_conversations_why: str = "",
-                    tail_blocks: int | None = None) -> KVHostTier | None:
+                    tail_blocks: int | None = None, gpu=None,
+                    pin_host: bool = True) -> KVHostTier | None:
     """Size and build the tier for ``kv_cache``, or None when the size is 0.
+    Consumes `host_tier_spec_for(kv_cache, model)` so dense, MLA, DeepSeek-V4,
+    DeepSeek-V4.1, and hybrid linear models share one sizing and validation path.
+
     ``gib``: `parse_host_tier_gib` output (None = auto). ``min_pools``: None as
     well when the resolved size holds fewer than this many GPU pools of blocks
     (`tnd.serve`'s default when no size is given). Allocates nothing then.
@@ -3382,44 +3738,74 @@ def build_host_tier(kv_cache, *, gib: float | None, max_copy_per_step=None,
     ``pin_policy``: one of `PIN_POLICIES`; "start" (every slot pinned here, before
     the server reports ready) is the default since 2026-11-24.
 
-    Window planes (DeepSeek-V4): ``plane_slots`` given is used as is. Otherwise
-    `host_plane_slots` sizes them from ``plane_conversations`` (the
-    conversations the tier is expected to hold; ``plane_conversations_why``
-    says where the count came from, for the log line) and ``tail_blocks``
-    (None: `plane_tail_blocks`, the C++ serve loop's value; an in-process
-    engine passes its own). With no conversation count, the GPU's window plane
-    count stands in for it. The plane slots come out of the host room first;
-    the block slots get the rest."""
+    Window planes (`WindowPlanePolicy`): ``plane_slots`` given is used as is.
+    Otherwise `host_plane_slots` sizes them from ``plane_conversations`` and
+    ``tail_blocks`` (falling back to the policy's ``gpu_planes`` /
+    ``tail_blocks`` or `plane_tail_blocks`).
+
+    State checkpoint planes (`StateCheckpointPolicy`): ``plane_slots`` given is
+    used as is. Otherwise `host_state_plane_slots` gives one plane slot per
+    session that `AUTO_POOL_MULTIPLE` GPU pools of blocks hold at the policy's
+    ``session_tokens``, and the tier carries each plane's tag with it."""
     if gib is not None and gib == 0:
         return None
     total, avail = host_memory(meminfo)
-    spaces = copied_spaces(pool_tensors_for(kv_cache, model))
-    per_block = sum(t.block_bytes() for t in spaces["blocks"])
-    check_against_spec(spaces, spec, int(getattr(kv_cache, "block_size", 0) or 0))
-    # The GPU pool as reserved (a growable pool maps fewer blocks at first).
-    gpu_blocks = int(spaces["blocks"][0].blocks_view().shape[0])
-    per_plane = sum(t.block_bytes() for t in spaces.get("planes", []))
-    # Window planes: the plane slots the tier wants before the host budget
-    # bounds them (`host_plane_slots`).
+    tier_spec = host_tier_spec_for(kv_cache, model)
+    spaces = tier_spec.copied_spaces()
+    per_block = tier_spec.bytes_per_block()
+    check_against_spec(tier_spec, spec, int(getattr(kv_cache, "block_size", 0) or 0))
+    # Logical GPU blocks managed by BlockManager (excludes trailing spare/trash
+    # blocks; a growable pool reports its reserved capacity here while
+    # `mapped_blocks` enforces live bounds on every chunk).
+    gpu_blocks = tier_spec.gpu_blocks()
+    per_plane = tier_spec.bytes_per_plane()
+    bs = max(1, int(getattr(kv_cache, "block_size", 0) or 1))
+    policy = tier_spec.plane_policy
+    tags = tier_spec.tags()
+    state_planes = bool(per_plane) and isinstance(policy, StateCheckpointPolicy)
+    state_tokens, state_why = (
+        (int(policy.session_tokens), policy.session_why) if state_planes else (0, "")
+    )
+    # Plane slots: the number the tier wants before the host budget bounds them
+    # (`host_plane_slots` for window planes, `host_state_plane_slots` for state).
     want_planes, conv, conv_why, tail_why = 0, 0, "", ""
     if per_plane and plane_slots is not None:
         want_planes = int(plane_slots)
+    elif state_planes:
+        want_planes = wanted_state_planes(state_tokens, bs, gpu_blocks)
     elif per_plane:
         conv, conv_why = plane_conversations, plane_conversations_why
         if conv is None or int(conv) <= 0:
-            conv = int(spaces["planes"][0].blocks_view().shape[0])
+            if isinstance(policy, WindowPlanePolicy) and policy.gpu_planes is not None:
+                conv = int(policy.gpu_planes)
+            else:
+                conv = int(spaces["planes"][0].blocks_view().shape[0])
             conv_why = "the GPU's window planes; no conversation count was given"
         conv = max(1, int(conv))
-        tail_why = "given by the caller"
-        if tail_blocks is None:
+        if tail_blocks is None and isinstance(policy, WindowPlanePolicy) and policy.tail_blocks is not None:
+            tail_blocks = int(policy.tail_blocks)
+            tail_why = "given by the window-plane policy"
+        elif tail_blocks is not None:
+            tail_why = "given by the caller"
+        else:
             tail_blocks, tail_why = plane_tail_blocks()
         if tail_blocks is None:
             tail_blocks, tail_why = 0, tail_why + "; end planes only"
         want_planes = conv * (1 + int(tail_blocks))
-    # The bytes an auto size aims at: blocks (at most AUTO_POOL_MULTIPLE GPU
-    # pools, fewer when the sessions need fewer) plus the planes it wants. The
-    # auto cap bounds the blocks; the planes come on top of it.
+    # The bytes an auto size aims at: blocks plus the planes it wants; the planes
+    # come on top of the block aim. The blocks are AUTO_POOL_MULTIPLE GPU pools,
+    # or, when a session bound is given and needs more, what of those sessions
+    # the GPU pool cannot hold; the host room bounds both, and the session rule
+    # below shrinks the size when the sessions need less. The pool multiple used
+    # to cap the session bound as well, and that cost gpt-oss its c256 cell (run
+    #, 1x H100): 8 pools held 3.04 M tokens, the 256 sessions
+    # needed about 4.5 M, returning turns hit the cache 13.4 % of the time (85.6 %
+    # at c64), and TND fell from +41 % to -16.5 % requests against vLLM while
+    # 1.36 TB of RAM stayed free.
     block_target = AUTO_POOL_MULTIPLE * gpu_blocks * per_block
+    if gib is None and session_tokens is not None:
+        block_target = max(block_target,
+                           session_overflow_blocks(session_tokens, gpu_blocks, bs) * per_block)
     plane_target = want_planes * per_plane
     nbytes = resolve_host_tier_bytes(gib, mem_total=total, mem_available=avail,
                                      auto_cap=block_target + plane_target, share=share)
@@ -3428,20 +3814,38 @@ def build_host_tier(kv_cache, *, gib: float | None, max_copy_per_step=None,
                     "(%.1f GiB each)", nbytes / GIB, min_pools, gpu_blocks * per_block / GIB)
         return None
     if gib is None and session_tokens is not None:
-        bs = max(1, int(getattr(kv_cache, "block_size", 0) or 1))
         need_blocks = session_overflow_blocks(session_tokens, gpu_blocks, bs)
         if need_blocks <= 0:
             logger.info("kv host tier off: the sessions' %d tokens fit the %d-token GPU pool",
                         int(session_tokens), gpu_blocks * bs)
             return None
-        need = int(need_blocks * per_block + plane_target)
+        if state_planes and plane_slots is None:
+            # one plane per session the overflowing blocks hold, never more than aimed at
+            need_planes = min(want_planes, -(-need_blocks // session_blocks(state_tokens, bs)))
+            need = int(need_blocks * per_block + need_planes * per_plane)
+        else:
+            need = int(need_blocks * per_block + plane_target)
         if need < nbytes:
             logger.info("kv host tier: sized from sessions, not from free RAM: %d session tokens "
                         "- %d GPU pool tokens = %d blocks = %.1f GiB (host room %.1f GiB)",
                         int(session_tokens), gpu_blocks * bs, need_blocks, need / GIB,
                         nbytes / GIB)
             nbytes = need
-    if per_plane and plane_slots is None:
+    if state_planes and plane_slots is None:
+        # A hit resumes at the end of a session's prompt, where its one plane was saved,
+        # and only with the blocks before it. One plane per session the blocks hold.
+        plane_slots, _, bound = host_state_plane_slots(state_tokens, bs, gpu_blocks, nbytes,
+                                                       per_plane, per_block)
+        logger.info("kv host tier: %d state-checkpoint plane slots = max(1, min(wanted %d = %d "
+                    "pools x %d GPU blocks // %d blocks a session of %d tokens (%s), bound %d = "
+                    "%.2f GiB of host room // (%.1f MiB a plane + %d blocks x %d B))); the block "
+                    "slots get the rest; the %d-pool cap and the host reserve max(16 GiB, 20 %% "
+                    "of RAM) are UNMEASURED",
+                    plane_slots, want_planes, AUTO_POOL_MULTIPLE, gpu_blocks,
+                    session_blocks(state_tokens, bs), state_tokens, state_why, bound,
+                    nbytes / GIB, per_plane / 2**20, session_blocks(state_tokens, bs), per_block,
+                    AUTO_POOL_MULTIPLE)
+    elif per_plane and plane_slots is None:
         # A hit resumes only at a block whose plane is on the GPU or the host.
         # The engine keeps end and tail planes on the host's live list
         # (BlockManager::host_spill_plane): one group of 1 + tail planes per
@@ -3472,18 +3876,26 @@ def build_host_tier(kv_cache, *, gib: float | None, max_copy_per_step=None,
         pool_bytes = gpu_blocks * per_block
         if "planes" in host:
             per["planes"] = per_plane
-            pool_bytes += int(spaces["planes"][0].blocks_view().shape[0]) * per_plane
+            gpu_planes = (int(policy.gpu_planes)
+                          if isinstance(policy, WindowPlanePolicy) and policy.gpu_planes is not None
+                          else int(spaces["planes"][0].blocks_view().shape[0]))
+            pool_bytes += gpu_planes * per_plane
         max_copy_per_step = stage_rows(per, pool_bytes, stage_overrides())
         logger.info("kv host tier: staging %s rows = %.1f MiB GPU, %.2f %% of the %.2f GiB pool",
                     max_copy_per_step, staging_bytes(per, max_copy_per_step) / 2**20,
                     100.0 * staging_bytes(per, max_copy_per_step) / max(1, pool_bytes),
                     pool_bytes / GIB)
-    # A growable pool (`tnd.kv_growth.KvSpace`) is shaped for its capacity; the
-    # debug check reads how many blocks have memory now.
-    space = getattr(kv_cache, "space", None)
-    mapped_blocks = (lambda: space.blocks) if getattr(space, "blocks", None) is not None else None
+    # A growable pool (`tnd.kv_growth.KvSpace`) is shaped for its capacity;
+    # `_check_chunk` checks how many blocks have memory on every chunk.
+    mapped_blocks = tier_spec.mapped_blocks
+    if mapped_blocks is None:
+        space = getattr(kv_cache, "space", None)
+        if getattr(space, "blocks", None) is not None:
+            mapped_blocks = lambda: space.blocks
     return KVHostTier(spaces, host, max_copy_per_step=max_copy_per_step, device=device,
-                      lazy_pin=lazy_pin, mapped_blocks=mapped_blocks, pin_policy=pin_policy)
+                      pin_host=pin_host, lazy_pin=lazy_pin, gpu=gpu,
+                      mapped_blocks=mapped_blocks, pin_policy=pin_policy,
+                      tags=tags if state_planes else None)
 
 
 def spill_bounds(tier: KVHostTier) -> tuple[int, int]:
