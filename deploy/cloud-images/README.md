@@ -151,7 +151,7 @@ The build machine needs no GPU. Google Cloud and Azure default to a CPU machine 
 boot the base image, install the packages and pull the container: the Google Cloud build took 11 min 36 s (Packer
 1.16.3). Every variable, with its default, is in [qix.pkr.hcl](qix.pkr.hcl).
 
-`qix_image` defaults to `ghcr.io/iturintel/qix:0.1.3-cu12`, a version tag. It does not default to `:latest`, because
+`qix_image` defaults to `ghcr.io/iturintel/qix:0.1.4-cu12`, a version tag. It does not default to `:latest`, because
 a tag like that can be moved to another build, and then two builds of the same template would differ. Pass
 `-var qix_image=...` to bake in another version.
 
@@ -277,7 +277,7 @@ After a change to the user-data (stop the machine, edit, start), the next boot r
 
 On 2026-12-16, on Google Cloud only:
 
-- Build: `packer build -only='googlecompute.qix' -var qix_image=ghcr.io/iturintel/qix:0.1.3-cu12
+- Build: `packer build -only='googlecompute.qix' -var qix_image=ghcr.io/iturintel/qix:0.1.4-cu12
   -var gcp_project_id=<project>`, with every other variable at its default, finished in 11 min 36 s (Packer 1.16.3).
   It made the 150 GB image in family `qix` named at the top of this page. The default base family
   `common-cu129-ubuntu-2204-nvidia-580` exists and built.

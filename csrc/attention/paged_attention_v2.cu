@@ -40,7 +40,7 @@ INSTANTIATE_V2(float, float, 128, 16, 256, 512)
 
 // Reduce kernel instantiations
 #define INSTANTIATE_REDUCE(SCALAR_T, HEAD_SIZE, NUM_THREADS) \
-    template __global__ void paged_attention_v2_reduce_kernel<SCALAR_T, HEAD_SIZE, NUM_THREADS>( \
+    template __global__ void paged_attention_v2_reduce_kernel<SCALAR_T, HEAD_SIZE, NUM_THREADS, 512>( \
         SCALAR_T*, const float*, const float*, const SCALAR_T*, const int*, int);
 
 INSTANTIATE_REDUCE(__half, 64,  256)
@@ -96,7 +96,7 @@ void paged_attention_v2_launcher(
 
     // Reduce kernel
     dim3 reduce_grid(num_heads, num_seqs);
-    paged_attention_v2_reduce_kernel<scalar_t, HEAD_SIZE, NUM_THREADS>
+    paged_attention_v2_reduce_kernel<scalar_t, HEAD_SIZE, NUM_THREADS, PARTITION_SIZE>
         <<<reduce_grid, block, 0, stream>>>(
             out, exp_sums, max_logits, tmp_out, seq_lens, max_num_partitions);
 }

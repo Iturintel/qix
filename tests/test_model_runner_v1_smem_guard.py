@@ -9,8 +9,9 @@ thread block. Two device limits are mocked, so this runs on CPU:
 
 Two model shapes: a Qwen3-8B-like one (head_dim 128, 40,960 tokens, block 16: 2,560 blocks,
 164,352 B) and a Llama-3.1-8B-like one (head_dim 128, 131,072 tokens: 8,192 blocks, 524,800 B).
-paged_attention_v2 is not a fallback (its reduce step can read unwritten partitions; no fp8),
-so "does not fit" means FlashInfer serves every decode step, or the start is refused.
+paged_attention_v2 is not a fallback (no fp8 KV kernel, no block_size 8, 65,536-token cap,
+and no GPU run has checked it as the decode fallback), so "does not fit" means FlashInfer
+serves every decode step, or the start is refused.
 """
 import types
 import unittest

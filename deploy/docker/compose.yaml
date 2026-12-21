@@ -11,7 +11,7 @@ name: qix
 
 services:
   qix:
-    image: ghcr.io/iturintel/qix:0.1.3-cu12   # pin the version tag: latest is an older build of 0.1.3
+    image: ghcr.io/iturintel/qix:0.1.4-cu12   # pin the version tag
     # To build the image from this checkout instead:
     # build: {context: ., args: {QIX_VERSION: ""}}
     restart: unless-stopped

@@ -20,7 +20,7 @@ yaml = pytest.importorskip("yaml")
 
 ROOT = Path(__file__).resolve().parents[1]
 RECIPES = ROOT / "deploy" / "recipes"
-IMAGE = "ghcr.io/iturintel/qix:0.1.3-cu12"
+IMAGE = "ghcr.io/iturintel/qix:0.1.4-cu12"
 PORT = 8000
 # docs/user/installation.md: the GPUs qix has code for.
 SUPPORTED_GPUS = {"A100", "A100-80GB", "L4", "L40S", "H100", "H200", "B200", "B300"}

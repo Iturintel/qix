@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 from tnd.kv_host_tier import (  # noqa: E402
     AUTO_POOL_MULTIPLE, GIB, copy_runs, host_memory, host_reserve_bytes, host_slots_for,
     parse_host_tier_gib, read_cgroup_memory, read_meminfo,
-    resolve_host_tier_bytes,
+    host_tier_size_reason, _numa_node_via_nvml, resolve_host_tier_bytes,
 )
 
 
@@ -26,6 +26,30 @@ def test_auto_is_available_minus_reserve():
         == 1400 * GIB
     # Less available than the reserve: nothing.
     assert resolve_host_tier_bytes(None, mem_total=64 * GIB, mem_available=10 * GIB) == 0
+
+
+def test_size_reason_names_the_bound_that_won():
+    mem = dict(mem_total=1000 * GIB, mem_available=900 * GIB)   # room 700 GiB
+    assert resolve_host_tier_bytes(None, auto_cap=100 * GIB, **mem) == 100 * GIB
+    assert host_tier_size_reason(None, auto_cap=100 * GIB, **mem).startswith("auto cap: 100.0 GiB")
+    assert host_tier_size_reason(None, auto_cap=5000 * GIB, **mem).startswith("host room: 700.0 GiB")
+    split = host_tier_size_reason(None, auto_cap=5000 * GIB, share=4, **mem)
+    assert split.startswith("host room: 175.0 GiB") and "split by 4 processes" in split
+
+
+@pytest.mark.parametrize("bus", [b"00000000:1B:00.0", "00000000:1B:00.0"])
+def test_nvml_numa_lookup_takes_bytes_or_str(bus, monkeypatch, tmp_path):
+    fake = types.SimpleNamespace(
+        nvmlInit=lambda: None, nvmlShutdown=lambda: None,
+        nvmlDeviceGetHandleByIndex=lambda i: i,
+        nvmlDeviceGetPciInfo=lambda h: types.SimpleNamespace(busId=bus))
+    monkeypatch.setitem(sys.modules, "pynvml", fake)
+    real_open = open
+    node = tmp_path / "numa_node"
+    node.write_text("1\n")
+    monkeypatch.setattr("builtins.open", lambda path, *a, **k: real_open(
+        node if str(path).endswith("0000:1b:00.0/numa_node") else path, *a, **k))
+    assert _numa_node_via_nvml(0) == 1
 
 
 def test_given_size_is_capped_by_room():
