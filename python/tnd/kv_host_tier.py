@@ -472,6 +472,29 @@ def resolve_host_tier_bytes(gib: float | None, *, mem_total: int, mem_available:
     return want
 
 
+def host_tier_size_reason(gib: float | None, *, mem_total: int, mem_available: int,
+                          auto_cap: int | None = None, share: int = 1) -> str:
+    """The bound that `resolve_host_tier_bytes` took, with its numbers, for the log.
+    (gpt-oss, 1x H100) pinned 171.61 GiB on a host showing 892 GiB
+    free, and no line said whether the room, the cap or the share set it."""
+    reserve = host_reserve_bytes(int(mem_total))
+    whole = max(0, int(mem_available) - reserve)
+    room = whole // max(1, int(share))
+    nums = (f"MemTotal {int(mem_total) / GIB:.1f} GiB and MemAvailable "
+            f"{int(mem_available) / GIB:.1f} GiB (cut to the memory cgroup), reserve "
+            f"{reserve / GIB:.1f} GiB = max(16 GiB, 20 % of MemTotal, UNMEASURED)")
+    if int(share) > 1:
+        nums += f", room {whole / GIB:.1f} GiB split by {int(share)} processes on this node"
+    if gib is not None:
+        bound = "asked" if int(gib * GIB) <= room else "host room (the asked size does not fit)"
+        return f"{bound}: {gib:g} GiB asked, room {room / GIB:.1f} GiB; {nums}"
+    if auto_cap is not None and int(auto_cap) < room:
+        return (f"auto cap: {int(auto_cap) / GIB:.1f} GiB (GPU pools or session overflow, "
+                f"plus planes) under room {room / GIB:.1f} GiB; {nums}")
+    cap = "none" if auto_cap is None else f"{int(auto_cap) / GIB:.1f} GiB"
+    return f"host room: {room / GIB:.1f} GiB, under the auto cap {cap}; {nums}"
+
+
 def session_host_tokens(sessions: int, session_len: int) -> int:
     """KV tokens of ``sessions`` sessions at ``session_len`` tokens each: what
     the GPU pool plus the host tier must hold so none of them is recomputed.
@@ -1087,7 +1110,11 @@ def _numa_node_via_nvml(device_index: int | None) -> int | None:
         pynvml.nvmlInit()
         try:
             handle = pynvml.nvmlDeviceGetHandleByIndex(int(device_index))
-            bus = pynvml.nvmlDeviceGetPciInfo(handle).busId.decode()
+            # Older pynvml returns bytes, newer returns str (run
+            # logged "'str' object has no attribute 'decode'").
+            bus = pynvml.nvmlDeviceGetPciInfo(handle).busId
+            if isinstance(bus, bytes):
+                bus = bus.decode()
             dom, rest = bus.split(":", 1)
             path = f"/sys/bus/pci/devices/{dom[-4:]}:{rest}".lower() + "/numa_node"
             with open(path) as fh:
@@ -3809,6 +3836,9 @@ def build_host_tier(kv_cache, *, gib: float | None, max_copy_per_step=None,
     plane_target = want_planes * per_plane
     nbytes = resolve_host_tier_bytes(gib, mem_total=total, mem_available=avail,
                                      auto_cap=block_target + plane_target, share=share)
+    logger.info("kv host tier: size %.2f GiB set by %s", nbytes / GIB,
+                host_tier_size_reason(gib, mem_total=total, mem_available=avail,
+                                      auto_cap=block_target + plane_target, share=share))
     if min_pools and nbytes < min_pools * gpu_blocks * per_block:
         logger.info("kv host tier off: %.1f GiB of host room holds under %g GPU pool(s) "
                     "(%.1f GiB each)", nbytes / GIB, min_pools, gpu_blocks * per_block / GIB)

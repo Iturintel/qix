@@ -3,8 +3,8 @@
 The files that build and run `ghcr.io/iturintel/qix`. The page for users is
 [docs/user/container.md](../../docs/user/container.md).
 
-The image is public: `ghcr.io/iturintel/qix:0.1.3-cu12`, `linux/amd64` only, about 10.1 GB compressed. `latest` currently
-points at an older build of 0.1.3 (2026-12-08) than `0.1.3-cu12` (2026-12-10), so pin the version tag. Build the image
+The image is public: `ghcr.io/iturintel/qix:0.1.4-cu12`, `linux/amd64` only (the 0.1.3 image was about 10.1 GB
+compressed). Pin the version tag, not `latest`. Build the image
 yourself only to change it ([Build](#build)).
 
 | File | What it does |
@@ -12,7 +12,7 @@ yourself only to change it ([Build](#build)).
 | `Dockerfile` | Two stages. The first installs Python 3.12 with `uv` and `iturai-qix` from PyPI (`QIX_VERSION`; empty = the newest release) into the venv `/opt/qix`, or the wheel in `wheels/` when one is there (CI and development builds). It leaves out `nvidia-cutlass-dsl-libs-cu13`: `nvidia-cudnn-frontend` asks for the CUDA 13 CUTLASS DSL libraries, but torch here is the CUDA 12.8 build, so the image keeps only the cu12 set. The second copies `/opt` onto a clean CUDA 12.9 Ubuntu 24.04 image, adds `curl` and `tini`, and runs as user `qix` (uid 1000). |
 | `entrypoint.sh` | POSIX `sh`. Turns the settings (`QIX_MODEL` or the first argument, `QIX_HOST`, `QIX_PORT`, `QIX_CACHE_DIR`, `QIX_ARGS`, `HF_HOME`) into `qix-serve` flags, runs `qix-doctor` when it is installed (only its exit 1, a FAIL, stops the start), then `exec`s the server. A flag on the command line wins over a variable. |
 | `healthcheck.sh` | The image's `HEALTHCHECK`: `GET /health` on the address the entrypoint wrote to `/tmp/qix-listen`. |
-| `compose.yaml` | Docker Compose example: `ghcr.io/iturintel/qix:0.1.3-cu12`, every GPU, `ipc: host`, the cache volume, the port on `127.0.0.1`. Every compose command, `ps` and `down` too, needs `QIX_MODEL` set. |
+| `compose.yaml` | Docker Compose example: `ghcr.io/iturintel/qix:0.1.4-cu12`, every GPU, `ipc: host`, the cache volume, the port on `127.0.0.1`. Every compose command, `ps` and `down` too, needs `QIX_MODEL` set. |
 | `wheels/` | Empty in git. For CI and development: copy one wheel whose tag matches `PYTHON_VERSION` (`*-cp312-*.whl` by default) here to build the image from it instead of PyPI. |
 
 ## Build

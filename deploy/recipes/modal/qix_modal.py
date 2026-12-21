@@ -1,6 +1,6 @@
 """qix on Modal: the OpenAI API of one model, served from the image ghcr.io/iturintel/qix on one GPU.
 
-The image is public; QIX_IMAGE defaults to release 0.1.3. This app has not been deployed on Modal yet.
+The image is public; QIX_IMAGE defaults to release 0.1.4. This app has not been deployed on Modal yet.
 
     QIX_MODEL=Qwen/Qwen2.5-7B-Instruct modal deploy deploy/recipes/modal/qix_modal.py
     QIX_MODEL=Qwen/Qwen2.5-7B-Instruct modal serve deploy/recipes/modal/qix_modal.py    # dev URL, stops on Ctrl-C
@@ -11,7 +11,7 @@ Settings are read on your machine when you deploy, and baked into the app:
     QIX_ARGS          extra engine flags, split like a shell command line
     QIX_MODAL_GPU     Modal GPU type (default L40S; qix has GPU code for L4, L40S, A100, H100, H200 and B200)
     QIX_MODAL_SECRET  name of a Modal secret that holds HF_TOKEN, for a gated model (default: none)
-    QIX_IMAGE         the image (default ghcr.io/iturintel/qix:0.1.3-cu12)
+    QIX_IMAGE         the image (default ghcr.io/iturintel/qix:0.1.4-cu12)
 
 Weights and qix's start-up, Triton, Inductor and FlashInfer caches live on the Modal volume `qix-cache`, so a cold
 start after the first one skips the download and the kernel tuning. The web endpoint Modal prints is reachable by anyone who has the address; qix has no
@@ -31,7 +31,7 @@ MODEL = os.environ.get("QIX_MODEL", "Qwen/Qwen2.5-7B-Instruct")
 EXTRA_ARGS = os.environ.get("QIX_ARGS", "")
 GPU = os.environ.get("QIX_MODAL_GPU", "L40S")
 SECRET = os.environ.get("QIX_MODAL_SECRET", "")
-IMAGE = os.environ.get("QIX_IMAGE", "ghcr.io/iturintel/qix:0.1.3-cu12")
+IMAGE = os.environ.get("QIX_IMAGE", "ghcr.io/iturintel/qix:0.1.4-cu12")
 CACHE = "/cache"
 
 image = (

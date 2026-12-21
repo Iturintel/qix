@@ -1,6 +1,6 @@
 # qix on RunPod
 
-A RunPod pod runs the image `ghcr.io/iturintel/qix:0.1.3-cu12` on one GPU and serves the OpenAI API on port 8000.
+A RunPod pod runs the image `ghcr.io/iturintel/qix:0.1.4-cu12` on one GPU and serves the OpenAI API on port 8000.
 [`qix-template.json`](qix-template.json) is the pod template. It uses the image's own entry point, so the
 container start command stays empty; every setting is an environment variable.
 
@@ -10,7 +10,7 @@ The image is public, so the pod needs no registry credentials. This template has
 
 | Setting | Value | What it does |
 |---|---|---|
-| Container image | `ghcr.io/iturintel/qix:0.1.3-cu12` | the qix image, release 0.1.3 (`latest` is an older build of it) |
+| Container image | `ghcr.io/iturintel/qix:0.1.4-cu12` | the qix image, release 0.1.4 |
 | Container start command | empty | the image's entry point starts `qix-serve` |
 | Expose HTTP ports | `8000` | the OpenAI API and `GET /health` |
 | Volume mount path | `/cache` | weights and qix's start-up cache survive a pod restart. The image runs as uid 1000, so the volume must be writable by that uid; if it is not, the container stops with exit 73 and says so |

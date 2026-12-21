@@ -336,7 +336,11 @@ paged_attention_tma_kernel(
     float accs[kElemsPerThread + 1];
     for (int i = 0; i < kElemsPerThread; ++i) accs[i] = 0.0f;
 
-    int v_phase = 0;
+    // Continue from k_phase: smem.tma_barrier is reused without re-init, so
+    // after an odd K-tile count Phase 2 leaves it at phase 1; resetting to 0
+    // lets wait(0) return immediately on an already-completed phase and read
+    // stale or in-flight V tiles.
+    int v_phase = k_phase;
     for (int block_offset = start_block; block_offset < end_block; ++block_offset) {
         const int64_t physical_block = block_tables[seq_idx * max_num_blocks_per_seq + block_offset];
 
@@ -454,7 +458,8 @@ void paged_attention_tma_launcher(
     // Only needed when PARTITION_SIZE > 0 and tmp_out is used.
     if (PARTITION_SIZE > 0 && tmp_out != nullptr) {
         dim3 reduce_grid(num_heads, num_seqs);
-        paged_attention_v2_reduce_kernel<scalar_t, HEAD_SIZE, NUM_THREADS>
+        paged_attention_v2_reduce_kernel<scalar_t, HEAD_SIZE, NUM_THREADS,
+                                         (PARTITION_SIZE > 0 ? PARTITION_SIZE : 1)>
             <<<reduce_grid, block, 0, stream>>>(
                 out, exp_sums, max_logits, tmp_out, seq_lens, max_num_partitions);
     }

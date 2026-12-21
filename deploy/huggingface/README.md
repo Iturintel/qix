@@ -22,7 +22,7 @@ call to the OpenAI-compatible API.
 1. **Run with uvx.** Setup installs `uv`. The command runs `qix-serve` from the `iturai-qix` package without a
    separate install step:
    `uvx --python 3.12 --from iturai-qix qix-serve --model "<model id>"`.
-2. **Use Docker.** It runs the `ghcr.io/iturintel/qix:0.1.3-cu12` image with the model in `QIX_MODEL` and one named
+2. **Use Docker.** It runs the `ghcr.io/iturintel/qix:0.1.4-cu12` image with the model in `QIX_MODEL` and one named
    volume, `qix`, at `/cache` (the same `-v qix:/cache` as docs/user/container.md; the Hugging Face cache and the qix start-up cache both live there). The image runs
    as uid 1000. A named volume starts owned by that user. A host folder bind-mounted there would not: when the folder
    does not exist, dockerd creates it owned by root, and the image's entrypoint exits 73 because it cannot write it.

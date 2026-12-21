@@ -283,8 +283,10 @@ __global__ void paged_attention_kernel(
     }
 }
 
-// Reduce kernel for V2: aggregate partitions
-template <typename scalar_t, int HEAD_SIZE, int NUM_THREADS>
+// Reduce kernel for V2: aggregate partitions. PARTITION_SIZE is the token
+// count of one partition, the same value the partition kernel ran with: it
+// wrote ceil(seq_len / PARTITION_SIZE) partitions of this row and no others.
+template <typename scalar_t, int HEAD_SIZE, int NUM_THREADS, int PARTITION_SIZE>
 __global__ void paged_attention_v2_reduce_kernel(
     scalar_t* __restrict__ out,             // [num_seqs, num_heads, head_size]
     const float* __restrict__ exp_sums,     // [num_seqs, num_heads, max_partitions]
@@ -298,7 +300,13 @@ __global__ void paged_attention_v2_reduce_kernel(
     const int seq_len = seq_lens[seq_idx];
     if (seq_len == 0) return;
 
-    const int num_partitions = (seq_len + HEAD_SIZE - 1) / HEAD_SIZE; // Approximate
+    static_assert(PARTITION_SIZE > 0, "the reduce step runs only after a partitioned launch");
+    // The partitions this row's partition kernel wrote. Counting by HEAD_SIZE
+    // (the code before 2026-12-17) read up to PARTITION_SIZE / HEAD_SIZE times
+    // as many: a row shorter than the batch's longest then read slots of
+    // tmp_out, exp_sums and max_logits nobody wrote.
+    const int num_partitions =
+        min((seq_len + PARTITION_SIZE - 1) / PARTITION_SIZE, max_num_partitions);
     if (num_partitions == 1) {
         // Single partition — direct copy
         const scalar_t* src = tmp_out + (seq_idx * gridDim.x + head_idx) * max_num_partitions * HEAD_SIZE;
@@ -312,7 +320,7 @@ __global__ void paged_attention_v2_reduce_kernel(
     // Find global max across partitions
     int base_offset = (seq_idx * gridDim.x + head_idx) * max_num_partitions;
     float global_max = -FLT_MAX;
-    for (int p = 0; p < num_partitions && p < max_num_partitions; ++p) {
+    for (int p = 0; p < num_partitions; ++p) {
         global_max = fmaxf(global_max, max_logits[base_offset + p]);
     }
 
@@ -322,7 +330,7 @@ __global__ void paged_attention_v2_reduce_kernel(
     int elems = (HEAD_SIZE + NUM_THREADS - 1) / NUM_THREADS;
     for (int i = 0; i < elems; ++i) acc[i] = 0.0f;
 
-    for (int p = 0; p < num_partitions && p < max_num_partitions; ++p) {
+    for (int p = 0; p < num_partitions; ++p) {
         float rescale = expf(max_logits[base_offset + p] - global_max) * exp_sums[base_offset + p];
         total_exp += rescale;
 

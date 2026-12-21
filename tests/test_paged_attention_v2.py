@@ -136,13 +136,12 @@ class TestPagedAttentionV2(unittest.TestCase):
     # Cross-product of (num_seqs, max_seq_len). Each combination is one
     # subTest so a single failure doesn't mask the rest.
     def test_v1_vs_v2(self):
-        # (num_seqs=32, max_seq_len=2048) currently shows ≈0.3 max abs diff —
-        # well outside fp16 noise. Tracked under v15 follow-ups. The kernel's
-        # reduce step uses an "approximate" partition count (see
-        # attention_kernels.cuh:255) that drifts at the extreme corner. Not a
-        # realistic config for our deployment envelope (Qwen2.5-1.5B at c=8
-        # tops out at num_seqs=8). Skipped explicitly until the partition
-        # math is tightened.
+        # (num_seqs=32, max_seq_len=2048) showed ≈0.3 max abs diff, well
+        # outside fp16 noise. It was blamed on the reduce step's partition
+        # count, but with every row at max_seq_len that count was already
+        # right (it is capped at max_num_partitions). The count is fixed now
+        # (the mixed-length test below); whether this case also
+        # passes is unmeasured, so it stays skipped until a GPU run says.
         skip = {(32, 2048)}
         for num_seqs in [1, 4, 8, 32]:
             for max_seq_len in [128, 512, 1024, 2048]:
@@ -150,6 +149,46 @@ class TestPagedAttentionV2(unittest.TestCase):
                     continue
                 with self.subTest(num_seqs=num_seqs, max_seq_len=max_seq_len):
                     self._compare(num_seqs, max_seq_len)
+
+    def test_rows_shorter_than_the_batch_read_only_their_own_partitions(self):
+        """. A decode batch mixes lengths: the longest row sets max_seq_len (4 partitions
+        of 512 tokens at 2,048), and a 300-token row's partition kernel writes 1 partition. The
+        reduce step counted ceil(300 / HEAD_SIZE) = 3 and read 2 partitions nobody wrote. The
+        scratch comes from torch::empty (exp_sums 2 KiB, max_logits 2 KiB, tmp_out 128 KiB — all
+        <= 1 MiB, so PyTorch's CUDACachingAllocator serves them from small_blocks), so small-pool
+        blocks filled with 80.0 are released right before _run_v2: a read of an unwritten
+        max_logits slot then takes over the row's softmax."""
+        torch = self.torch
+        num_seqs, max_seq_len = 8, 2048
+        query, bt, _, _ = self._build_inputs(num_seqs, max_seq_len)
+        lens = [max_seq_len, 300, 129, 513, 1000, 1536, 17, 2047]
+        sl = torch.tensor(lens, dtype=torch.int32, device=self.device)
+        out_v1 = self._run_v1(query, bt, sl)
+        # Prime small_blocks (<= 1 MiB) right before _run_v2 so exp_sums (2 KiB),
+        # max_logits (2 KiB), and tmp_out (128 KiB) truly reuse poisoned blocks.
+        max_num_partitions = (max_seq_len + 512 - 1) // 512
+        exp_elems = num_seqs * self.num_heads * max_num_partitions  # 2 KiB as fp32
+        out_elems = query.numel() * query.element_size() // 4       # 32 KiB as fp32
+        tmp_elems = (
+            num_seqs * self.num_heads * max_num_partitions * self.head_size
+            * query.element_size()
+        ) // 4                                                      # 128 KiB as fp32
+        torch.cuda.empty_cache()
+        poison = [
+            torch.full((n,), 80.0, dtype=torch.float32, device=self.device)
+            for n in (
+                exp_elems, exp_elems, exp_elems, exp_elems,  # 2 KiB (exp_sums / max_logits)
+                1024, 4096, out_elems, out_elems, 16384,     # 4, 16, 32 (out), 64 KiB
+                tmp_elems, tmp_elems,                        # 128 KiB (tmp_out)
+                65536,                                       # 256 KiB
+            )
+        ]
+        del poison
+        out_v2 = self._run_v2(query, bt, sl, max_seq_len)
+        for row, n in enumerate(lens):
+            diff = (out_v1[row].float() - out_v2[row].float()).abs().max().item()
+            self.assertLess(diff, 5e-3, f"row {row} ({n} tokens): max abs diff {diff:.6f}")
+        self.assertFalse(torch.isnan(out_v2).any().item())
 
 
 if __name__ == "__main__":

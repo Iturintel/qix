@@ -132,7 +132,7 @@ docker run --gpus all \\
     --env "HF_TOKEN=<secret>" \\
     --env "QIX_MODEL=${model.id}" \\
     --env "QIX_HOST=0.0.0.0" \\
-    ghcr.io/iturintel/qix:0.1.3-cu12`;
+    ghcr.io/iturintel/qix:0.1.4-cu12`;
 	const runCommand = curlCommand(model);
 	return [
 		{

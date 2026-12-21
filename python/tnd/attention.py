@@ -266,11 +266,9 @@ def paged_attention_v1_fits(head_size: int, block_size: int, max_num_blocks_per_
 #
 # paged_attention_v2 is NOT the fallback, although its shared memory does not grow with the
 # context (HEAD_SIZE*4 + 512*4 B):
-#   - its reduce step (`paged_attention_v2_reduce_kernel`, csrc/attention/attention_kernels.cuh)
-#     counts partitions as ceil(seq_len / HEAD_SIZE) while the partition kernel writes
-#     ceil(seq_len / 512). In a batch whose sequences differ in length, the shorter rows read
-#     partition slots nobody wrote (`torch::empty`), so the output can be wrong
-# (option (a))
+#   - until 2026-12-17 its reduce step counted partitions as ceil(seq_len / HEAD_SIZE), so
+#     the shorter rows of a mixed-length batch read partition slots nobody wrote. It counts
+# ceil(seq_len / PARTITION_SIZE) now; a GPU run has not checked it yet
 #   - it has no fp8 KV kernel (it passes k_scale = v_scale = nullptr) and no block_size 8;
 #   - it caps a sequence at 128 partitions, 65,536 tokens (csrc/torch_bindings.cpp).
 # So the host makes FlashInfer serve every decode step when v1 does not fit (the model runner
@@ -304,8 +302,8 @@ def v1_unfit_message(head_size: int, block_size: int, max_num_blocks_per_seq: in
     if is_fp8_kv:
         v2_why = "paged_attention_v2 has no fp8 KV kernel"
     else:
-        v2_why = ("paged_attention_v2 is not used: its reduce step can read partitions it never "
-                  "wrote when a batch mixes sequence lengths")
+        v2_why = ("paged_attention_v2 is not used: it has no block_size 8, caps a sequence at "
+                  "65,536 tokens, and no GPU run has checked it as the decode fallback")
     fi_shapes = sorted(_FLASHINFER_SUPPORTED)
     fi_fix = "install FlashInfer (the wheel's [cuda] extra, flashinfer-python)"
     if fi_shapes and (hs, bs) not in _FLASHINFER_SUPPORTED:

@@ -29,7 +29,7 @@ packer {
 
 variable "qix_image" {
   type        = string
-  default     = "ghcr.io/iturintel/qix:0.1.3-cu12"
+  default     = "ghcr.io/iturintel/qix:0.1.4-cu12"
   description = "Container image pre-pulled into the machine image and started at boot. The default is a version tag, not :latest, so every build of this template bakes in the same container. :latest is a tag that can be moved to another build; on 2026-12-16 it pointed at an older build of 0.1.3 than 0.1.3-cu12."
 }
 

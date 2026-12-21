@@ -1,6 +1,6 @@
 # Cloud recipes
 
-One recipe per GPU cloud. Each runs the image `ghcr.io/iturintel/qix:0.1.3-cu12` on one GPU and serves the OpenAI API on
+One recipe per GPU cloud. Each runs the image `ghcr.io/iturintel/qix:0.1.4-cu12` on one GPU and serves the OpenAI API on
 port 8000. [docs/user/cloud-recipes.md](../../docs/user/cloud-recipes.md) says how to start each one, the
 settings they share, and who can reach the server.
 
